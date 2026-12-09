@@ -4,7 +4,11 @@
 	"automergeType": "branch",
 	"automerge": true,
 	"automergeStrategy": "auto",
-	"dependencyDashboard": true,
+	"dependencyDashboard": {
+		"enabled": true,
+		"title": "🔗 Dependency Dashboard",
+		"labels": ["dependencies", "ci", "chore", "backend", "dependency-dashboard"]
+	},
 	"platformAutomerge": true,
 	"prConcurrentLimit": 5,
 	"prHourlyLimit": 2,
@@ -67,6 +71,5 @@
 	},
 	"assignAutomerge": true,
 	"assignees": ["yacosta738"],
-	"labels": ["dependencies", "renovate"],
-	"dependencyDashboardTitle": "🔗 Dependency Dashboard"
+	"labels": ["dependencies", "renovate"]
 }
