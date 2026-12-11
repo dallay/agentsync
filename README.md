@@ -414,7 +414,8 @@ pattern = "*.agent.md"
 ### MCP Support (Model Context Protocol)
 
 AgentSync can automatically generate MCP configuration files for supported agents (Claude Code,
-GitHub Copilot, OpenAI Codex CLI, Gemini CLI, Cursor, VS Code, OpenCode, Z-Code, and MiniMax Code).
+GitHub Copilot, OpenAI Codex CLI, Gemini CLI, Cursor, VS Code, OpenCode, Z-Code, MiniMax Code, and
+Junie).
 
 This allows you to define MCP servers once in `agentsync.toml` and have them synchronized to all
 agent-specific config files.
@@ -454,6 +455,7 @@ args = ["-y", "@modelcontextprotocol/server-git", "--repository", "."]
 - **OpenCode** — `opencode.json` (agent id: `opencode`) — JSON; Standard format
 - **Z-Code** — `.zcode/config.json` (agent id: `zcode`) — JSON; Uses the mcp.servers object and preserves other Z-Code settings
 - **MiniMax Code** — `.mcp.json` (agent id: `minimax`) — JSON; Project-level standard format
+- **Junie** — `.junie/mcp/mcp.json` (agent id: `junie`) — JSON; Standard format; preserves other project settings
 <!-- agentsync:mcp:end -->
 
 AgentSync supports the native MCP agents above. The typed registry and focused CI validator are authoritative.
@@ -471,7 +473,7 @@ When `merge_strategy = "merge"`:
 1. AgentSync reads the existing config file (if it exists).
 2. It adds servers defined in `agentsync.toml`.
 3. **Conflict Resolution**: If a server name exists in both, the definition in `agentsync.toml` **wins** and overwrites the existing one.
-4. Existing servers NOT in `agentsync.toml` are preserved.
+4. Existing unmanaged servers are preserved. For Junie, the journal tracks AgentSync-managed server names separately from the restore snapshot, so merge also preserves unmanaged servers added after the first apply and removes previously managed servers that are no longer declared. If no servers remain enabled, apply cleans up only a Junie destination already recorded in the journal.
 
 ### Target Types
 

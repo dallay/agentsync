@@ -374,10 +374,6 @@ impl Linker {
             return Ok(crate::mcp::McpSyncResult::default());
         }
 
-        if self.config.mcp_servers.is_empty() && plugin_servers.is_empty() {
-            return Ok(crate::mcp::McpSyncResult::default());
-        }
-
         // Determine which agents should receive MCP configs
         // Only generate MCP configs for agents explicitly configured AND enabled
         let enabled_agents = McpGenerator::get_enabled_agents_from_config(&self.config.agents);

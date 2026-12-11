@@ -6,6 +6,7 @@
 use crate::Linker;
 use crate::config::{Config, McpServerConfig, SyncType};
 use crate::mcp::McpAgent;
+use crate::mcp_ownership::McpOwnershipStore;
 use crate::plugins::PluginInspectError;
 use crate::status::{
     AgentStatusEntry, DestinationKind, StatusIssueKind, collect_agent_status_entries, paths_match,
@@ -121,6 +122,7 @@ pub struct McpReport {
     pub enabled: bool,
     pub merge_strategy: String,
     pub destination: Option<String>,
+    pub config_exists: bool,
     pub servers: Vec<McpServerReport>,
     pub existing_server_names: Vec<String>,
 }
@@ -154,6 +156,25 @@ pub fn resolve_configuration(
     let linker = Linker::new(config.clone(), config_path.to_path_buf());
     let mut diagnostics = Vec::new();
     let Some(agent) = config.agents.get(&agent_name) else {
+        if McpAgent::from_id(&agent_name).is_some() {
+            let mcp = resolve_mcp(
+                config,
+                config_path,
+                &agent_name,
+                &project_root,
+                &mut diagnostics,
+            )?;
+            sort_diagnostics(&mut diagnostics);
+            return Ok(ResolvedConfiguration {
+                schema_version: INSPECT_SCHEMA_VERSION,
+                scope: INSPECT_SCOPE.into(),
+                agent: agent_name,
+                items: vec![],
+                mcp,
+                diagnostics,
+                scope_notice: SCOPE_NOTICE.into(),
+            });
+        }
         diagnostics.push(Diagnostic { code: DiagnosticCode::AgentNotConfigured, severity: DiagnosticSeverity::Warning, target: None, path: None, message: "Agent is not configured in agentsync.toml; AgentSync-managed configuration is unknown.".into() });
         return Ok(ResolvedConfiguration {
             schema_version: INSPECT_SCHEMA_VERSION,
@@ -208,9 +229,7 @@ pub fn resolve_configuration(
         &project_root,
         &mut diagnostics,
     )?;
-    diagnostics.sort_by(|a, b| {
-        (&a.code, &a.target, &a.path, &a.message).cmp(&(&b.code, &b.target, &b.path, &b.message))
-    });
+    sort_diagnostics(&mut diagnostics);
     Ok(ResolvedConfiguration {
         schema_version: INSPECT_SCHEMA_VERSION,
         scope: INSPECT_SCOPE.into(),
@@ -220,6 +239,12 @@ pub fn resolve_configuration(
         diagnostics,
         scope_notice: SCOPE_NOTICE.into(),
     })
+}
+
+fn sort_diagnostics(diagnostics: &mut [Diagnostic]) {
+    diagnostics.sort_by(|a, b| {
+        (&a.code, &a.target, &a.path, &a.message).cmp(&(&b.code, &b.target, &b.path, &b.message))
+    });
 }
 
 struct TargetResolutionContext<'a> {
@@ -466,6 +491,7 @@ fn empty_mcp_report() -> McpReport {
         enabled: false,
         merge_strategy: "merge".into(),
         destination: None,
+        config_exists: false,
         servers: vec![],
         existing_server_names: vec![],
     }
@@ -500,6 +526,7 @@ fn resolve_mcp(
             }
             .into(),
             destination: None,
+            config_exists: false,
             servers: vec![],
             existing_server_names: vec![],
         });
@@ -508,6 +535,7 @@ fn resolve_mcp(
         return Ok(empty_mcp_report());
     };
     let dest = portable_path(root, &path);
+    let config_exists = path.is_file();
     let existing_content = std::fs::read_to_string(&path).ok();
     let existing_servers = if let Some(content) = existing_content.as_deref() {
         agent
@@ -517,7 +545,18 @@ fn resolve_mcp(
     } else {
         BTreeMap::new()
     };
-    let existing_names = existing_servers.keys().cloned().collect::<Vec<_>>();
+    let mut existing_names = existing_servers.keys().cloned().collect::<Vec<_>>();
+    if agent == McpAgent::Junie {
+        let store = McpOwnershipStore::open(root)?;
+        if let Some(manifest) = store.read_existing_read_only()? {
+            let config_id = store.config_path_id(root, &path);
+            if let Some(managed_names) =
+                manifest.managed_server_names_for_content(&config_id, existing_content.as_deref())
+            {
+                existing_names.retain(|name| !managed_names.contains(name));
+            }
+        }
+    }
     let projected = config
         .mcp_servers
         .iter()
@@ -620,6 +659,7 @@ fn resolve_mcp(
         }
         .into(),
         destination: Some(dest),
+        config_exists,
         servers,
         existing_server_names: existing_unmanaged,
     })
