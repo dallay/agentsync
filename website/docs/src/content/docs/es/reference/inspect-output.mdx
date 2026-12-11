@@ -13,7 +13,7 @@ description: Contrato estable JSON v1 para la salida de agentsync inspect.
 - `scope`: siempre `agentsync-managed`.
 - `agent`: identificador del asistente configurado seleccionado (en minúsculas si no está configurado).
 - `items`: destinos configurados de instrucciones, skills, comandos y otros elementos.
-- `mcp`: declaraciones MCP administradas por AgentSync, contribuciones de plugins y nombres de destinos existentes.
+- `mcp`: declaraciones MCP administradas por AgentSync, contribuciones de plugins y nombres de destinos existentes. Incluye `config_exists`, que es `true` cuando el destino MCP resuelto es un archivo regular. Para un agente con soporte MCP nativo, `inspect` informa este estado aunque falte `[agents.<id>]`; en ese caso, `items` queda vacío.
 - `diagnostics`: hallazgos tipados y ordenados.
 - `scope_notice`: límite explícito frente a la configuración efectiva del proveedor en tiempo de ejecución.
 

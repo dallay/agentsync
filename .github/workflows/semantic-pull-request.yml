@@ -1,11 +1,14 @@
 name: Semantic PR
 permissions:
   contents: read
-  pull-requests: write
 on:
   pull_request_target:
     types: [opened, edited, synchronize]
 jobs:
   main:
-    uses: dallay/common-actions/.github/workflows/semantic-pr.yml@41955beeb4a91c4d982d4811b07cd7ffa347ecd2 # v2.9.3
+    permissions:
+      pull-requests: write
+    uses: dallay/common-actions/.github/workflows/semantic-pr.yml@86e865951b0d2f10b547318035f14da57f794703 # fix(ci): pass token to semantic pull request action
+    secrets:
+      github-token: ${{ secrets.GITHUB_TOKEN }}
 

@@ -11,11 +11,7 @@ on:
         default: false
 
 permissions:
-  contents: write
-  issues: write
-  pull-requests: write
-  packages: write
-  id-token: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -247,8 +243,7 @@ jobs:
         with:
           tag_name: ${{ needs.release-please.outputs.release_git_tag }}
           files: artifacts/*
-        env:
-          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+          token: ${{ steps.app-token.outputs.token }}
 
   # ==========================================================================
   # Publish NPM Platform-Specific Packages
