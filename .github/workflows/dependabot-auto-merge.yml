@@ -2,15 +2,15 @@ name: Auto-merge dependencies
 on:
   pull_request:
     types: [opened, synchronize, reopened]
-permissions:
-  contents: write
-  pull-requests: write
 jobs:
   auto-merge:
     if: |
       github.actor == 'renovate[bot]' ||
       github.actor == 'dependabot[bot]' ||
       github.actor == 'dependabot-preview[bot]'
+    permissions:
+      contents: write
+      pull-requests: write
     uses: dallay/common-actions/.github/workflows/dependabot-auto-merge.yml@41955beeb4a91c4d982d4811b07cd7ffa347ecd2
     with:
       target: squash

@@ -4,12 +4,34 @@ on:
   pull_request:
     types: [closed]
 
-permissions:
-  actions: write
-  contents: read
-
 jobs:
   cleanup:
-    uses: dallay/common-actions/.github/workflows/cleanup-cache.yml@41955beeb4a91c4d982d4811b07cd7ffa347ecd2 # v2.9.3
-    secrets:
-      github-token: ${{ secrets.GITHUB_TOKEN }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+    steps:
+      - name: Delete caches for closed pull request
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "No valid pull request number; skipping cache cleanup."
+            exit 0
+          fi
+
+          ref="refs/pull/${PR_NUMBER}/merge"
+          endpoint="repos/${GITHUB_REPOSITORY}/actions/caches?ref=${ref}"
+
+          echo "Fetching cache IDs for ${ref}"
+          gh api --paginate "$endpoint" --jq '.actions_caches[].id' |
+            while IFS= read -r cache_id; do
+              [[ -z "$cache_id" ]] && continue
+              echo "Deleting cache ${cache_id}"
+              gh api --method DELETE "repos/${GITHUB_REPOSITORY}/actions/caches/${cache_id}"
+            done
+
+          echo "Cache cleanup complete."
