@@ -11,6 +11,7 @@
 - **OpenCode** — `opencode.json` (agent id: `opencode`) — JSON; Standard format
 - **Z-Code** — `.zcode/config.json` (agent id: `zcode`) — JSON; Uses the mcp.servers object and preserves other Z-Code settings
 - **MiniMax Code** — `.mcp.json` (agent id: `minimax`) — JSON; Project-level standard format
+- **Junie** — `.junie/mcp/mcp.json` (agent id: `junie`) — JSON; Standard format; preserves other project settings
 <!-- agentsync:mcp:end -->
 
 ## Requirement: Canonical Typed Native MCP Metadata
@@ -133,6 +134,7 @@ Counters returned from MCP sync operations:
 | GeminiCli     | `mcpServers`  | standard JSON | `trust: true` added per server | Yes                  |
 | CodexCli      | `mcp_servers` | TOML tables   | `http_headers` (not `headers`) | Yes                  |
 | OpenCode      | `mcp`         | OpenCode JSON | `type`, `command[]`, `enabled` | Yes                  |
+| Junie         | `mcpServers`  | standard JSON | —                              | Yes                  |
 
 **Code ref**: `src/mcp.rs:302–902`
 

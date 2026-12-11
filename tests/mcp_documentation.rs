@@ -62,7 +62,7 @@ fn native_mcp_registry_has_complete_unique_metadata() {
         .iter()
         .map(McpAgent::documentation)
         .collect();
-    assert_eq!(docs.len(), 10);
+    assert_eq!(docs.len(), 11);
     let mut ids: Vec<_> = docs.iter().map(|doc| doc.id).collect();
     ids.sort_unstable();
     ids.dedup();
@@ -83,6 +83,11 @@ fn native_mcp_registry_has_complete_unique_metadata() {
         docs.iter()
             .any(|doc| doc.id == "vscode" && doc.destination == ".vscode/mcp.json")
     );
+    assert!(docs.iter().any(|doc| {
+        doc.id == "junie"
+            && doc.destination == ".junie/mcp/mcp.json"
+            && doc.notes.contains("preserves other project settings")
+    }));
 }
 
 #[test]
