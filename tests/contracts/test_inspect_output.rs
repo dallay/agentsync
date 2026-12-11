@@ -785,6 +785,78 @@ fn inspect_junie_reports_mcp_config_existence() {
 }
 
 #[test]
+fn inspect_junie_does_not_report_obsolete_managed_servers_as_unmanaged() {
+    let project = project();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    std::fs::write(
+        &config_path,
+        r#"
+source_dir = "."
+[mcp]
+enabled = true
+merge_strategy = "merge"
+[mcp_servers.managed-a]
+command = "server-a"
+[mcp_servers.managed-b]
+command = "server-b"
+[agents.junie]
+enabled = true
+"#,
+    )
+    .unwrap();
+
+    let apply = Command::new(binary())
+        .current_dir(project.path())
+        .env("AGENTSYNC_NO_UPDATE_CHECK", "1")
+        .args(["apply", "--no-gitignore"])
+        .output()
+        .unwrap();
+    assert!(
+        apply.status.success(),
+        "apply failed:\n{}",
+        String::from_utf8_lossy(&apply.stderr)
+    );
+
+    let mcp_path = project.path().join(".junie/mcp/mcp.json");
+    let mut existing: Value = serde_json::from_slice(&std::fs::read(&mcp_path).unwrap()).unwrap();
+    existing["mcpServers"]["manual"] = serde_json::json!({"command": "manual-server"});
+    std::fs::write(&mcp_path, serde_json::to_vec_pretty(&existing).unwrap()).unwrap();
+
+    std::fs::write(
+        &config_path,
+        r#"
+source_dir = "."
+[mcp]
+enabled = true
+merge_strategy = "merge"
+[mcp_servers.managed-b]
+command = "server-b"
+[agents.junie]
+enabled = true
+"#,
+    )
+    .unwrap();
+
+    let output = inspect(&project, "junie", false);
+    assert!(output.status.success());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        value["mcp"]["existing_server_names"],
+        serde_json::json!(["manual"])
+    );
+    assert!(
+        value["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|diagnostic| !diagnostic["message"]
+                .as_str()
+                .unwrap()
+                .contains("managed-a"))
+    );
+}
+
+#[test]
 fn inspect_junie_reports_mcp_without_agent_configuration() {
     let project = project();
     let mcp_path = project.path().join(".junie/mcp/mcp.json");

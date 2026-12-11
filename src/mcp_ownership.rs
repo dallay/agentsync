@@ -20,6 +20,29 @@ pub(crate) struct OwnershipManifest {
     pub configs: BTreeMap<String, OwnershipRecord>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub managed_server_names: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_managed_server_names: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl OwnershipManifest {
+    pub(crate) fn managed_server_names_for_content(
+        &self,
+        config_id: &str,
+        current_content: Option<&str>,
+    ) -> Option<&BTreeSet<String>> {
+        let current_hash = current_content.map(sha256_text);
+        let pending_was_published = self
+            .configs
+            .get(config_id)
+            .is_some_and(|record| current_hash.as_deref() == Some(record.applied_sha256.as_str()));
+        if pending_was_published {
+            self.pending_managed_server_names
+                .get(config_id)
+                .or_else(|| self.managed_server_names.get(config_id))
+        } else {
+            self.managed_server_names.get(config_id)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,6 +127,7 @@ impl McpOwnershipStore {
                 project_id: self.project_id.clone(),
                 configs: BTreeMap::new(),
                 managed_server_names: BTreeMap::new(),
+                pending_managed_server_names: BTreeMap::new(),
             }
         };
 
@@ -291,6 +315,9 @@ impl LockedOwnership {
         let config_id = config_path_id(project_root, config_path);
         self.manifest.configs.remove(&config_id);
         self.manifest.managed_server_names.remove(&config_id);
+        self.manifest
+            .pending_managed_server_names
+            .remove(&config_id);
     }
 
     pub(crate) fn set_managed_server_names(
@@ -312,6 +339,84 @@ impl LockedOwnership {
                 .as_ref()
                 != Some(managed_server_names)
         }
+    }
+
+    pub(crate) fn set_pending_managed_server_names(
+        &mut self,
+        project_root: &Path,
+        config_path: &Path,
+        managed_server_names: &BTreeSet<String>,
+    ) -> bool {
+        let config_id = config_path_id(project_root, config_path);
+        self.manifest
+            .pending_managed_server_names
+            .insert(config_id, managed_server_names.clone())
+            .as_ref()
+            != Some(managed_server_names)
+    }
+
+    pub(crate) fn clear_pending_managed_server_names(
+        &mut self,
+        project_root: &Path,
+        config_path: &Path,
+    ) -> bool {
+        let config_id = config_path_id(project_root, config_path);
+        self.manifest
+            .pending_managed_server_names
+            .remove(&config_id)
+            .is_some()
+    }
+
+    /// Resolve an interrupted publication using the exact config content hash.
+    pub(crate) fn resolve_pending_managed_server_names(
+        &mut self,
+        project_root: &Path,
+        config_path: &Path,
+        current_content: Option<&str>,
+    ) -> bool {
+        let config_id = config_path_id(project_root, config_path);
+        let Some(pending_names) = self
+            .manifest
+            .pending_managed_server_names
+            .get(&config_id)
+            .cloned()
+        else {
+            return false;
+        };
+
+        let current_hash = current_content.map(sha256_text);
+        match self.manifest.configs.get(&config_id) {
+            Some(record) if current_hash.as_deref() == Some(record.applied_sha256.as_str()) => {
+                self.set_managed_server_names(project_root, config_path, &pending_names);
+            }
+            Some(record) if current_hash == record.pre_write_sha256 => {
+                // The write did not publish. Keep the last confirmed names.
+            }
+            Some(_) | None => {
+                // An external edit does not confirm the pending names.
+            }
+        }
+        self.manifest
+            .pending_managed_server_names
+            .remove(&config_id);
+        true
+    }
+
+    pub(crate) fn promote_pending_managed_server_names(
+        &mut self,
+        project_root: &Path,
+        config_path: &Path,
+    ) -> bool {
+        let config_id = config_path_id(project_root, config_path);
+        let Some(pending_names) = self
+            .manifest
+            .pending_managed_server_names
+            .remove(&config_id)
+        else {
+            return false;
+        };
+        self.set_managed_server_names(project_root, config_path, &pending_names);
+        true
     }
 
     pub(crate) fn persist(&mut self) -> Result<()> {
@@ -960,6 +1065,7 @@ mod tests {
 
         assert_eq!(loaded.schema_version, SCHEMA_VERSION);
         assert!(loaded.managed_server_names.is_empty());
+        assert!(loaded.pending_managed_server_names.is_empty());
         assert_eq!(
             loaded.configs["legacy-config"].original_content.as_deref(),
             Some(original_content)
@@ -970,6 +1076,27 @@ mod tests {
         let persisted: serde_json::Value =
             serde_json::from_slice(&fs::read(&store.state_path).unwrap()).unwrap();
         assert_eq!(persisted["schema_version"], SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn schema_two_manifest_without_pending_names_remains_readable() {
+        let temp = TempDir::new().unwrap();
+        let project = temp.path().join("project");
+        let data_root = temp.path().join("local-data");
+        fs::create_dir_all(&project).unwrap();
+        let store = McpOwnershipStore::open_at(&project, &data_root).unwrap();
+        fs::create_dir_all(store.state_path.parent().unwrap()).unwrap();
+        let manifest = serde_json::json!({
+            "schema_version": SCHEMA_VERSION,
+            "project_id": store.project_id(),
+            "configs": {},
+            "managed_server_names": {}
+        });
+        fs::write(&store.state_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+        let loaded = store.read_existing_read_only().unwrap().unwrap();
+
+        assert!(loaded.pending_managed_server_names.is_empty());
     }
 
     #[test]

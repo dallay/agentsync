@@ -2320,6 +2320,13 @@ pub struct McpGenerator {
     merge_strategy: McpMergeStrategy,
 }
 
+struct McpGenerationOptions<'a> {
+    dry_run: bool,
+    ownership: Option<(&'a McpOwnershipStore, &'a BTreeSet<String>)>,
+    allow_rebase: bool,
+    after_staging: Box<dyn FnOnce() -> Result<()> + 'a>,
+}
+
 impl McpGenerator {
     /// Create a new MCP generator from an iterator of server configurations.
     pub fn new<I>(servers: I, merge_strategy: McpMergeStrategy) -> Self
@@ -2452,6 +2459,32 @@ impl McpGenerator {
         ownership: Option<(&McpOwnershipStore, &BTreeSet<String>)>,
         allow_rebase: bool,
     ) -> Result<McpSyncResult> {
+        self.generate_for_agent_with_servers_and_hook(
+            agent,
+            project_root,
+            enabled_servers,
+            McpGenerationOptions {
+                dry_run,
+                ownership,
+                allow_rebase,
+                after_staging: Box::new(|| Ok(())),
+            },
+        )
+    }
+
+    fn generate_for_agent_with_servers_and_hook(
+        &self,
+        agent: McpAgent,
+        project_root: &Path,
+        enabled_servers: &BTreeMap<&str, &McpServerConfig>,
+        options: McpGenerationOptions<'_>,
+    ) -> Result<McpSyncResult> {
+        let McpGenerationOptions {
+            dry_run,
+            ownership,
+            allow_rebase,
+            after_staging,
+        } = options;
         let mut result = McpSyncResult::default();
         let formatter = agent.formatter();
         let config_path = match agent.resolved_config_path(project_root) {
@@ -2487,17 +2520,22 @@ impl McpGenerator {
                 result.skipped += 1;
                 return Ok(result);
             }
-            let previously_managed_server_names = locked
-                .manifest()
-                .managed_server_names
-                .get(&config_id)
-                .cloned();
             let _destination_lock = fatal_mcp(store.lock_config_path(&config_path))?;
             let current_content = fatal_mcp(read_mcp_config_if_regular(
                 agent,
                 project_root,
                 &config_path,
             ))?;
+            let pending_names_resolved = locked.resolve_pending_managed_server_names(
+                project_root,
+                &config_path,
+                current_content.as_deref(),
+            );
+            let previously_managed_server_names = locked
+                .manifest()
+                .managed_server_names
+                .get(&config_id)
+                .cloned();
             let unmanaged_server_names = if self.merge_strategy == McpMergeStrategy::Merge
                 && formatter.preserve_unmanaged_on_merge()
             {
@@ -2536,14 +2574,21 @@ impl McpGenerator {
                     &config_path,
                     &managed_server_names,
                 );
-                if owners_changed || journal_changed || managed_names_changed {
-                    fatal_mcp(locked.persist())?;
-                }
+                let pending_names_cleared =
+                    locked.clear_pending_managed_server_names(project_root, &config_path);
                 fatal_mcp(set_mcp_restricted_permissions(
                     agent,
                     project_root,
                     &config_path,
                 ))?;
+                if owners_changed
+                    || journal_changed
+                    || managed_names_changed
+                    || pending_names_cleared
+                    || pending_names_resolved
+                {
+                    fatal_mcp(locked.persist())?;
+                }
                 result.skipped += 1;
                 return Ok(result);
             }
@@ -2556,7 +2601,11 @@ impl McpGenerator {
                 &content,
                 allow_rebase,
             ))?;
-            locked.set_managed_server_names(project_root, &config_path, &managed_server_names);
+            locked.set_pending_managed_server_names(
+                project_root,
+                &config_path,
+                &managed_server_names,
+            );
             fatal_mcp(locked.persist())?;
             if fatal_mcp(read_mcp_config_if_regular(
                 agent,
@@ -2577,13 +2626,15 @@ impl McpGenerator {
                 &config_path,
                 &content,
                 Some(current_content.as_deref()),
-                || Ok(()),
+                after_staging,
             ))?;
             fatal_mcp(set_mcp_restricted_permissions(
                 agent,
                 project_root,
                 &config_path,
             ))?;
+            locked.promote_pending_managed_server_names(project_root, &config_path);
+            fatal_mcp(locked.persist())?;
             if was_existing {
                 println!(
                     "  {} Updated MCP config: {}",
@@ -2616,10 +2667,6 @@ impl McpGenerator {
             result.skipped += 1;
             return Ok(result);
         }
-        let previously_managed_server_names = config_id
-            .as_ref()
-            .and_then(|config_id| manifest.as_ref()?.managed_server_names.get(config_id));
-
         let current_content = if ownership.is_some() {
             fatal_mcp(read_mcp_config_if_regular(
                 agent,
@@ -2629,6 +2676,11 @@ impl McpGenerator {
         } else {
             read_mcp_config_if_regular(agent, project_root, &config_path)?
         };
+        let previously_managed_server_names = config_id.as_ref().and_then(|config_id| {
+            manifest
+                .as_ref()?
+                .managed_server_names_for_content(config_id, current_content.as_deref())
+        });
         let unmanaged_server_names = if self.merge_strategy == McpMergeStrategy::Merge
             && formatter.preserve_unmanaged_on_merge()
         {
@@ -3743,6 +3795,262 @@ command = "remove-cmd"
         assert!(error.to_string().contains("changed after staging"));
         assert_eq!(fs::read_to_string(&config_path).unwrap(), external_edit);
         assert!(store.read_existing().unwrap().is_some());
+    }
+
+    #[test]
+    fn failed_junie_publication_keeps_previous_managed_names_for_retry() {
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = temp_dir.path().join("project");
+        fs::create_dir_all(&project_root).unwrap();
+        let config_path = project_root.join(".junie/mcp/mcp.json");
+        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        fs::write(
+            &config_path,
+            r#"{"nativeSettings":{"profile":"project"},"mcpServers":{"local":{"command":"local-mcp"}}}"#,
+        )
+        .unwrap();
+
+        let server_a = create_test_server();
+        let server_b = create_test_server();
+        let all_servers = BTreeMap::from([("server-a", &server_a), ("server-b", &server_b)]);
+        let only_server_b = BTreeMap::from([("server-b", &server_b)]);
+        let owners = BTreeSet::from(["junie".to_string()]);
+        let store =
+            McpOwnershipStore::open_at(&project_root, &temp_dir.path().join("local-data")).unwrap();
+        let generator = McpGenerator::new(BTreeMap::new(), McpMergeStrategy::Merge);
+
+        generator
+            .generate_for_agent_with_servers(
+                McpAgent::Junie,
+                &project_root,
+                &all_servers,
+                false,
+                Some((&store, &owners)),
+                false,
+            )
+            .unwrap();
+
+        let error = generator
+            .generate_for_agent_with_servers_and_hook(
+                McpAgent::Junie,
+                &project_root,
+                &only_server_b,
+                McpGenerationOptions {
+                    dry_run: false,
+                    ownership: Some((&store, &owners)),
+                    allow_rebase: false,
+                    after_staging: Box::new(|| anyhow::bail!("injected staging failure")),
+                },
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("injected staging failure"));
+
+        generator
+            .generate_for_agent_with_servers(
+                McpAgent::Junie,
+                &project_root,
+                &only_server_b,
+                false,
+                Some((&store, &owners)),
+                false,
+            )
+            .unwrap();
+
+        let generated: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+        assert!(
+            generated["mcpServers"].get("server-a").is_none(),
+            "a failed publication must not make a previously managed server look unmanaged"
+        );
+        assert_eq!(
+            generated["mcpServers"]["server-b"]["command"],
+            server_b.command.as_deref().unwrap()
+        );
+        assert_eq!(generated["mcpServers"]["local"]["command"], "local-mcp");
+    }
+
+    #[test]
+    fn junie_retry_promotes_pending_names_after_config_was_published() {
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = temp_dir.path().join("project");
+        fs::create_dir_all(&project_root).unwrap();
+        let config_path = project_root.join(".junie/mcp/mcp.json");
+        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        let current_content = r#"{"nativeSettings":{"profile":"project"},"mcpServers":{"server-a":{"command":"old-a"},"server-b":{"command":"old-b"},"local":{"command":"local-mcp"}}}"#;
+        fs::write(&config_path, current_content).unwrap();
+
+        let server_b = create_test_server();
+        let only_server_b = BTreeMap::from([("server-b", &server_b)]);
+        let previously_managed = BTreeSet::from(["server-a".to_string(), "server-b".to_string()]);
+        let next_managed = BTreeSet::from(["server-b".to_string()]);
+        let owners = BTreeSet::from(["junie".to_string()]);
+        let store =
+            McpOwnershipStore::open_at(&project_root, &temp_dir.path().join("local-data")).unwrap();
+        let generator = McpGenerator::new(BTreeMap::new(), McpMergeStrategy::Merge);
+        let formatter = McpAgent::Junie.formatter();
+        let unmanaged = unmanaged_server_names_from_current(
+            formatter.as_ref(),
+            Some(current_content),
+            Some(&previously_managed),
+        )
+        .unwrap();
+        let applied_content = generator
+            .resolve_config_content(
+                formatter.as_ref(),
+                Some(current_content),
+                &only_server_b,
+                unmanaged.as_ref(),
+            )
+            .unwrap();
+
+        let mut locked = store.lock().unwrap();
+        locked
+            .record_before_write(
+                &project_root,
+                &config_path,
+                owners.clone(),
+                Some(current_content),
+                &applied_content,
+            )
+            .unwrap();
+        locked.set_managed_server_names(&project_root, &config_path, &previously_managed);
+        locked.set_pending_managed_server_names(&project_root, &config_path, &next_managed);
+        locked.persist().unwrap();
+        drop(locked);
+
+        fs::write(&config_path, &applied_content).unwrap();
+        generator
+            .generate_for_agent_with_servers(
+                McpAgent::Junie,
+                &project_root,
+                &only_server_b,
+                false,
+                Some((&store, &owners)),
+                false,
+            )
+            .unwrap();
+
+        let generated: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+        assert!(generated["mcpServers"].get("server-a").is_none());
+        let manifest = store.read_existing().unwrap().unwrap();
+        let config_id = store.config_path_id(&project_root, &config_path);
+        assert_eq!(
+            manifest.managed_server_names.get(&config_id),
+            Some(&next_managed)
+        );
+        assert!(
+            !manifest
+                .pending_managed_server_names
+                .contains_key(&config_id)
+        );
+    }
+
+    #[test]
+    fn empty_junie_cleanup_finalizes_empty_pending_names() {
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = temp_dir.path().join("project");
+        fs::create_dir_all(&project_root).unwrap();
+        let config_path = project_root.join(".junie/mcp/mcp.json");
+        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        fs::write(
+            &config_path,
+            r#"{"nativeSettings":{"profile":"project"},"mcpServers":{"local":{"command":"local-mcp"}}}"#,
+        )
+        .unwrap();
+
+        let server_a = create_test_server();
+        let only_server_a = BTreeMap::from([("server-a", &server_a)]);
+        let no_servers = BTreeMap::new();
+        let owners = BTreeSet::from(["junie".to_string()]);
+        let store =
+            McpOwnershipStore::open_at(&project_root, &temp_dir.path().join("local-data")).unwrap();
+        let generator = McpGenerator::new(BTreeMap::new(), McpMergeStrategy::Merge);
+
+        generator
+            .generate_for_agent_with_servers(
+                McpAgent::Junie,
+                &project_root,
+                &only_server_a,
+                false,
+                Some((&store, &owners)),
+                false,
+            )
+            .unwrap();
+        generator
+            .generate_for_agent_with_servers(
+                McpAgent::Junie,
+                &project_root,
+                &no_servers,
+                false,
+                Some((&store, &owners)),
+                false,
+            )
+            .unwrap();
+
+        let generated: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+        assert!(generated["mcpServers"].get("server-a").is_none());
+        assert_eq!(generated["mcpServers"]["local"]["command"], "local-mcp");
+        let manifest = store.read_existing().unwrap().unwrap();
+        let config_id = store.config_path_id(&project_root, &config_path);
+        assert!(!manifest.managed_server_names.contains_key(&config_id));
+        assert!(
+            !manifest
+                .pending_managed_server_names
+                .contains_key(&config_id)
+        );
+    }
+
+    #[test]
+    fn junie_dry_run_does_not_mutate_pending_ownership_state() {
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = temp_dir.path().join("project");
+        fs::create_dir_all(&project_root).unwrap();
+        let config_path = project_root.join(".junie/mcp/mcp.json");
+        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        let current_content = r#"{"nativeSettings":{"profile":"project"},"mcpServers":{"server-a":{"command":"old-a"},"server-b":{"command":"old-b"},"local":{"command":"local-mcp"}}}"#;
+        fs::write(&config_path, current_content).unwrap();
+
+        let server_b = create_test_server();
+        let only_server_b = BTreeMap::from([("server-b", &server_b)]);
+        let previously_managed = BTreeSet::from(["server-a".to_string(), "server-b".to_string()]);
+        let next_managed = BTreeSet::from(["server-b".to_string()]);
+        let owners = BTreeSet::from(["junie".to_string()]);
+        let store =
+            McpOwnershipStore::open_at(&project_root, &temp_dir.path().join("local-data")).unwrap();
+
+        let mut locked = store.lock().unwrap();
+        locked
+            .record_before_write(
+                &project_root,
+                &config_path,
+                owners.clone(),
+                Some(current_content),
+                "applied config",
+            )
+            .unwrap();
+        locked.set_managed_server_names(&project_root, &config_path, &previously_managed);
+        locked.set_pending_managed_server_names(&project_root, &config_path, &next_managed);
+        locked.persist().unwrap();
+        drop(locked);
+
+        let journal_before =
+            serde_json::to_value(store.read_existing_read_only().unwrap().unwrap()).unwrap();
+        let config_before = fs::read(&config_path).unwrap();
+        let generator = McpGenerator::new(BTreeMap::new(), McpMergeStrategy::Merge);
+        generator
+            .generate_for_agent_with_servers(
+                McpAgent::Junie,
+                &project_root,
+                &only_server_b,
+                true,
+                Some((&store, &owners)),
+                false,
+            )
+            .unwrap();
+
+        let journal_after =
+            serde_json::to_value(store.read_existing_read_only().unwrap().unwrap()).unwrap();
+        assert_eq!(journal_after, journal_before);
+        assert_eq!(fs::read(&config_path).unwrap(), config_before);
     }
 
     #[test]

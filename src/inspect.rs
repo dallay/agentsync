@@ -6,6 +6,7 @@
 use crate::Linker;
 use crate::config::{Config, McpServerConfig, SyncType};
 use crate::mcp::McpAgent;
+use crate::mcp_ownership::McpOwnershipStore;
 use crate::plugins::PluginInspectError;
 use crate::status::{
     AgentStatusEntry, DestinationKind, StatusIssueKind, collect_agent_status_entries, paths_match,
@@ -544,7 +545,18 @@ fn resolve_mcp(
     } else {
         BTreeMap::new()
     };
-    let existing_names = existing_servers.keys().cloned().collect::<Vec<_>>();
+    let mut existing_names = existing_servers.keys().cloned().collect::<Vec<_>>();
+    if agent == McpAgent::Junie {
+        let store = McpOwnershipStore::open(root)?;
+        if let Some(manifest) = store.read_existing_read_only()? {
+            let config_id = store.config_path_id(root, &path);
+            if let Some(managed_names) =
+                manifest.managed_server_names_for_content(&config_id, existing_content.as_deref())
+            {
+                existing_names.retain(|name| !managed_names.contains(name));
+            }
+        }
+    }
     let projected = config
         .mcp_servers
         .iter()
