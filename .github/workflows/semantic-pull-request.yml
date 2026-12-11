@@ -7,4 +7,6 @@ on:
 jobs:
   main:
     uses: dallay/common-actions/.github/workflows/semantic-pr.yml@41955beeb4a91c4d982d4811b07cd7ffa347ecd2 # v2.9.3
+    secrets:
+      github-token: ${{ secrets.GITHUB_TOKEN }}
 
