@@ -121,6 +121,7 @@ pub struct McpReport {
     pub enabled: bool,
     pub merge_strategy: String,
     pub destination: Option<String>,
+    pub config_exists: bool,
     pub servers: Vec<McpServerReport>,
     pub existing_server_names: Vec<String>,
 }
@@ -154,6 +155,24 @@ pub fn resolve_configuration(
     let linker = Linker::new(config.clone(), config_path.to_path_buf());
     let mut diagnostics = Vec::new();
     let Some(agent) = config.agents.get(&agent_name) else {
+        if McpAgent::from_id(&agent_name).is_some() {
+            let mcp = resolve_mcp(
+                config,
+                config_path,
+                &agent_name,
+                &project_root,
+                &mut diagnostics,
+            )?;
+            return Ok(ResolvedConfiguration {
+                schema_version: INSPECT_SCHEMA_VERSION,
+                scope: INSPECT_SCOPE.into(),
+                agent: agent_name,
+                items: vec![],
+                mcp,
+                diagnostics,
+                scope_notice: SCOPE_NOTICE.into(),
+            });
+        }
         diagnostics.push(Diagnostic { code: DiagnosticCode::AgentNotConfigured, severity: DiagnosticSeverity::Warning, target: None, path: None, message: "Agent is not configured in agentsync.toml; AgentSync-managed configuration is unknown.".into() });
         return Ok(ResolvedConfiguration {
             schema_version: INSPECT_SCHEMA_VERSION,
@@ -466,6 +485,7 @@ fn empty_mcp_report() -> McpReport {
         enabled: false,
         merge_strategy: "merge".into(),
         destination: None,
+        config_exists: false,
         servers: vec![],
         existing_server_names: vec![],
     }
@@ -500,6 +520,7 @@ fn resolve_mcp(
             }
             .into(),
             destination: None,
+            config_exists: false,
             servers: vec![],
             existing_server_names: vec![],
         });
@@ -508,6 +529,7 @@ fn resolve_mcp(
         return Ok(empty_mcp_report());
     };
     let dest = portable_path(root, &path);
+    let config_exists = path.is_file();
     let existing_content = std::fs::read_to_string(&path).ok();
     let existing_servers = if let Some(content) = existing_content.as_deref() {
         agent
@@ -620,6 +642,7 @@ fn resolve_mcp(
         }
         .into(),
         destination: Some(dest),
+        config_exists,
         servers,
         existing_server_names: existing_unmanaged,
     })

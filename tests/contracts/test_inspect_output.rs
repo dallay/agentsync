@@ -753,3 +753,61 @@ fn inspect_redacts_sensitive_assignment_variants() {
     assert!(!stdout.contains("CANARY_AUTH_SECRET"));
     assert!(!stdout.contains("CANARY_CLIENT_SECRET"));
 }
+
+#[test]
+fn inspect_junie_reports_mcp_config_existence() {
+    let project = project();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    let mut config = std::fs::read_to_string(&config_path).unwrap();
+    config.push_str("\n[agents.junie]\nenabled = true\n");
+    std::fs::write(&config_path, config).unwrap();
+
+    let output = inspect(&project, "junie", false);
+    assert!(output.status.success());
+    let missing: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(missing["agent"], "junie");
+    assert_eq!(missing["mcp"]["destination"], ".junie/mcp/mcp.json");
+    assert_eq!(missing["mcp"]["config_exists"], false);
+
+    let mcp_path = project.path().join(".junie/mcp/mcp.json");
+    std::fs::create_dir_all(mcp_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &mcp_path,
+        r#"{"mcpServers":{"local":{"command":"local-server"}}}"#,
+    )
+    .unwrap();
+
+    let output = inspect(&project, "junie", false);
+    assert!(output.status.success());
+    let existing: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(existing["mcp"]["config_exists"], true);
+    assert_eq!(existing["mcp"]["existing_server_names"][0], "local");
+}
+
+#[test]
+fn inspect_junie_reports_mcp_without_agent_configuration() {
+    let project = project();
+    let mcp_path = project.path().join(".junie/mcp/mcp.json");
+    std::fs::create_dir_all(mcp_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &mcp_path,
+        r#"{"mcpServers":{"local":{"command":"local-server"}}}"#,
+    )
+    .unwrap();
+
+    let output = inspect(&project, "junie", false);
+    assert!(output.status.success());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["agent"], "junie");
+    assert_eq!(value["items"], serde_json::json!([]));
+    assert_eq!(value["mcp"]["destination"], ".junie/mcp/mcp.json");
+    assert_eq!(value["mcp"]["config_exists"], true);
+    assert_eq!(value["mcp"]["existing_server_names"][0], "local");
+    assert!(
+        value["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|diagnostic| diagnostic["code"] != "agent-not-configured")
+    );
+}

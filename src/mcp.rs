@@ -75,6 +75,8 @@ pub enum McpAgent {
     ZCode,
     /// MiniMax Code (.mcp.json)
     MiniMax,
+    /// Junie (.junie/mcp/mcp.json)
+    Junie,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +172,14 @@ impl McpAgent {
                 global: false,
                 notes: "Project-level standard format",
             },
+            Self::Junie => McpAgentDocumentation {
+                id: "junie",
+                name: "Junie",
+                destination: ".junie/mcp/mcp.json",
+                format: "JSON",
+                global: false,
+                notes: "Standard format; preserves other project settings",
+            },
         }
     }
     /// Get all supported agents
@@ -185,6 +195,7 @@ impl McpAgent {
             McpAgent::OpenCode,
             McpAgent::ZCode,
             McpAgent::MiniMax,
+            McpAgent::Junie,
         ]
     }
 
@@ -201,6 +212,7 @@ impl McpAgent {
             McpAgent::OpenCode => "opencode",
             McpAgent::ZCode => "zcode",
             McpAgent::MiniMax => "minimax",
+            McpAgent::Junie => "junie",
         }
     }
 
@@ -217,6 +229,7 @@ impl McpAgent {
             McpAgent::OpenCode => "OpenCode",
             McpAgent::ZCode => "Z-Code",
             McpAgent::MiniMax => "MiniMax Code",
+            McpAgent::Junie => "Junie",
         }
     }
 
@@ -244,6 +257,7 @@ impl McpAgent {
             McpAgent::OpenCode => "opencode.json",
             McpAgent::ZCode => ".zcode/config.json",
             McpAgent::MiniMax => ".mcp.json",
+            McpAgent::Junie => ".junie/mcp/mcp.json",
         }
     }
 
@@ -279,6 +293,7 @@ impl McpAgent {
             McpAgent::OpenCode => Box::new(OpenCodeFormatter),
             McpAgent::ZCode => Box::new(ZCodeFormatter),
             McpAgent::MiniMax => Box::new(MiniMaxFormatter),
+            McpAgent::Junie => Box::new(JunieFormatter),
         }
     }
 
@@ -295,6 +310,7 @@ impl McpAgent {
             "opencode" => Some(McpAgent::OpenCode),
             "zcode" => Some(McpAgent::ZCode),
             "minimax" => Some(McpAgent::MiniMax),
+            "junie" => Some(McpAgent::Junie),
             _ => None,
         }
     }
@@ -352,6 +368,35 @@ pub trait McpFormatter: Send + Sync {
     /// settings in their config files and we shouldn't clobber them.
     fn preserve_on_overwrite(&self) -> bool {
         false
+    }
+
+    /// Whether merge mode needs the ownership snapshot to distinguish unmanaged
+    /// entries from removed declarations.
+    fn preserve_unmanaged_on_merge(&self) -> bool {
+        false
+    }
+
+    /// Merge using the server names from the original pre-apply config as the
+    /// unmanaged baseline. `None` means no ownership snapshot is available.
+    fn merge_with_unmanaged_servers(
+        &self,
+        existing_content: &str,
+        new_servers: &BTreeMap<&str, &McpServerConfig>,
+        _unmanaged_server_names: Option<&BTreeSet<String>>,
+    ) -> Result<String> {
+        self.merge(existing_content, new_servers)
+    }
+}
+
+fn unmanaged_server_names_from_snapshot(
+    formatter: &dyn McpFormatter,
+    original_content: Option<&str>,
+) -> Result<BTreeSet<String>> {
+    match original_content {
+        Some(content) => formatter
+            .parse_existing(content)
+            .map(|servers| servers.into_keys().collect()),
+        None => Ok(BTreeSet::new()),
     }
 }
 
@@ -1132,6 +1177,94 @@ impl McpFormatter for MiniMaxFormatter {
             new_servers,
             "Failed to parse existing MiniMax MCP config as JSON",
         )
+    }
+}
+
+/// Formatter for Junie (.junie/mcp/mcp.json), which uses the standard MCP
+/// server shape and keeps other project settings in the same file.
+#[derive(Debug)]
+pub struct JunieFormatter;
+
+fn merge_junie_config(
+    existing_content: &str,
+    new_servers: &BTreeMap<&str, &McpServerConfig>,
+    unmanaged_server_names: Option<&BTreeSet<String>>,
+) -> Result<String> {
+    let mut existing_doc: Value = serde_json::from_str(existing_content)
+        .context("Failed to parse existing Junie MCP config as JSON")?;
+    let mut existing_servers = if let Some(obj) = existing_doc
+        .get_mut("mcpServers")
+        .and_then(|value| value.as_object_mut())
+    {
+        std::mem::take(obj).into_iter().collect()
+    } else {
+        BTreeMap::new()
+    };
+
+    if let Some(unmanaged_server_names) = unmanaged_server_names {
+        existing_servers.retain(|name, _| {
+            unmanaged_server_names.contains(name) || new_servers.contains_key(name.as_str())
+        });
+    }
+
+    for (name, config) in new_servers {
+        existing_servers.insert((*name).to_string(), server_to_json(config));
+    }
+
+    if let Some(doc_obj) = existing_doc.as_object_mut() {
+        doc_obj.insert(
+            "mcpServers".to_string(),
+            Value::Object(json_map_from_values(existing_servers)),
+        );
+    } else {
+        existing_doc = json!({
+            "mcpServers": json_map_from_values(existing_servers)
+        });
+    }
+
+    serde_json::to_string_pretty(&existing_doc).context("Failed to serialize merged Junie config")
+}
+
+impl McpFormatter for JunieFormatter {
+    fn format(&self, servers: &BTreeMap<&str, &McpServerConfig>) -> Value {
+        format_standard_mcp(servers)
+    }
+
+    fn parse_existing(&self, content: &str) -> Result<BTreeMap<String, Value>> {
+        parse_standard_mcp(content, "Failed to parse existing Junie MCP config as JSON")
+    }
+
+    fn merge(
+        &self,
+        existing_content: &str,
+        new_servers: &BTreeMap<&str, &McpServerConfig>,
+    ) -> Result<String> {
+        merge_junie_config(existing_content, new_servers, None)
+    }
+
+    fn merge_with_unmanaged_servers(
+        &self,
+        existing_content: &str,
+        new_servers: &BTreeMap<&str, &McpServerConfig>,
+        unmanaged_server_names: Option<&BTreeSet<String>>,
+    ) -> Result<String> {
+        merge_junie_config(existing_content, new_servers, unmanaged_server_names)
+    }
+
+    fn cleanup_removed_servers(
+        &self,
+        existing_content: &str,
+        new_servers: &BTreeMap<&str, &McpServerConfig>,
+    ) -> Result<String> {
+        merge_junie_config(existing_content, new_servers, Some(&BTreeSet::new()))
+    }
+
+    fn preserve_on_overwrite(&self) -> bool {
+        true
+    }
+
+    fn preserve_unmanaged_on_merge(&self) -> bool {
+        true
     }
 }
 
@@ -2218,6 +2351,7 @@ impl McpGenerator {
         formatter: &dyn McpFormatter,
         current_content: Option<&str>,
         enabled_servers: &BTreeMap<&str, &McpServerConfig>,
+        unmanaged_server_names: Option<&BTreeSet<String>>,
     ) -> Result<String> {
         if let Some(existing) =
             current_content.filter(|_| self.merge_strategy == McpMergeStrategy::Merge)
@@ -2228,7 +2362,13 @@ impl McpGenerator {
                 .filter(|name| !enabled_servers.contains_key(name.as_str()))
                 .collect();
 
-            let merged = if !removed_servers.is_empty() {
+            let merged = if formatter.preserve_unmanaged_on_merge() {
+                formatter.merge_with_unmanaged_servers(
+                    existing,
+                    enabled_servers,
+                    unmanaged_server_names,
+                )?
+            } else if !removed_servers.is_empty() {
                 if existing_servers.len() != enabled_servers.len() {
                     formatter.cleanup_removed_servers(existing, enabled_servers)?
                 } else {
@@ -2333,10 +2473,29 @@ impl McpGenerator {
                 project_root,
                 &config_path,
             ))?;
+            let unmanaged_server_names = if self.merge_strategy == McpMergeStrategy::Merge
+                && formatter.preserve_unmanaged_on_merge()
+            {
+                let config_id = store.config_path_id(project_root, &config_path);
+                locked
+                    .manifest()
+                    .configs
+                    .get(&config_id)
+                    .map(|record| {
+                        unmanaged_server_names_from_snapshot(
+                            formatter.as_ref(),
+                            record.original_content.as_deref(),
+                        )
+                    })
+                    .transpose()?
+            } else {
+                None
+            };
             let content = self.resolve_config_content(
                 formatter.as_ref(),
                 current_content.as_deref(),
                 enabled_servers,
+                unmanaged_server_names.as_ref(),
             )?;
             let was_existing = current_content.is_some();
             if current_content.as_deref() == Some(content.as_str()) {
@@ -2428,10 +2587,36 @@ impl McpGenerator {
         } else {
             read_mcp_config_if_regular(agent, project_root, &config_path)?
         };
+        let unmanaged_server_names = if self.merge_strategy == McpMergeStrategy::Merge
+            && formatter.preserve_unmanaged_on_merge()
+        {
+            let manifest = if let Some((store, _)) = ownership {
+                fatal_mcp(store.read_existing_read_only())?
+            } else {
+                None
+            };
+            ownership
+                .map(|(store, _)| store.config_path_id(project_root, &config_path))
+                .and_then(|config_id| {
+                    manifest
+                        .as_ref()
+                        .and_then(|manifest| manifest.configs.get(&config_id))
+                })
+                .map(|record| {
+                    unmanaged_server_names_from_snapshot(
+                        formatter.as_ref(),
+                        record.original_content.as_deref(),
+                    )
+                })
+                .transpose()?
+        } else {
+            None
+        };
         let content = self.resolve_config_content(
             formatter.as_ref(),
             current_content.as_deref(),
             enabled_servers,
+            unmanaged_server_names.as_ref(),
         )?;
 
         // Check if content has changed before writing to avoid redundant I/O
@@ -2763,7 +2948,7 @@ mod tests {
     #[test]
     fn test_agent_all_returns_all_agents() {
         let agents = McpAgent::all();
-        assert_eq!(agents.len(), 10);
+        assert_eq!(agents.len(), 11);
         assert!(agents.contains(&McpAgent::ClaudeCode));
         assert!(agents.contains(&McpAgent::ClaudeDesktop));
         assert!(agents.contains(&McpAgent::GithubCopilot));
@@ -2774,6 +2959,7 @@ mod tests {
         assert!(agents.contains(&McpAgent::OpenCode));
         assert!(agents.contains(&McpAgent::ZCode));
         assert!(agents.contains(&McpAgent::MiniMax));
+        assert!(agents.contains(&McpAgent::Junie));
     }
 
     #[test]
@@ -2804,6 +2990,7 @@ mod tests {
         assert_eq!(McpAgent::from_id("open-code"), Some(McpAgent::OpenCode));
         assert_eq!(McpAgent::from_id("z-code"), Some(McpAgent::ZCode));
         assert_eq!(McpAgent::from_id("minimax-code"), Some(McpAgent::MiniMax));
+        assert_eq!(McpAgent::from_id("junie"), Some(McpAgent::Junie));
         assert_eq!(McpAgent::from_id("unknown"), None);
     }
 
@@ -2818,6 +3005,7 @@ mod tests {
         assert_eq!(McpAgent::OpenCode.config_path(), "opencode.json");
         assert_eq!(McpAgent::ZCode.config_path(), ".zcode/config.json");
         assert_eq!(McpAgent::MiniMax.config_path(), ".mcp.json");
+        assert_eq!(McpAgent::Junie.config_path(), ".junie/mcp/mcp.json");
     }
 
     #[test]
@@ -3423,6 +3611,7 @@ command = "remove-cmd"
                 McpAgent::ClaudeCode.formatter().as_ref(),
                 None,
                 &enabled_servers,
+                None,
             )
             .unwrap();
         fs::write(&config_path, &expected_content).unwrap();

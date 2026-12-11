@@ -14,7 +14,7 @@ configuration and filesystem tree. It contains no timestamp.
 - `scope`: always `agentsync-managed`.
 - `agent`: selected configured assistant identifier (lowercase for an unconfigured identifier).
 - `items`: configured instruction, skill, command, and other targets.
-- `mcp`: AgentSync-managed MCP declarations, plugin contributions, and existing destination names.
+- `mcp`: AgentSync-managed MCP declarations, plugin contributions, and existing destination names. It includes `config_exists`, which is `true` when the resolved MCP destination is a regular file. For a natively supported MCP agent, `inspect` reports this state even when `[agents.<id>]` is absent; `items` is empty in that case.
 - `diagnostics`: sorted typed findings.
 - `scope_notice`: explicit boundary from provider runtime-effective configuration.
 
