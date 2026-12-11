@@ -6,7 +6,6 @@ rust-version = "1.89"
 description = "A fast CLI tool to sync AI agent configurations and MCP servers across Claude, Copilot, Cursor, and more using symbolic links."
 license = "MIT"
 repository = "https://github.com/dallay/agentsync"
-homepage = "https://github.com/dallay/agentsync"
 documentation = "https://github.com/dallay/agentsync#readme"
 readme = "README.md"
 keywords = ["ai", "agents", "cli", "configuration", "mcp"]
@@ -87,7 +86,7 @@ rustix = { version = "1.1.4", features = ["fs"] }
 [target.'cfg(any(target_os = "macos", target_os = "freebsd"))'.dependencies]
 exacl = "=0.13.0"
 
-[target.'cfg(not(target_os = "linux"))'.dependencies]
+[target.'cfg(not(target_os = "linux"))'.dev-dependencies]
 renamore = "=0.3.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]

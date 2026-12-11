@@ -43,21 +43,23 @@ pub fn canonical_mcp_agent_id(id: &str) -> Option<&'static str> {
         "vscode" | "vs-code" | "vs_code" => Some("vscode"),
         "cursor" => Some("cursor"),
         "opencode" | "open-code" | "open_code" => Some("opencode"),
+        "junie" => Some("junie"),
         "zcode" | "z-code" | "z_code" => Some("zcode"),
         "minimax" | "minimax-code" | "minimax_code" | "minimaxcode" => Some("minimax"),
         _ => None,
     })
 }
 
-/// Normalize a user-provided agent identifier to a canonical non-MCP agent ID.
+/// Normalize a user-provided agent identifier to a canonical configurable-agent ID.
 ///
-/// This covers all agents that are supported via configurable symlink targets
-/// but do not have native MCP generation. Returns a canonical string for use
-/// in `known_ignore_patterns`.
+/// This covers agents supported via configurable symlink targets, including
+/// agents that also have native MCP generation. Returns a canonical string
+/// for use in `known_ignore_patterns`.
 pub fn canonical_configurable_agent_id(id: &str) -> Option<&'static str> {
     with_lowercase(id, |lower| match lower {
         // Rules-only agents with a unique rules file location
         "windsurf" => Some("windsurf"),
+        "grok" => Some("grok"),
         "cline" => Some("cline"),
         "crush" => Some("crush"),
         "amp" => Some("amp"),
@@ -138,6 +140,7 @@ pub fn known_ignore_patterns(agent_name: &str) -> &'static [&'static str] {
                 ".gemini/skills",
             ],
             "opencode" => &["opencode.json", ".opencode/command/", ".opencode/skills"],
+            "junie" => &[".junie/"],
             "zcode" => &[".zcode/config.json", ".zcode/commands/"],
             "minimax" => &[".mcp.json"],
             "cursor" => &[".cursor/mcp.json", ".cursor/skills"],
@@ -149,6 +152,7 @@ pub fn known_ignore_patterns(agent_name: &str) -> &'static [&'static str] {
     // Check configurable agents
     match canonical_configurable_agent_id(agent_name) {
         Some("windsurf") => &[".windsurf/mcp_config.json"],
+        Some("grok") => &[".grok/"],
         Some("cline") => &[".clinerules"],
         Some("crush") => &["CRUSH.md", ".crush.json"],
         Some("amp") => &[],
@@ -250,6 +254,7 @@ mod tests {
         assert_eq!(canonical_mcp_agent_id("gemini-cli"), Some("gemini"));
         assert_eq!(canonical_mcp_agent_id("vs-code"), Some("vscode"));
         assert_eq!(canonical_mcp_agent_id("open-code"), Some("opencode"));
+        assert_eq!(canonical_mcp_agent_id("junie"), Some("junie"));
         assert_eq!(canonical_mcp_agent_id("unknown"), None);
     }
 
@@ -263,6 +268,7 @@ mod tests {
             known_ignore_patterns("vscode"),
             known_ignore_patterns("vs-code")
         );
+        assert!(known_ignore_patterns("junie").contains(&".junie/"));
     }
 
     #[test]
@@ -276,6 +282,7 @@ mod tests {
     fn test_sync_filter_matches_alias_and_substring() {
         assert!(sync_filter_matches("codex", "codex-cli"));
         assert!(sync_filter_matches("codex-cli", "codex"));
+        assert!(sync_filter_matches("junie", "junie"));
         assert!(sync_filter_matches("custom-copilot-helper", "pilot"));
         assert!(!sync_filter_matches("custom-copilot-helper", "codex-cli"));
     }
@@ -346,6 +353,8 @@ mod tests {
             Some("vibe")
         );
         assert_eq!(canonical_configurable_agent_id("qwen-code"), Some("qwen"));
+        assert_eq!(canonical_configurable_agent_id("grok"), Some("grok"));
+        assert_eq!(canonical_configurable_agent_id("junie"), Some("junie"));
         assert_eq!(canonical_configurable_agent_id("unknown-xyz"), None);
     }
 
@@ -357,6 +366,11 @@ mod tests {
     fn test_known_ignore_patterns_windsurf() {
         let patterns = known_ignore_patterns("windsurf");
         assert!(patterns.contains(&".windsurf/mcp_config.json"));
+    }
+
+    #[test]
+    fn test_known_ignore_patterns_grok() {
+        assert_eq!(known_ignore_patterns("grok"), &[".grok/"]);
     }
 
     #[test]

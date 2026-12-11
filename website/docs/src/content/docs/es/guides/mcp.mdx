@@ -19,8 +19,8 @@ merge_strategy = "merge"
 
 ### Estrategia de combinación
 
-- **`merge` (predeterminada):** AgentSync lee el archivo de configuración existente del asistente, agrega los servidores definidos en TOML y conserva los que no aparecen en TOML. Si hay un conflicto con el mismo nombre de servidor, prevalece la configuración TOML.
-- **`overwrite`:** AgentSync reemplaza por completo el archivo de configuración específico del asistente con los servidores definidos en TOML.
+- **`merge` (predeterminada):** AgentSync lee el archivo de configuración existente del asistente, agrega los servidores definidos en TOML y conserva los servidores no administrados. Si hay un conflicto con el mismo nombre de servidor, prevalece la configuración TOML. Para Junie, el journal registra los nombres MCP administrados por AgentSync por separado de la instantánea de restauración. `merge` conserva los demás nombres de servidor, incluidos los agregados después del primer `apply`, y quita los servidores previamente administrados que ya no están declarados. Si no quedan servidores habilitados, `apply` solo limpia un destino de Junie que ya figure en el journal.
+- **`overwrite`:** AgentSync reemplaza la lista de servidores MCP con los servidores definidos en TOML. Los formatos que conservan ajustes nativos, incluido Junie, mantienen los campos de nivel superior no relacionados.
 
 ### Revertir configuraciones MCP
 
@@ -37,7 +37,7 @@ Si se omite una restauración, guarda o resuelve de forma segura las ediciones p
 
 Si no existe un journal de una versión anterior de AgentSync, `revert` no puede reconstruir el archivo previo a `apply`. Deja la configuración MCP intacta y, cuando corresponde, muestra una advertencia; no elimina servidores según sus nombres o valores. Revertir salida MCP generada por plugins usa la misma instantánea y no resuelve, materializa ni ejecuta plugins.
 
-Este mecanismo de instantáneas se aplica de manera uniforme a los 10 formatos MCP, incluidos Claude Desktop (configuración global), Gemini CLI, OpenCode y Z-Code, cuyos archivos pueden incluir ajustes de nivel superior junto a la lista de servidores. La restauración exacta en bytes conserva esos ajustes, por lo que no hace falta lógica de eliminación específica para cada formato.
+Este mecanismo de instantáneas se aplica de manera uniforme a los 11 formatos MCP, incluidos Claude Desktop (configuración global), Gemini CLI, OpenCode, Z-Code y Junie, cuyos archivos pueden incluir ajustes de nivel superior junto a la lista de servidores. La restauración exacta en bytes conserva esos ajustes, por lo que no hace falta lógica de eliminación específica para cada formato.
 
 #### Ubicación y privacidad del journal
 
@@ -66,6 +66,7 @@ La configuración MCP de Claude Desktop es global, pero el registro del journal 
 - **OpenCode** — `opencode.json` (ID de agente: `opencode`) — JSON; formato estándar
 - **Z-Code** — `.zcode/config.json` (ID de agente: `zcode`) — JSON; usa el objeto `mcp.servers` y conserva otros ajustes de Z-Code
 - **MiniMax Code** — `.mcp.json` (ID de agente: `minimax`) — JSON; formato estándar de proyecto
+- **Junie** — `.junie/mcp/mcp.json` (ID de agente: `junie`) — JSON; formato estándar; conserva otros ajustes del proyecto
 {/* agentsync:mcp:end */}
 
 ## Definir servidores
@@ -126,6 +127,7 @@ Model Context Protocol (MCP) permite definir servidores de backend para asistent
 3. están **incluidos en la ejecución actual** (coinciden con el filtro `--agents` o con `default_agents`).
 
 Los agentes que no estén definidos en tu configuración no recibirán archivos MCP, aunque sean compatibles.
+Para generar MCP de Junie, agrega `[agents.junie]` con `enabled = true`. `agentsync inspect --agent junie` puede informar el estado MCP de Junie aunque esa sección no exista.
 
 ```toml
 # Ejemplo: solo claude, copilot y gemini recibirán configuraciones MCP
