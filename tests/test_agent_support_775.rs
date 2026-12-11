@@ -121,6 +121,7 @@ fn issue_775_junie_overwrite_replaces_servers_and_preserves_native_settings() {
 #[test]
 fn issue_775_junie_generation_is_idempotent() {
     let project = TempDir::new().unwrap();
+    let data_dir = TempDir::new().unwrap();
     let agents_dir = project.path().join(".agents");
     fs::create_dir_all(&agents_dir).unwrap();
     fs::write(
@@ -142,6 +143,7 @@ enabled = true
         Command::new(env!("CARGO_BIN_EXE_agentsync"))
             .current_dir(project.path())
             .env("AGENTSYNC_NO_UPDATE_CHECK", "1")
+            .env("AGENTSYNC_DATA_DIR", data_dir.path())
             .args(["apply", "--no-gitignore"])
             .output()
             .unwrap()
@@ -172,6 +174,7 @@ enabled = true
 #[test]
 fn issue_775_junie_reapply_keeps_unmanaged_and_removes_obsolete_managed_servers() {
     let project = TempDir::new().unwrap();
+    let data_dir = TempDir::new().unwrap();
     let config_path = project.path().join(".agents/agentsync.toml");
     fs::create_dir_all(config_path.parent().unwrap()).unwrap();
     fs::write(
@@ -199,6 +202,7 @@ enabled = true
         Command::new(env!("CARGO_BIN_EXE_agentsync"))
             .current_dir(project.path())
             .env("AGENTSYNC_NO_UPDATE_CHECK", "1")
+            .env("AGENTSYNC_DATA_DIR", data_dir.path())
             .args(["apply", "--no-gitignore"])
             .output()
             .unwrap()
@@ -253,6 +257,7 @@ enabled = true
 #[test]
 fn issue_775_junie_removes_managed_servers_when_the_last_server_is_disabled() {
     let project = TempDir::new().unwrap();
+    let data_dir = TempDir::new().unwrap();
     let config_path = project.path().join(".agents/agentsync.toml");
     fs::create_dir_all(config_path.parent().unwrap()).unwrap();
     fs::write(
@@ -280,6 +285,7 @@ enabled = true
         Command::new(env!("CARGO_BIN_EXE_agentsync"))
             .current_dir(project.path())
             .env("AGENTSYNC_NO_UPDATE_CHECK", "1")
+            .env("AGENTSYNC_DATA_DIR", data_dir.path())
             .args(["apply", "--no-gitignore"])
             .output()
             .unwrap()
@@ -330,6 +336,7 @@ enabled = true
 #[test]
 fn issue_775_junie_overwrite_removes_last_managed_server_when_disabled() {
     let project = TempDir::new().unwrap();
+    let data_dir = TempDir::new().unwrap();
     let config_path = project.path().join(".agents/agentsync.toml");
     fs::create_dir_all(config_path.parent().unwrap()).unwrap();
     fs::write(
@@ -353,6 +360,7 @@ enabled = true
         Command::new(env!("CARGO_BIN_EXE_agentsync"))
             .current_dir(project.path())
             .env("AGENTSYNC_NO_UPDATE_CHECK", "1")
+            .env("AGENTSYNC_DATA_DIR", data_dir.path())
             .args(["apply", "--no-gitignore"])
             .output()
             .unwrap()
@@ -396,6 +404,7 @@ enabled = true
 #[test]
 fn issue_775_junie_leaves_never_managed_destination_untouched_when_servers_are_empty() {
     let project = TempDir::new().unwrap();
+    let data_dir = TempDir::new().unwrap();
     let config_path = project.path().join(".agents/agentsync.toml");
     fs::create_dir_all(config_path.parent().unwrap()).unwrap();
     fs::write(
@@ -422,6 +431,7 @@ enabled = true
     let output = Command::new(env!("CARGO_BIN_EXE_agentsync"))
         .current_dir(project.path())
         .env("AGENTSYNC_NO_UPDATE_CHECK", "1")
+        .env("AGENTSYNC_DATA_DIR", data_dir.path())
         .args(["apply", "--no-gitignore"])
         .output()
         .unwrap();
@@ -437,6 +447,7 @@ enabled = true
 #[test]
 fn issue_775_junie_dry_run_skips_empty_never_managed_destination() {
     let project = TempDir::new().unwrap();
+    let data_dir = TempDir::new().unwrap();
     let config_path = project.path().join(".agents/agentsync.toml");
     fs::create_dir_all(config_path.parent().unwrap()).unwrap();
     fs::write(
@@ -463,6 +474,7 @@ enabled = true
     let output = Command::new(env!("CARGO_BIN_EXE_agentsync"))
         .current_dir(project.path())
         .env("AGENTSYNC_NO_UPDATE_CHECK", "1")
+        .env("AGENTSYNC_DATA_DIR", data_dir.path())
         .args(["apply", "--dry-run", "--no-gitignore"])
         .output()
         .unwrap();
@@ -481,6 +493,7 @@ enabled = true
 #[test]
 fn issue_775_junie_rebase_preserves_unmanaged_servers_added_after_first_apply() {
     let project = TempDir::new().unwrap();
+    let data_dir = TempDir::new().unwrap();
     let config_path = project.path().join(".agents/agentsync.toml");
     fs::create_dir_all(config_path.parent().unwrap()).unwrap();
     fs::write(
@@ -502,6 +515,7 @@ enabled = true
         command
             .current_dir(project.path())
             .env("AGENTSYNC_NO_UPDATE_CHECK", "1")
+            .env("AGENTSYNC_DATA_DIR", data_dir.path())
             .args(["apply", "--no-gitignore"]);
         if rebase {
             command.arg("--rebase-mcp-journal");

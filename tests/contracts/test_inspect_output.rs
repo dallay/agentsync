@@ -152,6 +152,15 @@ fn copy_tree(source: &std::path::Path, target: &std::path::Path) {
 }
 
 fn inspect(project: &TempDir, agent: &str, strict: bool) -> std::process::Output {
+    inspect_with_data_dir(project, agent, strict, None)
+}
+
+fn inspect_with_data_dir(
+    project: &TempDir,
+    agent: &str,
+    strict: bool,
+    data_dir: Option<&std::path::Path>,
+) -> std::process::Output {
     let mut command = Command::new(binary());
     command.args([
         "inspect",
@@ -160,6 +169,9 @@ fn inspect(project: &TempDir, agent: &str, strict: bool) -> std::process::Output
         "--project-root",
     ]);
     command.arg(project.path());
+    if let Some(data_dir) = data_dir {
+        command.env("AGENTSYNC_DATA_DIR", data_dir);
+    }
     if agent != "human" {
         command.arg("--json");
     }
@@ -787,6 +799,7 @@ fn inspect_junie_reports_mcp_config_existence() {
 #[test]
 fn inspect_junie_does_not_report_obsolete_managed_servers_as_unmanaged() {
     let project = project();
+    let data_dir = TempDir::new().unwrap();
     let config_path = project.path().join(".agents/agentsync.toml");
     std::fs::write(
         &config_path,
@@ -808,6 +821,7 @@ enabled = true
     let apply = Command::new(binary())
         .current_dir(project.path())
         .env("AGENTSYNC_NO_UPDATE_CHECK", "1")
+        .env("AGENTSYNC_DATA_DIR", data_dir.path())
         .args(["apply", "--no-gitignore"])
         .output()
         .unwrap();
@@ -837,7 +851,7 @@ enabled = true
     )
     .unwrap();
 
-    let output = inspect(&project, "junie", false);
+    let output = inspect_with_data_dir(&project, "junie", false, Some(data_dir.path()));
     assert!(output.status.success());
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(
