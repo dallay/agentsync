@@ -1072,7 +1072,7 @@ pub(super) fn rename_open_handle(
     // fixed header plus its counted UTF-16 filename. The native rename call
     // consumes it before the stack-owned buffer is dropped.
     unsafe {
-        (*info).Anonymous.ReplaceIfExists = false;
+        (*info).Anonymous.ReplaceIfExists = 0;
         (*info).RootDirectory = rename_root.as_raw_handle() as HANDLE;
         (*info).FileNameLength = file_name_length;
         std::ptr::copy_nonoverlapping(
