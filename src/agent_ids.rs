@@ -58,6 +58,7 @@ pub fn canonical_configurable_agent_id(id: &str) -> Option<&'static str> {
     with_lowercase(id, |lower| match lower {
         // Rules-only agents with a unique rules file location
         "windsurf" => Some("windsurf"),
+        "grok" => Some("grok"),
         "cline" => Some("cline"),
         "crush" => Some("crush"),
         "amp" => Some("amp"),
@@ -149,6 +150,7 @@ pub fn known_ignore_patterns(agent_name: &str) -> &'static [&'static str] {
     // Check configurable agents
     match canonical_configurable_agent_id(agent_name) {
         Some("windsurf") => &[".windsurf/mcp_config.json"],
+        Some("grok") => &[".grok/"],
         Some("cline") => &[".clinerules"],
         Some("crush") => &["CRUSH.md", ".crush.json"],
         Some("amp") => &[],
@@ -346,6 +348,7 @@ mod tests {
             Some("vibe")
         );
         assert_eq!(canonical_configurable_agent_id("qwen-code"), Some("qwen"));
+        assert_eq!(canonical_configurable_agent_id("grok"), Some("grok"));
         assert_eq!(canonical_configurable_agent_id("unknown-xyz"), None);
     }
 
@@ -357,6 +360,11 @@ mod tests {
     fn test_known_ignore_patterns_windsurf() {
         let patterns = known_ignore_patterns("windsurf");
         assert!(patterns.contains(&".windsurf/mcp_config.json"));
+    }
+
+    #[test]
+    fn test_known_ignore_patterns_grok() {
+        assert_eq!(known_ignore_patterns("grok"), &[".grok/"]);
     }
 
     #[test]
