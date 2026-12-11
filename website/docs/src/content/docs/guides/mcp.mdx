@@ -20,8 +20,8 @@ merge_strategy = "merge"
 
 ### Merge Strategy
 
-- **`merge` (Default)**: AgentSync will read the existing agent-specific config file, add the servers defined in your TOML, and preserve existing servers that are not in the TOML. If a conflict occurs (same server name), the TOML configuration wins.
-- **`overwrite`**: AgentSync will completely replace the agent-specific config file with the servers defined in your TOML.
+- **`merge` (Default)**: AgentSync will read the existing agent-specific config file, add the servers defined in your TOML, and preserve unmanaged servers. If a conflict occurs (same server name), the TOML configuration wins. For Junie, the journal tracks AgentSync-managed server names separately from the restore snapshot. Merge preserves other server names, including entries added after the first apply, and removes previously managed servers that are no longer declared. If no servers remain enabled, `apply` cleans up only a Junie destination already recorded in the journal.
+- **`overwrite`**: AgentSync will replace the MCP server list with the servers defined in your TOML. Formatters that preserve native settings, including Junie, keep unrelated top-level fields.
 
 ### Reverting MCP Configurations
 
@@ -38,7 +38,7 @@ For a skipped restore, safely save or resolve any later edits and retry `revert`
 
 If there is no journal from an earlier AgentSync version, `revert` cannot reconstruct the pre-apply file. It leaves the MCP config as-is and warns when relevant; it does not delete servers based on their names or values. Reverting plugin-generated MCP output uses the same snapshot and does not resolve, materialize, or run plugins.
 
-This snapshot mechanism applies uniformly to all 10 MCP formats, including Claude Desktop (global config), Gemini CLI, OpenCode, and Z-Code, whose files carry extra top-level settings alongside the server list. Those settings are preserved by the byte-exact restore, so no format-specific removal logic is needed.
+This snapshot mechanism applies uniformly to all 11 MCP formats, including Claude Desktop (global config), Gemini CLI, OpenCode, Z-Code, and Junie, whose files carry extra top-level settings alongside the server list. Those settings are preserved by the byte-exact restore, so no format-specific removal logic is needed.
 
 #### Journal location and privacy
 
@@ -67,6 +67,7 @@ Claude Desktop's MCP config is global, while its journal record belongs to the p
 - **OpenCode** — `opencode.json` (agent id: `opencode`) — JSON; Standard format
 - **Z-Code** — `.zcode/config.json` (agent id: `zcode`) — JSON; Uses the mcp.servers object and preserves other Z-Code settings
 - **MiniMax Code** — `.mcp.json` (agent id: `minimax`) — JSON; Project-level standard format
+- **Junie** — `.junie/mcp/mcp.json` (agent id: `junie`) — JSON; Standard format; preserves other project settings
 {/* agentsync:mcp:end */}
 
 ## Defining Servers

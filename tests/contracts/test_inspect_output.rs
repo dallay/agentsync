@@ -152,6 +152,15 @@ fn copy_tree(source: &std::path::Path, target: &std::path::Path) {
 }
 
 fn inspect(project: &TempDir, agent: &str, strict: bool) -> std::process::Output {
+    inspect_with_data_dir(project, agent, strict, None)
+}
+
+fn inspect_with_data_dir(
+    project: &TempDir,
+    agent: &str,
+    strict: bool,
+    data_dir: Option<&std::path::Path>,
+) -> std::process::Output {
     let mut command = Command::new(binary());
     command.args([
         "inspect",
@@ -160,6 +169,9 @@ fn inspect(project: &TempDir, agent: &str, strict: bool) -> std::process::Output
         "--project-root",
     ]);
     command.arg(project.path());
+    if let Some(data_dir) = data_dir {
+        command.env("AGENTSYNC_DATA_DIR", data_dir);
+    }
     if agent != "human" {
         command.arg("--json");
     }
@@ -752,4 +764,205 @@ fn inspect_redacts_sensitive_assignment_variants() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(!stdout.contains("CANARY_AUTH_SECRET"));
     assert!(!stdout.contains("CANARY_CLIENT_SECRET"));
+}
+
+#[test]
+fn inspect_junie_reports_mcp_config_existence() {
+    let project = project();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    let mut config = std::fs::read_to_string(&config_path).unwrap();
+    config.push_str("\n[agents.junie]\nenabled = true\n");
+    std::fs::write(&config_path, config).unwrap();
+
+    let output = inspect(&project, "junie", false);
+    assert!(output.status.success());
+    let missing: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(missing["agent"], "junie");
+    assert_eq!(missing["mcp"]["destination"], ".junie/mcp/mcp.json");
+    assert_eq!(missing["mcp"]["config_exists"], false);
+
+    let mcp_path = project.path().join(".junie/mcp/mcp.json");
+    std::fs::create_dir_all(mcp_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &mcp_path,
+        r#"{"mcpServers":{"local":{"command":"local-server"}}}"#,
+    )
+    .unwrap();
+
+    let output = inspect(&project, "junie", false);
+    assert!(output.status.success());
+    let existing: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(existing["mcp"]["config_exists"], true);
+    assert_eq!(existing["mcp"]["existing_server_names"][0], "local");
+}
+
+#[test]
+fn inspect_junie_does_not_report_obsolete_managed_servers_as_unmanaged() {
+    let project = project();
+    let data_dir = TempDir::new().unwrap();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    std::fs::write(
+        &config_path,
+        r#"
+source_dir = "."
+[mcp]
+enabled = true
+merge_strategy = "merge"
+[mcp_servers.managed-a]
+command = "server-a"
+[mcp_servers.managed-b]
+command = "server-b"
+[agents.junie]
+enabled = true
+"#,
+    )
+    .unwrap();
+
+    let apply = Command::new(binary())
+        .current_dir(project.path())
+        .env("AGENTSYNC_NO_UPDATE_CHECK", "1")
+        .env("AGENTSYNC_DATA_DIR", data_dir.path())
+        .args(["apply", "--no-gitignore"])
+        .output()
+        .unwrap();
+    assert!(
+        apply.status.success(),
+        "apply failed:\n{}",
+        String::from_utf8_lossy(&apply.stderr)
+    );
+
+    let mcp_path = project.path().join(".junie/mcp/mcp.json");
+    let mut existing: Value = serde_json::from_slice(&std::fs::read(&mcp_path).unwrap()).unwrap();
+    existing["mcpServers"]["manual"] = serde_json::json!({"command": "manual-server"});
+    std::fs::write(&mcp_path, serde_json::to_vec_pretty(&existing).unwrap()).unwrap();
+
+    std::fs::write(
+        &config_path,
+        r#"
+source_dir = "."
+[mcp]
+enabled = true
+merge_strategy = "merge"
+[mcp_servers.managed-b]
+command = "server-b"
+[agents.junie]
+enabled = true
+"#,
+    )
+    .unwrap();
+
+    let output = inspect_with_data_dir(&project, "junie", false, Some(data_dir.path()));
+    assert!(output.status.success());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        value["mcp"]["existing_server_names"],
+        serde_json::json!(["manual"])
+    );
+    assert!(
+        value["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|diagnostic| !diagnostic["message"]
+                .as_str()
+                .unwrap()
+                .contains("managed-a"))
+    );
+}
+
+#[test]
+fn inspect_junie_reports_mcp_without_agent_configuration() {
+    let project = project();
+    let mcp_path = project.path().join(".junie/mcp/mcp.json");
+    std::fs::create_dir_all(mcp_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &mcp_path,
+        r#"{"mcpServers":{"local":{"command":"local-server"}}}"#,
+    )
+    .unwrap();
+
+    let output = inspect(&project, "junie", false);
+    assert!(output.status.success());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["agent"], "junie");
+    assert_eq!(value["items"], serde_json::json!([]));
+    assert_eq!(value["mcp"]["destination"], ".junie/mcp/mcp.json");
+    assert_eq!(value["mcp"]["config_exists"], true);
+    assert_eq!(value["mcp"]["existing_server_names"][0], "local");
+    assert!(
+        value["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|diagnostic| diagnostic["code"] != "agent-not-configured")
+    );
+}
+
+#[test]
+fn inspect_reports_unsupported_mcp_for_configured_non_mcp_agent() {
+    let project = project();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    let mut config = std::fs::read_to_string(&config_path).unwrap();
+    config.push_str("\n[agents.windsurf]\nenabled = true\n");
+    std::fs::write(&config_path, config).unwrap();
+
+    let output = inspect(&project, "windsurf", false);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["mcp"]["capability"], "unsupported");
+    assert_eq!(value["mcp"]["destination"], Value::Null);
+    assert_eq!(value["mcp"]["config_exists"], false);
+    assert!(
+        value["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "unsupported-target")
+    );
+}
+
+#[test]
+fn inspect_sorts_junie_mcp_diagnostics_with_or_without_agent_configuration() {
+    let project = project();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    let mut config = std::fs::read_to_string(&config_path)
+        .unwrap()
+        .replace("[mcp_servers.fixture]", "[mcp_servers.a-existing]");
+    config.push_str(
+        r#"
+[mcp_servers.b-disabled]
+command = "disabled-mcp"
+disabled = true
+"#,
+    );
+    std::fs::write(&config_path, config.clone()).unwrap();
+
+    let mcp_path = project.path().join(".junie/mcp/mcp.json");
+    std::fs::create_dir_all(mcp_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &mcp_path,
+        r#"{"mcpServers":{"a-existing":{"command":"old-mcp"}}}"#,
+    )
+    .unwrap();
+
+    let unconfigured = inspect(&project, "junie", false);
+    assert!(unconfigured.status.success());
+    let unconfigured: Value = serde_json::from_slice(&unconfigured.stdout).unwrap();
+    let unconfigured_diagnostics = unconfigured["diagnostics"].as_array().unwrap();
+
+    config.push_str("\n[agents.junie]\nenabled = true\n");
+    std::fs::write(&config_path, config).unwrap();
+    let configured = inspect(&project, "junie", false);
+    assert!(configured.status.success());
+    let configured: Value = serde_json::from_slice(&configured.stdout).unwrap();
+    let configured_diagnostics = configured["diagnostics"].as_array().unwrap();
+
+    assert_eq!(
+        unconfigured_diagnostics, configured_diagnostics,
+        "Junie diagnostics must have the same sorted order before and after its agent block is added"
+    );
 }
