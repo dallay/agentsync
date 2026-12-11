@@ -20,8 +20,8 @@
 		"docs:astro": "pnpm --filter agentsync-docs run astro"
 	},
 	"devDependencies": {
-		"@biomejs/biome": "2.6.8",
+		"@biomejs/biome": "2.6.10",
 		"lefthook": "^2.1.6"
 	},
-	"version": "1.53.2"
+	"version": "1.54.0"
 }
