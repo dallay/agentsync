@@ -376,8 +376,8 @@ pub trait McpFormatter: Send + Sync {
         false
     }
 
-    /// Merge using the server names from the original pre-apply config as the
-    /// unmanaged baseline. `None` means no ownership snapshot is available.
+    /// Merge using the server names that are not managed by AgentSync.
+    /// `None` means no ownership metadata is available to identify managed servers.
     fn merge_with_unmanaged_servers(
         &self,
         existing_content: &str,
@@ -388,15 +388,20 @@ pub trait McpFormatter: Send + Sync {
     }
 }
 
-fn unmanaged_server_names_from_snapshot(
+fn unmanaged_server_names_from_current(
     formatter: &dyn McpFormatter,
-    original_content: Option<&str>,
-) -> Result<BTreeSet<String>> {
-    match original_content {
-        Some(content) => formatter
-            .parse_existing(content)
-            .map(|servers| servers.into_keys().collect()),
-        None => Ok(BTreeSet::new()),
+    current_content: Option<&str>,
+    previously_managed_server_names: Option<&BTreeSet<String>>,
+) -> Result<Option<BTreeSet<String>>> {
+    match (current_content, previously_managed_server_names) {
+        (Some(content), Some(managed_names)) => Ok(Some(
+            formatter
+                .parse_existing(content)?
+                .into_keys()
+                .filter(|name| !managed_names.contains(name))
+                .collect(),
+        )),
+        _ => Ok(None),
     }
 }
 
@@ -2457,16 +2462,36 @@ impl McpGenerator {
             }
         };
 
-        if enabled_servers.is_empty() {
+        let can_cleanup_empty_servers = ownership.is_some()
+            && match self.merge_strategy {
+                McpMergeStrategy::Merge => formatter.preserve_unmanaged_on_merge(),
+                McpMergeStrategy::Overwrite => formatter.preserve_on_overwrite(),
+            };
+        if enabled_servers.is_empty() && !can_cleanup_empty_servers {
             result.skipped += 1;
             return Ok(result);
         }
+        let managed_server_names: BTreeSet<String> = enabled_servers
+            .keys()
+            .map(|name| (*name).to_string())
+            .collect();
 
         if !dry_run && let Some((store, agent_ids)) = ownership {
             fatal_mcp(validate_mcp_config_path(agent, project_root, &config_path))?;
             // Lock order: project ownership journal first, then one destination.
             // Do not acquire another project journal lock while holding this guard.
             let mut locked = fatal_mcp(store.lock())?;
+            let config_id = store.config_path_id(project_root, &config_path);
+            let ownership_record = locked.manifest().configs.get(&config_id);
+            if enabled_servers.is_empty() && ownership_record.is_none() {
+                result.skipped += 1;
+                return Ok(result);
+            }
+            let previously_managed_server_names = locked
+                .manifest()
+                .managed_server_names
+                .get(&config_id)
+                .cloned();
             let _destination_lock = fatal_mcp(store.lock_config_path(&config_path))?;
             let current_content = fatal_mcp(read_mcp_config_if_regular(
                 agent,
@@ -2476,18 +2501,11 @@ impl McpGenerator {
             let unmanaged_server_names = if self.merge_strategy == McpMergeStrategy::Merge
                 && formatter.preserve_unmanaged_on_merge()
             {
-                let config_id = store.config_path_id(project_root, &config_path);
-                locked
-                    .manifest()
-                    .configs
-                    .get(&config_id)
-                    .map(|record| {
-                        unmanaged_server_names_from_snapshot(
-                            formatter.as_ref(),
-                            record.original_content.as_deref(),
-                        )
-                    })
-                    .transpose()?
+                unmanaged_server_names_from_current(
+                    formatter.as_ref(),
+                    current_content.as_deref(),
+                    previously_managed_server_names.as_ref(),
+                )?
             } else {
                 None
             };
@@ -2513,7 +2531,12 @@ impl McpGenerator {
                     &content,
                     allow_rebase,
                 ))?;
-                if owners_changed || journal_changed {
+                let managed_names_changed = locked.set_managed_server_names(
+                    project_root,
+                    &config_path,
+                    &managed_server_names,
+                );
+                if owners_changed || journal_changed || managed_names_changed {
                     fatal_mcp(locked.persist())?;
                 }
                 fatal_mcp(set_mcp_restricted_permissions(
@@ -2533,6 +2556,7 @@ impl McpGenerator {
                 &content,
                 allow_rebase,
             ))?;
+            locked.set_managed_server_names(project_root, &config_path, &managed_server_names);
             fatal_mcp(locked.persist())?;
             if fatal_mcp(read_mcp_config_if_regular(
                 agent,
@@ -2578,6 +2602,24 @@ impl McpGenerator {
             return Ok(result);
         }
 
+        let manifest = if let Some((store, _)) = ownership {
+            fatal_mcp(store.read_existing_read_only())?
+        } else {
+            None
+        };
+        let config_id =
+            ownership.map(|(store, _)| store.config_path_id(project_root, &config_path));
+        let ownership_record = config_id
+            .as_ref()
+            .and_then(|config_id| manifest.as_ref()?.configs.get(config_id));
+        if enabled_servers.is_empty() && ownership.is_some() && ownership_record.is_none() {
+            result.skipped += 1;
+            return Ok(result);
+        }
+        let previously_managed_server_names = config_id
+            .as_ref()
+            .and_then(|config_id| manifest.as_ref()?.managed_server_names.get(config_id));
+
         let current_content = if ownership.is_some() {
             fatal_mcp(read_mcp_config_if_regular(
                 agent,
@@ -2590,25 +2632,11 @@ impl McpGenerator {
         let unmanaged_server_names = if self.merge_strategy == McpMergeStrategy::Merge
             && formatter.preserve_unmanaged_on_merge()
         {
-            let manifest = if let Some((store, _)) = ownership {
-                fatal_mcp(store.read_existing_read_only())?
-            } else {
-                None
-            };
-            ownership
-                .map(|(store, _)| store.config_path_id(project_root, &config_path))
-                .and_then(|config_id| {
-                    manifest
-                        .as_ref()
-                        .and_then(|manifest| manifest.configs.get(&config_id))
-                })
-                .map(|record| {
-                    unmanaged_server_names_from_snapshot(
-                        formatter.as_ref(),
-                        record.original_content.as_deref(),
-                    )
-                })
-                .transpose()?
+            unmanaged_server_names_from_current(
+                formatter.as_ref(),
+                current_content.as_deref(),
+                previously_managed_server_names,
+            )?
         } else {
             None
         };
@@ -2732,10 +2760,6 @@ impl McpGenerator {
         let mut total_result = McpSyncResult::default();
         let enabled_servers = self.get_enabled_servers();
         let mut handled_paths: BTreeSet<PathBuf> = BTreeSet::new();
-
-        if enabled_servers.is_empty() {
-            return Ok(total_result);
-        }
 
         for agent in enabled_agents {
             let span = tracing::info_span!(

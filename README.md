@@ -473,7 +473,7 @@ When `merge_strategy = "merge"`:
 1. AgentSync reads the existing config file (if it exists).
 2. It adds servers defined in `agentsync.toml`.
 3. **Conflict Resolution**: If a server name exists in both, the definition in `agentsync.toml` **wins** and overwrites the existing one.
-4. Existing unmanaged servers are preserved. For Junie, the ownership snapshot identifies servers that existed before the first apply, so merge can preserve them and remove AgentSync-managed servers that are no longer declared.
+4. Existing unmanaged servers are preserved. For Junie, the journal tracks AgentSync-managed server names separately from the restore snapshot, so merge also preserves unmanaged servers added after the first apply and removes previously managed servers that are no longer declared. If no servers remain enabled, apply cleans up only a Junie destination already recorded in the journal.
 
 ### Target Types
 

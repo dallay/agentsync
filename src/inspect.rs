@@ -163,6 +163,7 @@ pub fn resolve_configuration(
                 &project_root,
                 &mut diagnostics,
             )?;
+            sort_diagnostics(&mut diagnostics);
             return Ok(ResolvedConfiguration {
                 schema_version: INSPECT_SCHEMA_VERSION,
                 scope: INSPECT_SCOPE.into(),
@@ -227,9 +228,7 @@ pub fn resolve_configuration(
         &project_root,
         &mut diagnostics,
     )?;
-    diagnostics.sort_by(|a, b| {
-        (&a.code, &a.target, &a.path, &a.message).cmp(&(&b.code, &b.target, &b.path, &b.message))
-    });
+    sort_diagnostics(&mut diagnostics);
     Ok(ResolvedConfiguration {
         schema_version: INSPECT_SCHEMA_VERSION,
         scope: INSPECT_SCOPE.into(),
@@ -239,6 +238,12 @@ pub fn resolve_configuration(
         diagnostics,
         scope_notice: SCOPE_NOTICE.into(),
     })
+}
+
+fn sort_diagnostics(diagnostics: &mut [Diagnostic]) {
+    diagnostics.sort_by(|a, b| {
+        (&a.code, &a.target, &a.path, &a.message).cmp(&(&b.code, &b.target, &b.path, &b.message))
+    });
 }
 
 struct TargetResolutionContext<'a> {

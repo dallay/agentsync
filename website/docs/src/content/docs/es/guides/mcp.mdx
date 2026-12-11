@@ -19,7 +19,7 @@ merge_strategy = "merge"
 
 ### Estrategia de combinación
 
-- **`merge` (predeterminada):** AgentSync lee el archivo de configuración existente del asistente, agrega los servidores definidos en TOML y conserva los servidores no administrados. Si hay un conflicto con el mismo nombre de servidor, prevalece la configuración TOML. Para Junie, la instantánea de propiedad identifica los servidores que existían antes del primer `apply`, de modo que se conservan y se pueden quitar servidores administrados por AgentSync cuyas declaraciones ya no existen.
+- **`merge` (predeterminada):** AgentSync lee el archivo de configuración existente del asistente, agrega los servidores definidos en TOML y conserva los servidores no administrados. Si hay un conflicto con el mismo nombre de servidor, prevalece la configuración TOML. Para Junie, el journal registra los nombres MCP administrados por AgentSync por separado de la instantánea de restauración. `merge` conserva los demás nombres de servidor, incluidos los agregados después del primer `apply`, y quita los servidores previamente administrados que ya no están declarados. Si no quedan servidores habilitados, `apply` solo limpia un destino de Junie que ya figure en el journal.
 - **`overwrite`:** AgentSync reemplaza la lista de servidores MCP con los servidores definidos en TOML. Los formatos que conservan ajustes nativos, incluido Junie, mantienen los campos de nivel superior no relacionados.
 
 ### Revertir configuraciones MCP

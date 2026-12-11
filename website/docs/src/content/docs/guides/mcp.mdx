@@ -20,7 +20,7 @@ merge_strategy = "merge"
 
 ### Merge Strategy
 
-- **`merge` (Default)**: AgentSync will read the existing agent-specific config file, add the servers defined in your TOML, and preserve unmanaged servers. If a conflict occurs (same server name), the TOML configuration wins. For Junie, the ownership snapshot identifies servers that existed before the first apply, so merge can preserve them and remove AgentSync-managed servers that are no longer declared.
+- **`merge` (Default)**: AgentSync will read the existing agent-specific config file, add the servers defined in your TOML, and preserve unmanaged servers. If a conflict occurs (same server name), the TOML configuration wins. For Junie, the journal tracks AgentSync-managed server names separately from the restore snapshot. Merge preserves other server names, including entries added after the first apply, and removes previously managed servers that are no longer declared. If no servers remain enabled, `apply` cleans up only a Junie destination already recorded in the journal.
 - **`overwrite`**: AgentSync will replace the MCP server list with the servers defined in your TOML. Formatters that preserve native settings, including Junie, keep unrelated top-level fields.
 
 ### Reverting MCP Configurations

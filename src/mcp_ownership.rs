@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
 const PROJECT_CONFIG_PATH_DOMAIN: &[u8] = b"agentsync:mcp-config:project-relative:v1\0";
 const GLOBAL_CONFIG_PATH_DOMAIN: &[u8] = b"agentsync:mcp-config:global-absolute:v1\0";
 const CONFIG_DESTINATION_LOCK_DOMAIN: &[u8] = b"agentsync:mcp-config-destination-lock:v1\0";
@@ -18,6 +18,8 @@ pub(crate) struct OwnershipManifest {
     pub schema_version: u32,
     pub project_id: String,
     pub configs: BTreeMap<String, OwnershipRecord>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub managed_server_names: BTreeMap<String, BTreeSet<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,6 +103,7 @@ impl McpOwnershipStore {
                 schema_version: SCHEMA_VERSION,
                 project_id: self.project_id.clone(),
                 configs: BTreeMap::new(),
+                managed_server_names: BTreeMap::new(),
             }
         };
 
@@ -285,9 +288,30 @@ impl LockedOwnership {
     }
 
     pub(crate) fn remove_record(&mut self, project_root: &Path, config_path: &Path) {
-        self.manifest
-            .configs
-            .remove(&config_path_id(project_root, config_path));
+        let config_id = config_path_id(project_root, config_path);
+        self.manifest.configs.remove(&config_id);
+        self.manifest.managed_server_names.remove(&config_id);
+    }
+
+    pub(crate) fn set_managed_server_names(
+        &mut self,
+        project_root: &Path,
+        config_path: &Path,
+        managed_server_names: &BTreeSet<String>,
+    ) -> bool {
+        let config_id = config_path_id(project_root, config_path);
+        if managed_server_names.is_empty() {
+            self.manifest
+                .managed_server_names
+                .remove(&config_id)
+                .is_some()
+        } else {
+            self.manifest
+                .managed_server_names
+                .insert(config_id, managed_server_names.clone())
+                .as_ref()
+                != Some(managed_server_names)
+        }
     }
 
     pub(crate) fn persist(&mut self) -> Result<()> {
@@ -509,13 +533,12 @@ pub(crate) fn sha256_bytes(bytes: &[u8]) -> String {
 }
 
 fn parse_manifest(contents: &[u8], project_id: &str) -> Result<OwnershipManifest> {
-    let manifest: OwnershipManifest =
+    let mut manifest: OwnershipManifest =
         serde_json::from_slice(contents).context("MCP ownership manifest is malformed")?;
-    if manifest.schema_version != SCHEMA_VERSION {
-        bail!(
-            "unsupported MCP ownership schema version {}",
-            manifest.schema_version
-        );
+    match manifest.schema_version {
+        1 => manifest.schema_version = SCHEMA_VERSION,
+        SCHEMA_VERSION => {}
+        version => bail!("unsupported MCP ownership schema version {version}"),
     }
     if manifest.project_id != project_id {
         bail!("MCP ownership manifest belongs to a different project");
@@ -774,8 +797,8 @@ fn set_private_file_permissions(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        McpOwnershipStore, OwnershipRecord, canonical_data_root_with_home, configured_data_root,
-        sha256_text,
+        McpOwnershipStore, OwnershipRecord, SCHEMA_VERSION, canonical_data_root_with_home,
+        configured_data_root, sha256_text,
     };
     use std::collections::BTreeSet;
     use std::fs;
@@ -907,6 +930,49 @@ mod tests {
     }
 
     #[test]
+    fn legacy_schema_one_manifest_migrates_without_guessing_managed_names() {
+        let temp = TempDir::new().unwrap();
+        let project = temp.path().join("project");
+        let data_root = temp.path().join("local-data");
+        fs::create_dir_all(&project).unwrap();
+        let store = McpOwnershipStore::open_at(&project, &data_root).unwrap();
+        fs::create_dir_all(store.state_path.parent().unwrap()).unwrap();
+        let original_content = r#"{"mcpServers":{"local":{"command":"local"}}}"#;
+        let legacy_manifest = serde_json::json!({
+            "schema_version": 1,
+            "project_id": store.project_id(),
+            "configs": {
+                "legacy-config": {
+                    "agent_ids": ["junie"],
+                    "original_content": original_content,
+                    "pre_write_sha256": null,
+                    "applied_sha256": sha256_text("applied config")
+                }
+            }
+        });
+        fs::write(
+            &store.state_path,
+            serde_json::to_vec(&legacy_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = store.read_existing_read_only().unwrap().unwrap();
+
+        assert_eq!(loaded.schema_version, SCHEMA_VERSION);
+        assert!(loaded.managed_server_names.is_empty());
+        assert_eq!(
+            loaded.configs["legacy-config"].original_content.as_deref(),
+            Some(original_content)
+        );
+
+        let mut locked = store.lock().unwrap();
+        locked.persist().unwrap();
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&fs::read(&store.state_path).unwrap()).unwrap();
+        assert_eq!(persisted["schema_version"], SCHEMA_VERSION);
+    }
+
+    #[test]
     fn manifest_with_unsupported_schema_is_rejected() {
         let temp = TempDir::new().unwrap();
         let project = temp.path().join("project");
@@ -917,8 +983,9 @@ mod tests {
         std::fs::write(
             &store.state_path,
             format!(
-                "{{\"schema_version\":2,\"project_id\":\"{}\",\"configs\":{{}}}}",
-                store.project_id()
+                "{{\"schema_version\":{},\"project_id\":\"{}\",\"configs\":{{}}}}",
+                SCHEMA_VERSION + 1,
+                store.project_id(),
             ),
         )
         .unwrap();

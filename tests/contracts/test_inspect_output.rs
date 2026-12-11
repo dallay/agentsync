@@ -811,3 +811,72 @@ fn inspect_junie_reports_mcp_without_agent_configuration() {
             .all(|diagnostic| diagnostic["code"] != "agent-not-configured")
     );
 }
+
+#[test]
+fn inspect_reports_unsupported_mcp_for_configured_non_mcp_agent() {
+    let project = project();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    let mut config = std::fs::read_to_string(&config_path).unwrap();
+    config.push_str("\n[agents.windsurf]\nenabled = true\n");
+    std::fs::write(&config_path, config).unwrap();
+
+    let output = inspect(&project, "windsurf", false);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["mcp"]["capability"], "unsupported");
+    assert_eq!(value["mcp"]["destination"], Value::Null);
+    assert_eq!(value["mcp"]["config_exists"], false);
+    assert!(
+        value["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "unsupported-target")
+    );
+}
+
+#[test]
+fn inspect_sorts_junie_mcp_diagnostics_with_or_without_agent_configuration() {
+    let project = project();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    let mut config = std::fs::read_to_string(&config_path)
+        .unwrap()
+        .replace("[mcp_servers.fixture]", "[mcp_servers.a-existing]");
+    config.push_str(
+        r#"
+[mcp_servers.b-disabled]
+command = "disabled-mcp"
+disabled = true
+"#,
+    );
+    std::fs::write(&config_path, config.clone()).unwrap();
+
+    let mcp_path = project.path().join(".junie/mcp/mcp.json");
+    std::fs::create_dir_all(mcp_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &mcp_path,
+        r#"{"mcpServers":{"a-existing":{"command":"old-mcp"}}}"#,
+    )
+    .unwrap();
+
+    let unconfigured = inspect(&project, "junie", false);
+    assert!(unconfigured.status.success());
+    let unconfigured: Value = serde_json::from_slice(&unconfigured.stdout).unwrap();
+    let unconfigured_diagnostics = unconfigured["diagnostics"].as_array().unwrap();
+
+    config.push_str("\n[agents.junie]\nenabled = true\n");
+    std::fs::write(&config_path, config).unwrap();
+    let configured = inspect(&project, "junie", false);
+    assert!(configured.status.success());
+    let configured: Value = serde_json::from_slice(&configured.stdout).unwrap();
+    let configured_diagnostics = configured["diagnostics"].as_array().unwrap();
+
+    assert_eq!(
+        unconfigured_diagnostics, configured_diagnostics,
+        "Junie diagnostics must have the same sorted order before and after its agent block is added"
+    );
+}

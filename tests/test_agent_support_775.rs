@@ -249,3 +249,293 @@ enabled = true
     );
     assert!(second_config["mcpServers"].get("obsolete").is_none());
 }
+
+#[test]
+fn issue_775_junie_removes_managed_servers_when_the_last_server_is_disabled() {
+    let project = TempDir::new().unwrap();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+    fs::write(
+        &config_path,
+        r#"
+source_dir = "."
+[mcp]
+enabled = true
+merge_strategy = "merge"
+[mcp_servers.managed]
+command = "managed-mcp"
+[agents.junie]
+enabled = true
+"#,
+    )
+    .unwrap();
+    let mcp_path = project.path().join(".junie/mcp/mcp.json");
+    fs::create_dir_all(mcp_path.parent().unwrap()).unwrap();
+    fs::write(
+        &mcp_path,
+        r#"{"nativeSettings":{"profile":"project"},"mcpServers":{"local":{"command":"local-mcp"}}}"#,
+    )
+    .unwrap();
+    let run_apply = || {
+        Command::new(env!("CARGO_BIN_EXE_agentsync"))
+            .current_dir(project.path())
+            .env("AGENTSYNC_NO_UPDATE_CHECK", "1")
+            .args(["apply", "--no-gitignore"])
+            .output()
+            .unwrap()
+    };
+
+    let first = run_apply();
+    assert!(
+        first.status.success(),
+        "first apply failed:\n{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_config: serde_json::Value =
+        serde_json::from_slice(&fs::read(&mcp_path).unwrap()).unwrap();
+    assert_eq!(
+        first_config["mcpServers"]["managed"]["command"],
+        "managed-mcp"
+    );
+
+    fs::write(
+        &config_path,
+        r#"
+source_dir = "."
+[mcp]
+enabled = true
+merge_strategy = "merge"
+[mcp_servers.managed]
+command = "managed-mcp"
+disabled = true
+[agents.junie]
+enabled = true
+"#,
+    )
+    .unwrap();
+    let second = run_apply();
+    assert!(
+        second.status.success(),
+        "second apply failed:\n{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+
+    let second_config: serde_json::Value =
+        serde_json::from_slice(&fs::read(&mcp_path).unwrap()).unwrap();
+    assert_eq!(second_config["nativeSettings"]["profile"], "project");
+    assert_eq!(second_config["mcpServers"]["local"]["command"], "local-mcp");
+    assert!(second_config["mcpServers"].get("managed").is_none());
+}
+
+#[test]
+fn issue_775_junie_overwrite_removes_last_managed_server_when_disabled() {
+    let project = TempDir::new().unwrap();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+    fs::write(
+        &config_path,
+        r#"
+source_dir = "."
+[mcp]
+enabled = true
+merge_strategy = "overwrite"
+[mcp_servers.managed]
+command = "managed-mcp"
+[agents.junie]
+enabled = true
+"#,
+    )
+    .unwrap();
+    let mcp_path = project.path().join(".junie/mcp/mcp.json");
+    fs::create_dir_all(mcp_path.parent().unwrap()).unwrap();
+    fs::write(&mcp_path, r#"{"nativeSettings":{"profile":"project"}}"#).unwrap();
+    let run_apply = || {
+        Command::new(env!("CARGO_BIN_EXE_agentsync"))
+            .current_dir(project.path())
+            .env("AGENTSYNC_NO_UPDATE_CHECK", "1")
+            .args(["apply", "--no-gitignore"])
+            .output()
+            .unwrap()
+    };
+
+    let first = run_apply();
+    assert!(
+        first.status.success(),
+        "first apply failed:\n{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+
+    fs::write(
+        &config_path,
+        r#"
+source_dir = "."
+[mcp]
+enabled = true
+merge_strategy = "overwrite"
+[mcp_servers.managed]
+command = "managed-mcp"
+disabled = true
+[agents.junie]
+enabled = true
+"#,
+    )
+    .unwrap();
+    let second = run_apply();
+    assert!(
+        second.status.success(),
+        "second apply failed:\n{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+
+    let final_config: serde_json::Value =
+        serde_json::from_slice(&fs::read(&mcp_path).unwrap()).unwrap();
+    assert_eq!(final_config["nativeSettings"]["profile"], "project");
+    assert!(final_config["mcpServers"].as_object().unwrap().is_empty());
+}
+
+#[test]
+fn issue_775_junie_leaves_never_managed_destination_untouched_when_servers_are_empty() {
+    let project = TempDir::new().unwrap();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+    fs::write(
+        &config_path,
+        r#"
+source_dir = "."
+[mcp]
+enabled = true
+merge_strategy = "merge"
+[mcp_servers.disabled]
+command = "disabled-mcp"
+disabled = true
+[agents.junie]
+enabled = true
+"#,
+    )
+    .unwrap();
+    let mcp_path = project.path().join(".junie/mcp/mcp.json");
+    fs::create_dir_all(mcp_path.parent().unwrap()).unwrap();
+    let original =
+        br#"{"nativeSettings":{"profile":"manual"},"mcpServers":{"local":{"command":"local-mcp"}}}"#;
+    fs::write(&mcp_path, original).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_agentsync"))
+        .current_dir(project.path())
+        .env("AGENTSYNC_NO_UPDATE_CHECK", "1")
+        .args(["apply", "--no-gitignore"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "apply failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    assert_eq!(fs::read(&mcp_path).unwrap(), original);
+}
+
+#[test]
+fn issue_775_junie_dry_run_skips_empty_never_managed_destination() {
+    let project = TempDir::new().unwrap();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+    fs::write(
+        &config_path,
+        r#"
+source_dir = "."
+[mcp]
+enabled = true
+merge_strategy = "merge"
+[mcp_servers.disabled]
+command = "disabled-mcp"
+disabled = true
+[agents.junie]
+enabled = true
+"#,
+    )
+    .unwrap();
+    let mcp_path = project.path().join(".junie/mcp/mcp.json");
+    fs::create_dir_all(mcp_path.parent().unwrap()).unwrap();
+    let original =
+        br#"{"nativeSettings":{"profile":"manual"},"mcpServers":{"local":{"command":"local-mcp"}}}"#;
+    fs::write(&mcp_path, original).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_agentsync"))
+        .current_dir(project.path())
+        .env("AGENTSYNC_NO_UPDATE_CHECK", "1")
+        .args(["apply", "--dry-run", "--no-gitignore"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "dry-run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("Would update MCP config"));
+    assert!(!stdout.contains("Would create MCP config"));
+    assert_eq!(fs::read(&mcp_path).unwrap(), original);
+}
+
+#[test]
+fn issue_775_junie_rebase_preserves_unmanaged_servers_added_after_first_apply() {
+    let project = TempDir::new().unwrap();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+    fs::write(
+        &config_path,
+        r#"
+source_dir = "."
+[mcp]
+enabled = true
+merge_strategy = "merge"
+[mcp_servers.managed]
+command = "managed-mcp"
+[agents.junie]
+enabled = true
+"#,
+    )
+    .unwrap();
+    let run_apply = |rebase: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_agentsync"));
+        command
+            .current_dir(project.path())
+            .env("AGENTSYNC_NO_UPDATE_CHECK", "1")
+            .args(["apply", "--no-gitignore"]);
+        if rebase {
+            command.arg("--rebase-mcp-journal");
+        }
+        command.output().unwrap()
+    };
+
+    let first = run_apply(false);
+    assert!(
+        first.status.success(),
+        "first apply failed:\n{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let mcp_path = project.path().join(".junie/mcp/mcp.json");
+    let mut existing: serde_json::Value =
+        serde_json::from_slice(&fs::read(&mcp_path).unwrap()).unwrap();
+    existing["mcpServers"]["manual-after-first-apply"] = json!({"command": "manual-mcp"});
+    fs::write(&mcp_path, serde_json::to_vec_pretty(&existing).unwrap()).unwrap();
+
+    let rebased = run_apply(true);
+    assert!(
+        rebased.status.success(),
+        "rebased apply failed:\n{}",
+        String::from_utf8_lossy(&rebased.stderr)
+    );
+
+    let rebased_config: serde_json::Value =
+        serde_json::from_slice(&fs::read(&mcp_path).unwrap()).unwrap();
+    assert_eq!(
+        rebased_config["mcpServers"]["managed"]["command"],
+        "managed-mcp"
+    );
+    assert_eq!(
+        rebased_config["mcpServers"]["manual-after-first-apply"]["command"],
+        "manual-mcp"
+    );
+}
