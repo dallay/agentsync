@@ -367,6 +367,21 @@ pub const DEFAULT_AGENTS_MD: &str = r#"# AI Agent Instructions
 <!-- Describe your testing approach -->
 "#;
 
+fn create_directory_if_missing(directory: &Path) -> Result<()> {
+    use colored::Colorize;
+
+    if !directory.exists() {
+        fs::create_dir_all(directory)?;
+        println!(
+            "  {} Created directory: {}",
+            "✔".green(),
+            directory.display()
+        );
+    }
+
+    Ok(())
+}
+
 /// Initialize a new configuration in the given directory
 pub fn init(project_root: &Path, force: bool, config_content: &str) -> Result<()> {
     use colored::Colorize;
@@ -375,48 +390,15 @@ pub fn init(project_root: &Path, force: bool, config_content: &str) -> Result<()
     let config_path = agents_dir.join("agentsync.toml");
     let agents_md_path = agents_dir.join("AGENTS.md");
 
-    // Create .agents directory
-    if !agents_dir.exists() {
-        fs::create_dir_all(&agents_dir)?;
-        println!(
-            "  {} Created directory: {}",
-            "✔".green(),
-            agents_dir.display()
-        );
-    }
+    create_directory_if_missing(&agents_dir)?;
 
-    // Create skills directory
     let skills_dir = agents_dir.join("skills");
-    if !skills_dir.exists() {
-        fs::create_dir_all(&skills_dir)?;
-        println!(
-            "  {} Created directory: {}",
-            "✔".green(),
-            skills_dir.display()
-        );
-    }
+    create_directory_if_missing(&skills_dir)?;
 
-    // Create commands directory
     let commands_dir = agents_dir.join("commands");
-    if !commands_dir.exists() {
-        fs::create_dir_all(&commands_dir)?;
-        println!(
-            "  {} Created directory: {}",
-            "✔".green(),
-            commands_dir.display()
-        );
-    }
+    create_directory_if_missing(&commands_dir)?;
 
-    // Create custom agent definitions directory
-    let custom_agents_dir = agents_dir.join("agents");
-    if !custom_agents_dir.exists() {
-        fs::create_dir_all(&custom_agents_dir)?;
-        println!(
-            "  {} Created directory: {}",
-            "✔".green(),
-            custom_agents_dir.display()
-        );
-    }
+    create_directory_if_missing(&agents_dir.join("agents"))?;
 
     // Create config file
     if config_path.exists() && !force {
@@ -2187,47 +2169,15 @@ pub fn init_wizard(project_root: &Path, force: bool, template_path: Option<&Path
     // Create .agents directory structure
     println!("\n{}", "📦 Setting up .agents/ directory...".cyan());
     let agents_dir = project_root.join(".agents");
-    if !agents_dir.exists() {
-        fs::create_dir_all(&agents_dir)?;
-        println!(
-            "  {} Created directory: {}",
-            "✔".green(),
-            agents_dir.display()
-        );
-    }
+    create_directory_if_missing(&agents_dir)?;
 
-    // Create skills directory
     let skills_dir = agents_dir.join("skills");
-    if !skills_dir.exists() {
-        fs::create_dir_all(&skills_dir)?;
-        println!(
-            "  {} Created directory: {}",
-            "✔".green(),
-            skills_dir.display()
-        );
-    }
+    create_directory_if_missing(&skills_dir)?;
 
-    // Create commands directory
     let commands_dir = agents_dir.join("commands");
-    if !commands_dir.exists() {
-        fs::create_dir_all(&commands_dir)?;
-        println!(
-            "  {} Created directory: {}",
-            "✔".green(),
-            commands_dir.display()
-        );
-    }
+    create_directory_if_missing(&commands_dir)?;
 
-    // Create custom agent definitions directory
-    let custom_agents_dir = agents_dir.join("agents");
-    if !custom_agents_dir.exists() {
-        fs::create_dir_all(&custom_agents_dir)?;
-        println!(
-            "  {} Created directory: {}",
-            "✔".green(),
-            custom_agents_dir.display()
-        );
-    }
+    create_directory_if_missing(&agents_dir.join("agents"))?;
 
     let config_path = agents_dir.join("agentsync.toml");
     let can_write_config = force || !config_path.exists();
@@ -2421,7 +2371,7 @@ mod tests {
     }
 
     #[test]
-    fn test_init_creates_skills_directory() {
+    fn test_init_creates_skill_and_agent_directories() {
         let temp_dir = TempDir::new().unwrap();
 
         init(temp_dir.path(), false, DEFAULT_CONFIG).unwrap();
@@ -2429,14 +2379,6 @@ mod tests {
         let skills_dir = temp_dir.path().join(".agents").join("skills");
         assert!(skills_dir.exists());
         assert!(skills_dir.is_dir());
-    }
-
-    #[test]
-    fn test_init_creates_custom_agents_directory() {
-        let temp_dir = TempDir::new().unwrap();
-
-        init(temp_dir.path(), false, DEFAULT_CONFIG).unwrap();
-
         let custom_agents_dir = temp_dir.path().join(".agents").join("agents");
         assert!(custom_agents_dir.exists());
         assert!(custom_agents_dir.is_dir());
@@ -2607,17 +2549,15 @@ mod tests {
                 "{agent} skills sync_type mismatch"
             );
         }
-    }
 
-    #[test]
-    fn test_default_config_maps_opencode_custom_agents() {
-        let config: crate::config::Config = toml::from_str(DEFAULT_CONFIG).unwrap();
-        let target = &config.agents["opencode"].targets["agents"];
-
-        assert_eq!(target.source, "agents");
-        assert_eq!(target.destination, ".opencode/agents");
-        assert_eq!(target.sync_type, crate::config::SyncType::SymlinkContents);
-        assert_eq!(target.pattern.as_deref(), Some("*"));
+        let agents_target = &config.agents["opencode"].targets["agents"];
+        assert_eq!(agents_target.source, "agents");
+        assert_eq!(agents_target.destination, ".opencode/agents");
+        assert_eq!(
+            agents_target.sync_type,
+            crate::config::SyncType::SymlinkContents
+        );
+        assert_eq!(agents_target.pattern.as_deref(), Some("*"));
     }
 
     #[test]
@@ -3703,54 +3643,43 @@ mod tests {
     }
 
     #[test]
-    fn test_scan_agent_files_finds_opencode_commands() {
-        let temp_dir = TempDir::new().unwrap();
-        let commands_dir = temp_dir.path().join(".opencode").join("commands");
-        fs::create_dir_all(&commands_dir).unwrap();
-        fs::write(commands_dir.join("deploy.md"), "# Deploy").unwrap();
+    fn test_scan_agent_files_finds_opencode_directories() {
+        let cases = [
+            (
+                ".opencode/agents",
+                AgentFileType::OpenCodeAgents,
+                "reviewer.md",
+                "# Reviewer",
+            ),
+            (
+                ".opencode/commands",
+                AgentFileType::OpenCodeCommands,
+                "deploy.md",
+                "# Deploy",
+            ),
+            (
+                ".opencode/command",
+                AgentFileType::OpenCodeCommands,
+                "deploy.md",
+                "# Deploy",
+            ),
+        ];
 
-        let discovered = scan_agent_files(temp_dir.path()).unwrap();
+        for (relative_path, file_type, file_name, contents) in cases {
+            let temp_dir = TempDir::new().unwrap();
+            let directory = temp_dir.path().join(relative_path);
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(directory.join(file_name), contents).unwrap();
 
-        let entry: Vec<_> = discovered
-            .iter()
-            .filter(|f| f.file_type == AgentFileType::OpenCodeCommands)
-            .collect();
-        assert_eq!(entry.len(), 1);
-        assert_eq!(entry[0].path.to_str().unwrap(), ".opencode/commands");
-    }
+            let discovered = scan_agent_files(temp_dir.path()).unwrap();
+            let matching_entries: Vec<_> = discovered
+                .iter()
+                .filter(|file| file.file_type == file_type)
+                .collect();
 
-    #[test]
-    fn test_scan_agent_files_finds_opencode_agents() {
-        let temp_dir = TempDir::new().unwrap();
-        let agents_dir = temp_dir.path().join(".opencode").join("agents");
-        fs::create_dir_all(&agents_dir).unwrap();
-        fs::write(agents_dir.join("reviewer.md"), "# Reviewer").unwrap();
-
-        let discovered = scan_agent_files(temp_dir.path()).unwrap();
-
-        let entry: Vec<_> = discovered
-            .iter()
-            .filter(|file| file.file_type == AgentFileType::OpenCodeAgents)
-            .collect();
-        assert_eq!(entry.len(), 1);
-        assert_eq!(entry[0].path.to_str().unwrap(), ".opencode/agents");
-    }
-
-    #[test]
-    fn test_scan_agent_files_finds_legacy_opencode_commands() {
-        let temp_dir = TempDir::new().unwrap();
-        let commands_dir = temp_dir.path().join(".opencode").join("command");
-        fs::create_dir_all(&commands_dir).unwrap();
-        fs::write(commands_dir.join("deploy.md"), "# Deploy").unwrap();
-
-        let discovered = scan_agent_files(temp_dir.path()).unwrap();
-
-        let entry: Vec<_> = discovered
-            .iter()
-            .filter(|file| file.file_type == AgentFileType::OpenCodeCommands)
-            .collect();
-        assert_eq!(entry.len(), 1);
-        assert_eq!(entry[0].path.to_str().unwrap(), ".opencode/command");
+            assert_eq!(matching_entries.len(), 1, "{relative_path}");
+            assert_eq!(matching_entries[0].path.to_str().unwrap(), relative_path);
+        }
     }
 
     #[test]
