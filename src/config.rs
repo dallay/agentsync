@@ -1620,7 +1620,7 @@ mod tests {
         assert!(entries.contains(&"/opencode.json".to_string()));
         assert!(entries.contains(&"/WARP.md".to_string()));
         assert!(entries.contains(&".claude/commands/".to_string()));
-        assert!(entries.contains(&".opencode/command/".to_string()));
+        assert!(entries.contains(&".opencode/commands/".to_string()));
     }
 
     #[test]

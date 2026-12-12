@@ -139,7 +139,13 @@ pub fn known_ignore_patterns(agent_name: &str) -> &'static [&'static str] {
                 ".gemini/commands/",
                 ".gemini/skills",
             ],
-            "opencode" => &["opencode.json", ".opencode/command/", ".opencode/skills"],
+            "opencode" => &[
+                "opencode.json",
+                ".opencode/command/",
+                ".opencode/commands/",
+                ".opencode/skills",
+                ".opencode/agents",
+            ],
             "junie" => &[".junie/"],
             "zcode" => &[".zcode/config.json", ".zcode/commands/"],
             "minimax" => &[".mcp.json"],
@@ -526,7 +532,9 @@ mod tests {
         let patterns = known_ignore_patterns("opencode");
         assert!(patterns.contains(&"opencode.json"));
         assert!(patterns.contains(&".opencode/command/"));
+        assert!(patterns.contains(&".opencode/commands/"));
         assert!(patterns.contains(&".opencode/skills"));
+        assert!(patterns.contains(&".opencode/agents"));
     }
 
     #[test]

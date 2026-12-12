@@ -267,7 +267,7 @@ fn resolve_target(
     let status = context.status;
     let destinations = &mut *context.destinations;
     let diagnostics = &mut *context.diagnostics;
-    let kind = classify_target(target_name);
+    let kind = classify_target(target_name, target);
     let is_module_map = target.sync_type == SyncType::ModuleMap;
     let source = if target.sync_type == SyncType::NestedGlob {
         project_root.join(&target.source)
@@ -1005,8 +1005,14 @@ fn observed_for(entries: &[&AgentStatusEntry]) -> ObservedState {
         matches_projection: Some(matches),
     }
 }
-fn classify_target(name: &str) -> String {
+fn classify_target(name: &str, target: &crate::config::TargetConfig) -> String {
     match name.to_ascii_lowercase().as_str() {
+        "agents"
+            if target.sync_type == SyncType::SymlinkContents
+                && Path::new(&target.source) == Path::new("agents") =>
+        {
+            "other"
+        }
         "instructions" | "agents" | "agent" => "instructions",
         "skill" | "skills" => "skills",
         "command" | "commands" => "commands",
