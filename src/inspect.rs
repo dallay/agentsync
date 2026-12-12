@@ -1007,13 +1007,22 @@ fn observed_for(entries: &[&AgentStatusEntry]) -> ObservedState {
 }
 fn classify_target(name: &str, target: &crate::config::TargetConfig) -> String {
     match name.to_ascii_lowercase().as_str() {
-        "agents"
-            if target.sync_type == SyncType::SymlinkContents
-                && Path::new(&target.source) == Path::new("agents") =>
+        "instructions" => "instructions",
+        "agents" | "agent"
+            if target.sync_type == SyncType::Symlink
+                && Path::new(&target.source) == Path::new("AGENTS.md") =>
+        {
+            "instructions"
+        }
+        "agents" | "agent"
+            if matches!(
+                target.sync_type,
+                SyncType::Symlink | SyncType::SymlinkContents
+            ) && Path::new(&target.source) == Path::new("agents") =>
         {
             "other"
         }
-        "instructions" | "agents" | "agent" => "instructions",
+        "agents" | "agent" => "other",
         "skill" | "skills" => "skills",
         "command" | "commands" => "commands",
         _ => "other",
