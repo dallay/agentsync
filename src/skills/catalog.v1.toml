@@ -738,7 +738,8 @@ provider_skill_id = "vercel-labs/next-skills/next-best-practices"
 local_skill_id = "next-best-practices"
 title = "Next.js Best Practices"
 summary = "Build Next.js applications following best practices."
-install_source = "https://github.com/vercel/next.js/tree/canary/skills/next-dev-loop"
+# Last published revision before upstream moved this guidance into the Next.js docs.
+install_source = "https://github.com/vercel-labs/next-skills/tree/31e6ebd130eb63a0310d04c66f7e8d4f2bdd3196/skills/next-best-practices"
 
 [[skills]]
 provider_skill_id = "vercel-labs/next-skills/next-cache-components"
@@ -1173,14 +1174,14 @@ provider_skill_id = "vercel/ai/ai-sdk"
 local_skill_id = "ai-sdk"
 title = "Vercel AI SDK"
 summary = "Build AI-powered applications with the Vercel AI SDK."
-install_source = "https://github.com/vercel/ai/tree/main/skills/develop-ai-functions-example"
+install_source = "https://github.com/vercel/ai/tree/main/skills/ai-sdk"
 
 [[skills]]
 provider_skill_id = "vercel/ai/use-ai-sdk"
 local_skill_id = "use-ai-sdk"
 title = "Use Vercel AI SDK"
 summary = "Use the Vercel AI SDK in AI-powered applications."
-install_source = "https://github.com/vercel/ai/tree/main/skills/add-function-examples"
+install_source = "https://github.com/vercel/ai/tree/main/skills/ai-sdk"
 
 # --- Vercel Deploy ---
 
