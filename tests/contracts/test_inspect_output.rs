@@ -74,6 +74,50 @@ type = "symlink-contents"
     project
 }
 
+#[test]
+fn inspect_classifies_custom_agents_separately_from_instructions() {
+    let project = project();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    let mut config = std::fs::read_to_string(&config_path).unwrap();
+    config.push_str(
+        r#"
+[agents.opencode.targets.agents]
+source = "agents"
+destination = ".opencode/agents"
+type = "symlink-contents"
+
+[agents.opencode.targets.agent]
+source = "AGENTS.md"
+destination = ".opencode/AGENTS.md"
+type = "symlink"
+"#,
+    );
+    std::fs::write(config_path, config).unwrap();
+
+    let output = inspect(&project, "opencode", false);
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let items = value["items"].as_array().unwrap();
+    let instructions = items
+        .iter()
+        .find(|item| item["target"] == "instructions")
+        .unwrap();
+    let agents = items
+        .iter()
+        .find(|item| item["target"] == "agents")
+        .unwrap();
+    let root_agents = items.iter().find(|item| item["target"] == "agent").unwrap();
+
+    assert_eq!(instructions["kind"], "instructions");
+    assert_eq!(agents["kind"], "other");
+    assert_eq!(root_agents["kind"], "instructions");
+}
+
 fn inspect_plugin_project() -> TempDir {
     let project = project();
     let fixture =

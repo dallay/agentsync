@@ -371,7 +371,8 @@ fn create_directory_if_missing(directory: &Path) -> Result<()> {
     use colored::Colorize;
 
     if !directory.exists() {
-        fs::create_dir_all(directory)?;
+        fs::create_dir_all(directory)
+            .with_context(|| format!("Failed to create directory: {}", directory.display()))?;
         println!(
             "  {} Created directory: {}",
             "✔".green(),
@@ -1703,6 +1704,7 @@ fn copy_entries_to_dest(
     if !src_path.exists() || !src_path.is_dir() {
         return Ok((0, 0));
     }
+    let source_root = src_path.canonicalize()?;
     for entry in fs::read_dir(src_path)? {
         let entry = entry?;
         let entry_path = entry.path();
@@ -1725,8 +1727,11 @@ fn copy_entries_to_dest(
             );
             skipped += 1;
         } else {
-            if entry_path.is_dir() {
-                copy_dir_all(&entry_path, &dest)?;
+            let metadata = entry_path.symlink_metadata()?;
+            if metadata.file_type().is_symlink() {
+                copy_symlink(&entry_path, &dest, &source_root)?;
+            } else if metadata.is_dir() {
+                copy_dir_all_from_root(&entry_path, &dest, &source_root)?;
             } else {
                 fs::copy(&entry_path, &dest)?;
             }
@@ -1742,6 +1747,47 @@ fn copy_entries_to_dest(
         }
     }
     Ok((migrated, skipped))
+}
+
+fn copy_symlink(src: &Path, dst: &Path, source_root: &Path) -> Result<()> {
+    let link_target =
+        fs::read_link(src).with_context(|| format!("Failed to read symlink: {}", src.display()))?;
+    let relocated_target = if link_target.is_absolute() {
+        link_target
+    } else {
+        let referent = src
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(&link_target);
+        match referent.canonicalize() {
+            Ok(referent) if referent.starts_with(source_root) => link_target,
+            Ok(referent) => referent,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => link_target,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("Failed to resolve symlink referent: {}", src.display())
+                });
+            }
+        }
+    };
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&relocated_target, dst)
+            .with_context(|| format!("Failed to recreate symlink: {}", dst.display()))?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs as windows_fs;
+        if fs::metadata(src).is_ok_and(|metadata| metadata.is_dir()) {
+            windows_fs::symlink_dir(&relocated_target, dst)
+        } else {
+            windows_fs::symlink_file(&relocated_target, dst)
+        }
+        .with_context(|| format!("Failed to recreate symlink: {}", dst.display()))?;
+    }
+
+    Ok(())
 }
 
 /// Migrate a single discovered file, returning (migrated_count, skipped_count).
@@ -2016,7 +2062,49 @@ fn config_syncs_opencode_agents(project_root: &Path, agents_dir: &Path) -> Resul
     Ok(false)
 }
 
-/// Back up original files after migration. Returns outcome.
+fn path_has_symlink_into(path: &Path, moved_root: &Path) -> Result<bool> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("Failed to inspect path: {}", path.display()));
+        }
+    };
+
+    if metadata.file_type().is_symlink() {
+        return match path.canonicalize() {
+            Ok(resolved) => Ok(resolved.starts_with(moved_root)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => {
+                Err(error).with_context(|| format!("Failed to resolve symlink: {}", path.display()))
+            }
+        };
+    }
+
+    if metadata.is_dir() {
+        for entry in fs::read_dir(path)
+            .with_context(|| format!("Failed to read directory: {}", path.display()))?
+        {
+            if path_has_symlink_into(&entry?.path(), moved_root)? {
+                return Ok(true);
+            }
+        }
+    }
+
+    Ok(false)
+}
+
+fn canonical_agents_depend_on_source(project_root: &Path, source_path: &Path) -> Result<bool> {
+    let moved_root = source_path.canonicalize().with_context(|| {
+        format!(
+            "Failed to resolve source directory: {}",
+            source_path.display()
+        )
+    })?;
+    path_has_symlink_into(&project_root.join(".agents/agents"), &moved_root)
+}
+
 fn perform_wizard_backup(
     renderer: &mut impl InitWizardRenderer,
     project_root: &Path,
@@ -2065,7 +2153,25 @@ fn perform_wizard_backup(
 
         if file.file_type == AgentFileType::OpenCodeAgents {
             match config_syncs_opencode_agents(project_root, agents_dir) {
-                Ok(true) => {}
+                Ok(true) => match canonical_agents_depend_on_source(project_root, &src_path) {
+                    Ok(true) => {
+                        println!(
+                            "  {} Kept {}: .agents/agents depends on this directory",
+                            "⚠".yellow(),
+                            file.path.display()
+                        );
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        println!(
+                            "  {} Kept {}: could not verify source dependencies ({error})",
+                            "⚠".yellow(),
+                            file.path.display()
+                        );
+                        continue;
+                    }
+                },
                 Ok(false) => {
                     println!(
                         "  {} Kept {}: no matching target in the effective config",
@@ -2325,7 +2431,6 @@ pub fn init_wizard(project_root: &Path, force: bool, template_path: Option<&Path
         &skills_choices,
         force,
     )?;
-
     // Back up original files
     let backup_outcome = perform_wizard_backup(
         &mut renderer,
@@ -2355,6 +2460,13 @@ pub fn init_wizard(project_root: &Path, force: bool, template_path: Option<&Path
 
 /// Helper function to copy a directory recursively
 fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
+    let source_root = src
+        .canonicalize()
+        .with_context(|| format!("Failed to resolve source directory: {}", src.display()))?;
+    copy_dir_all_from_root(src, dst, &source_root)
+}
+
+fn copy_dir_all_from_root(src: &Path, dst: &Path, source_root: &Path) -> Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
@@ -2365,36 +2477,9 @@ fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
         let metadata = entry.path().symlink_metadata()?;
 
         if metadata.is_symlink() {
-            // Handle symlinks: recreate them at destination
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs as unix_fs;
-                let link_target = fs::read_link(&src_path)?;
-                unix_fs::symlink(&link_target, &dst_path)?;
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs as windows_fs;
-                let link_target = fs::read_link(&src_path)?;
-                // On Windows, we need to know if target is dir or file.
-                // For relative targets, resolve against the source symlink's parent.
-                let resolved_target = if link_target.is_absolute() {
-                    link_target.clone()
-                } else {
-                    src_path
-                        .parent()
-                        .unwrap_or_else(|| Path::new("."))
-                        .join(&link_target)
-                };
-
-                if resolved_target.is_dir() {
-                    windows_fs::symlink_dir(&link_target, &dst_path)?;
-                } else {
-                    windows_fs::symlink_file(&link_target, &dst_path)?;
-                }
-            }
+            copy_symlink(&src_path, &dst_path, source_root)?;
         } else if metadata.is_dir() {
-            copy_dir_all(&src_path, &dst_path)?;
+            copy_dir_all_from_root(&src_path, &dst_path, source_root)?;
         } else {
             fs::copy(&src_path, &dst_path)?;
         }
@@ -3138,6 +3223,305 @@ mod tests {
         // Verify symlink target
         let link_target = fs::read_link(&dst_link).unwrap();
         assert_eq!(link_target.to_str().unwrap(), "real_file.txt");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_copy_entries_to_dest_preserves_dangling_source_symlink() {
+        use std::os::unix::fs as unix_fs;
+
+        let temp_dir = TempDir::new().unwrap();
+        let src_dir = temp_dir.path().join(".opencode/agents");
+        let dest_dir = temp_dir.path().join(".agents/agents");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dest_dir).unwrap();
+        unix_fs::symlink("missing.md", src_dir.join("old.md")).unwrap();
+
+        let result = copy_entries_to_dest(&src_dir, &dest_dir, "agent").unwrap();
+
+        assert_eq!(result, (1, 0));
+        let copied_link = dest_dir.join("old.md");
+        assert!(
+            copied_link
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_link(copied_link).unwrap(), Path::new("missing.md"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_copy_entries_to_dest_treats_dangling_destination_symlink_as_collision() {
+        use std::os::unix::fs as unix_fs;
+
+        let temp_dir = TempDir::new().unwrap();
+        let src_dir = temp_dir.path().join("source");
+        let dest_dir = temp_dir.path().join("destination");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dest_dir).unwrap();
+        fs::write(src_dir.join("agent.md"), "source agent").unwrap();
+        let destination = dest_dir.join("agent.md");
+        unix_fs::symlink("missing.md", &destination).unwrap();
+
+        let result = copy_entries_to_dest(&src_dir, &dest_dir, "agent").unwrap();
+
+        assert_eq!(result, (0, 1));
+        assert!(
+            destination
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!dest_dir.join("missing.md").exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_copy_entries_to_dest_rebases_relative_symlinks_to_external_targets() {
+        use std::os::unix::fs as unix_fs;
+
+        let temp_dir = TempDir::new().unwrap();
+        let src_dir = temp_dir.path().join(".opencode/agents");
+        let dest_dir = temp_dir.path().join(".agents/agents");
+        fs::create_dir_all(src_dir.join("reviewer")).unwrap();
+        fs::create_dir_all(&dest_dir).unwrap();
+        fs::write(
+            temp_dir.path().join(".opencode/shared.md"),
+            "shared context",
+        )
+        .unwrap();
+        unix_fs::symlink("../../shared.md", src_dir.join("reviewer/context.md")).unwrap();
+
+        copy_entries_to_dest(&src_dir, &dest_dir, "agent").unwrap();
+
+        let copied_link = dest_dir.join("reviewer/context.md");
+        assert!(
+            copied_link
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(copied_link).unwrap(), "shared context");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_copy_entries_to_dest_preserves_relative_links_within_source_tree() {
+        use std::os::unix::fs as unix_fs;
+
+        let temp_dir = TempDir::new().unwrap();
+        let src_dir = temp_dir.path().join(".opencode/agents");
+        let dest_dir = temp_dir.path().join(".agents/agents");
+        fs::create_dir_all(src_dir.join("reviewer")).unwrap();
+        fs::create_dir_all(&dest_dir).unwrap();
+        fs::write(src_dir.join("shared.md"), "shared agent context").unwrap();
+        unix_fs::symlink("../shared.md", src_dir.join("reviewer/context.md")).unwrap();
+
+        copy_entries_to_dest(&src_dir, &dest_dir, "agent").unwrap();
+
+        let copied_link = dest_dir.join("reviewer/context.md");
+        assert_eq!(
+            fs::read_link(&copied_link).unwrap(),
+            Path::new("../shared.md")
+        );
+        assert_eq!(
+            fs::read_to_string(copied_link).unwrap(),
+            "shared agent context"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_backup_keeps_opencode_agents_when_canonical_source_depends_on_them() {
+        use std::os::unix::fs as unix_fs;
+
+        let temp_dir = TempDir::new().unwrap();
+        let agents_dir = temp_dir.path().join(".agents");
+        let source_dir = temp_dir.path().join(".opencode/agents");
+        fs::create_dir_all(&agents_dir).unwrap();
+        fs::create_dir_all(&source_dir).unwrap();
+        fs::write(agents_dir.join("agentsync.toml"), DEFAULT_CONFIG).unwrap();
+        fs::write(source_dir.join("reviewer.md"), "reviewer definition").unwrap();
+        unix_fs::symlink("../.opencode/agents", agents_dir.join("agents")).unwrap();
+
+        let files = [DiscoveredFile {
+            path: ".opencode/agents".into(),
+            file_type: AgentFileType::OpenCodeAgents,
+            display_name: "OpenCode agents".into(),
+        }];
+        let mut renderer = ScriptedWizardRenderer {
+            migrate: true,
+            selected_files: vec![0],
+            skills_modes: vec![],
+            backup: true,
+        };
+
+        perform_wizard_backup(
+            &mut renderer,
+            temp_dir.path(),
+            &agents_dir,
+            &files,
+            &[],
+            &BTreeMap::new(),
+            &ManagedFileOutcome::Written,
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(source_dir.join("reviewer.md")).unwrap(),
+            "reviewer definition"
+        );
+        assert!(agents_dir.join("agents/reviewer.md").exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_backup_keeps_opencode_agents_when_effective_config_has_no_matching_target() {
+        let temp_dir = TempDir::new().unwrap();
+        let agents_dir = temp_dir.path().join(".agents");
+        let source_dir = temp_dir.path().join(".opencode/agents");
+        fs::create_dir_all(agents_dir.join("agents")).unwrap();
+        fs::create_dir_all(&source_dir).unwrap();
+        fs::write(source_dir.join("reviewer.md"), "source definition").unwrap();
+        fs::write(agents_dir.join("agents/reviewer.md"), "adopted definition").unwrap();
+        let files = [DiscoveredFile {
+            path: ".opencode/agents".into(),
+            file_type: AgentFileType::OpenCodeAgents,
+            display_name: "OpenCode agents".into(),
+        }];
+        let mut renderer = ScriptedWizardRenderer {
+            migrate: true,
+            selected_files: vec![0],
+            skills_modes: vec![],
+            backup: true,
+        };
+        let config_without_agents_target = r#"
+source_dir = "."
+[agents.opencode]
+enabled = true
+[agents.opencode.targets.instructions]
+source = "AGENTS.md"
+destination = "AGENTS.md"
+type = "symlink"
+"#;
+        fs::write(
+            agents_dir.join("agentsync.toml"),
+            config_without_agents_target,
+        )
+        .unwrap();
+
+        perform_wizard_backup(
+            &mut renderer,
+            temp_dir.path(),
+            &agents_dir,
+            &files,
+            &[],
+            &BTreeMap::new(),
+            &ManagedFileOutcome::Written,
+        )
+        .unwrap();
+
+        assert!(source_dir.join("reviewer.md").exists());
+    }
+
+    #[test]
+    fn test_backup_moves_independent_opencode_agents_copy() {
+        let temp_dir = TempDir::new().unwrap();
+        let agents_dir = temp_dir.path().join(".agents");
+        let source_dir = temp_dir.path().join(".opencode/agents");
+        fs::create_dir_all(agents_dir.join("agents")).unwrap();
+        fs::write(agents_dir.join("agentsync.toml"), DEFAULT_CONFIG).unwrap();
+        fs::create_dir_all(&source_dir).unwrap();
+        fs::write(source_dir.join("reviewer.md"), "source definition").unwrap();
+        fs::write(agents_dir.join("agents/reviewer.md"), "adopted definition").unwrap();
+        let files = [DiscoveredFile {
+            path: ".opencode/agents".into(),
+            file_type: AgentFileType::OpenCodeAgents,
+            display_name: "OpenCode agents".into(),
+        }];
+        let mut renderer = ScriptedWizardRenderer {
+            migrate: true,
+            selected_files: vec![0],
+            skills_modes: vec![],
+            backup: true,
+        };
+
+        perform_wizard_backup(
+            &mut renderer,
+            temp_dir.path(),
+            &agents_dir,
+            &files,
+            &[],
+            &BTreeMap::new(),
+            &ManagedFileOutcome::Written,
+        )
+        .unwrap();
+
+        assert!(!source_dir.exists());
+        assert_eq!(
+            fs::read_to_string(agents_dir.join("backup/.opencode/agents/reviewer.md")).unwrap(),
+            "source definition"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_backup_keeps_opencode_agents_when_child_symlink_depends_on_them() {
+        use std::os::unix::fs as unix_fs;
+
+        let temp_dir = TempDir::new().unwrap();
+        let agents_dir = temp_dir.path().join(".agents");
+        let source_dir = temp_dir.path().join(".opencode/agents");
+        fs::create_dir_all(agents_dir.join("agents")).unwrap();
+        fs::write(agents_dir.join("agentsync.toml"), DEFAULT_CONFIG).unwrap();
+        fs::create_dir_all(&source_dir).unwrap();
+        fs::write(source_dir.join("reviewer.md"), "reviewer definition").unwrap();
+        unix_fs::symlink(
+            "../../.opencode/agents/reviewer.md",
+            agents_dir.join("agents/reviewer.md"),
+        )
+        .unwrap();
+        let files = [DiscoveredFile {
+            path: ".opencode/agents".into(),
+            file_type: AgentFileType::OpenCodeAgents,
+            display_name: "OpenCode agents".into(),
+        }];
+        let mut renderer = ScriptedWizardRenderer {
+            migrate: true,
+            selected_files: vec![0],
+            skills_modes: vec![],
+            backup: true,
+        };
+
+        perform_wizard_backup(
+            &mut renderer,
+            temp_dir.path(),
+            &agents_dir,
+            &files,
+            &[],
+            &BTreeMap::new(),
+            &ManagedFileOutcome::Written,
+        )
+        .unwrap();
+
+        assert!(source_dir.join("reviewer.md").exists());
+        assert!(agents_dir.join("agents/reviewer.md").exists());
+    }
+
+    #[test]
+    fn test_create_directory_if_missing_includes_path_in_error_context() {
+        let temp_dir = TempDir::new().unwrap();
+        let agents_dir = temp_dir.path().join(".agents");
+        fs::write(&agents_dir, "not a directory").unwrap();
+        let directory = agents_dir.join("skills");
+
+        let error = create_directory_if_missing(&directory).unwrap_err();
+
+        assert!(format!("{error:#}").contains(&directory.display().to_string()));
     }
 
     #[test]
