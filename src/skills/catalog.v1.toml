@@ -157,34 +157,6 @@ title = "Angular Developer"
 summary = "Build Angular applications following official best practices and patterns."
 install_source = "https://github.com/angular/skills/archive/HEAD.zip#angular-developer"
 
-[[skills]]
-provider_skill_id = "angular/angular/reference-core"
-local_skill_id = "angular-reference-core"
-title = "Angular Core Reference"
-summary = "Reference guide for Angular core APIs and architecture."
-install_source = "https://github.com/angular/angular/archive/HEAD.zip#.agent/skills/reference-core"
-
-[[skills]]
-provider_skill_id = "angular/angular/reference-signal-forms"
-local_skill_id = "angular-reference-signal-forms"
-title = "Angular Signal Forms Reference"
-summary = "Reference guide for Angular signal-based forms."
-install_source = "https://github.com/angular/angular/archive/HEAD.zip#.agent/skills/reference-signal-forms"
-
-[[skills]]
-provider_skill_id = "angular/angular/reference-compiler-cli"
-local_skill_id = "angular-reference-compiler-cli"
-title = "Angular Compiler CLI Reference"
-summary = "Reference guide for the Angular compiler CLI."
-install_source = "https://github.com/angular/angular/archive/HEAD.zip#.agent/skills/reference-compiler-cli"
-
-[[skills]]
-provider_skill_id = "angular/angular/adev-writing-guide"
-local_skill_id = "angular-adev-writing-guide"
-title = "Angular Dev Writing Guide"
-summary = "Writing guide for Angular documentation contributions."
-install_source = "https://github.com/angular/angular/archive/HEAD.zip#.agent/skills/adev-writing-guide"
-
 # --- Astro (external) ---
 
 [[skills]]
@@ -200,21 +172,21 @@ provider_skill_id = "microsoft/github-copilot-for-azure/azure-deploy"
 local_skill_id = "azure-deploy"
 title = "Azure Deploy"
 summary = "Deploy applications to Azure cloud services."
-install_source = "https://github.com/microsoft/github-copilot-for-azure/archive/HEAD.zip#plugin/skills/azure-deploy"
+install_source = "https://github.com/microsoft/github-copilot-for-azure/archive/HEAD.zip#plugins/azure-skills/skills/azure-deploy"
 
 [[skills]]
 provider_skill_id = "microsoft/github-copilot-for-azure/azure-ai"
 local_skill_id = "azure-ai"
 title = "Azure AI"
 summary = "Build AI solutions with Azure AI services."
-install_source = "https://github.com/microsoft/github-copilot-for-azure/archive/HEAD.zip#plugin/skills/azure-ai"
+install_source = "https://github.com/microsoft/github-copilot-for-azure/archive/HEAD.zip#plugins/azure-skills/skills/azure-ai"
 
 [[skills]]
 provider_skill_id = "microsoft/github-copilot-for-azure/azure-diagnostics"
 local_skill_id = "azure-diagnostics"
 title = "Azure Diagnostics"
 summary = "Diagnose and troubleshoot Azure resource issues."
-install_source = "https://github.com/microsoft/github-copilot-for-azure/archive/HEAD.zip#plugin/skills/azure-diagnostics"
+install_source = "https://github.com/microsoft/github-copilot-for-azure/archive/HEAD.zip#plugins/azure-skills/skills/azure-diagnostics"
 
 # --- Better Auth ---
 
@@ -253,104 +225,98 @@ provider_skill_id = "clerk/skills/clerk"
 local_skill_id = "clerk"
 title = "Clerk"
 summary = "Integrate Clerk authentication into your application."
+install_source = "https://github.com/clerk/skills/archive/HEAD.zip#skills/clerk"
 
 [[skills]]
 provider_skill_id = "clerk/skills/clerk-setup"
 local_skill_id = "clerk-setup"
 title = "Clerk Setup"
 summary = "Set up and configure Clerk authentication."
-install_source = "https://github.com/clerk/skills/archive/HEAD.zip#skills/setup"
+install_source = "https://github.com/clerk/skills/archive/HEAD.zip#skills/clerk-setup"
 
 [[skills]]
 provider_skill_id = "clerk/skills/clerk-custom-ui"
 local_skill_id = "clerk-custom-ui"
 title = "Clerk Custom UI"
 summary = "Build custom authentication UI with Clerk components."
-install_source = "https://github.com/clerk/skills/archive/HEAD.zip#skills/custom-ui"
+install_source = "https://github.com/clerk/skills/archive/HEAD.zip#skills/clerk-custom-ui"
 
 [[skills]]
 provider_skill_id = "clerk/skills/clerk-nextjs-patterns"
 local_skill_id = "clerk-nextjs-patterns"
 title = "Clerk Next.js Patterns"
 summary = "Implement Clerk authentication patterns in Next.js apps."
-install_source = "https://github.com/clerk/skills/archive/HEAD.zip#skills/nextjs-patterns"
+install_source = "https://github.com/clerk/skills/archive/HEAD.zip#skills/clerk-nextjs-patterns"
 
 [[skills]]
 provider_skill_id = "clerk/skills/clerk-orgs"
 local_skill_id = "clerk-orgs"
 title = "Clerk Organizations"
 summary = "Implement organization management with Clerk."
-install_source = "https://github.com/clerk/skills/archive/HEAD.zip#skills/orgs"
+install_source = "https://github.com/clerk/skills/archive/HEAD.zip#skills/clerk-orgs"
 
 [[skills]]
 provider_skill_id = "clerk/skills/clerk-webhooks"
 local_skill_id = "clerk-webhooks"
 title = "Clerk Webhooks"
 summary = "Handle Clerk webhooks for event-driven authentication flows."
-install_source = "https://github.com/clerk/skills/archive/HEAD.zip#skills/webhooks"
+install_source = "https://github.com/clerk/skills/archive/HEAD.zip#skills/clerk-webhooks"
 
 [[skills]]
 provider_skill_id = "clerk/skills/clerk-testing"
 local_skill_id = "clerk-testing"
 title = "Clerk Testing"
 summary = "Test Clerk authentication integrations."
-install_source = "https://github.com/clerk/skills/archive/HEAD.zip#skills/testing"
+install_source = "https://github.com/clerk/skills/archive/HEAD.zip#skills/clerk-testing"
 
 [[skills]]
 provider_skill_id = "clerk/skills/clerk-nuxt-patterns"
 local_skill_id = "clerk-nuxt-patterns"
 title = "Clerk Nuxt Patterns"
 summary = "Implement Clerk authentication patterns in Nuxt apps."
-install_source = "https://github.com/clerk/skills/archive/HEAD.zip#skills/nuxt-patterns"
+install_source = "https://github.com/clerk/skills/archive/HEAD.zip#skills/clerk-nuxt-patterns"
 
 [[skills]]
 provider_skill_id = "clerk/skills/clerk-vue-patterns"
 local_skill_id = "clerk-vue-patterns"
 title = "Clerk Vue Patterns"
 summary = "Implement Clerk authentication patterns in Vue apps."
-install_source = "https://github.com/clerk/skills/archive/HEAD.zip#skills/vue-patterns"
+install_source = "https://github.com/clerk/skills/archive/HEAD.zip#skills/clerk-vue-patterns"
 
 [[skills]]
 provider_skill_id = "clerk/skills/clerk-react-patterns"
 local_skill_id = "clerk-react-patterns"
 title = "Clerk React Patterns"
 summary = "Implement Clerk authentication patterns in React apps."
-install_source = "https://github.com/clerk/skills/archive/HEAD.zip#skills/react-patterns"
+install_source = "https://github.com/clerk/skills/archive/HEAD.zip#skills/clerk-react-patterns"
 
 [[skills]]
 provider_skill_id = "clerk/skills/clerk-astro-patterns"
 local_skill_id = "clerk-astro-patterns"
 title = "Clerk Astro Patterns"
 summary = "Implement Clerk authentication patterns in Astro apps."
-install_source = "https://github.com/clerk/skills/archive/HEAD.zip#skills/astro-patterns"
-
-[[skills]]
-provider_skill_id = "clerk/skills/clerk-expo-patterns"
-local_skill_id = "clerk-expo-patterns"
-title = "Clerk Expo Patterns"
-summary = "Implement Clerk authentication patterns in Expo apps."
-install_source = "https://github.com/clerk/skills/archive/HEAD.zip#skills/expo-patterns"
+install_source = "https://github.com/clerk/skills/archive/HEAD.zip#skills/clerk-astro-patterns"
 
 [[skills]]
 provider_skill_id = "clerk/skills/clerk-react-router-patterns"
 local_skill_id = "clerk-react-router-patterns"
 title = "Clerk React Router Patterns"
 summary = "Implement Clerk authentication patterns with React Router."
-install_source = "https://github.com/clerk/skills/archive/HEAD.zip#skills/react-router-patterns"
+install_source = "https://github.com/clerk/skills/archive/HEAD.zip#skills/clerk-react-router-patterns"
 
 [[skills]]
 provider_skill_id = "clerk/skills/clerk-tanstack-patterns"
 local_skill_id = "clerk-tanstack-patterns"
 title = "Clerk TanStack Start Patterns"
 summary = "Implement Clerk authentication patterns with TanStack Start."
-install_source = "https://github.com/clerk/skills/archive/HEAD.zip#skills/tanstack-patterns"
+install_source = "https://github.com/clerk/skills/archive/HEAD.zip#skills/clerk-tanstack-patterns"
 
 [[skills]]
 provider_skill_id = "clerk/skills/clerk-chrome-extension-patterns"
 local_skill_id = "clerk-chrome-extension-patterns"
 title = "Clerk Chrome Extension Patterns"
 summary = "Implement Clerk authentication patterns in Chrome extensions."
-install_source = "https://github.com/clerk/skills/archive/HEAD.zip#skills/chrome-extension-patterns"
+install_source = "https://github.com/clerk/skills/archive/HEAD.zip#skills/clerk-chrome-extension-patterns"
 
 # --- Cloudflare ---
 
@@ -358,69 +324,78 @@ install_source = "https://github.com/clerk/skills/archive/HEAD.zip#skills/chrome
 provider_skill_id = "cloudflare/vinext/migrate-to-vinext"
 local_skill_id = "migrate-to-vinext"
 title = "Migrate to Vinext"
-summary = "Migrate Vite applications to Cloudflare Vinext patterns."
-install_source = "https://github.com/cloudflare/vinext/archive/HEAD.zip#skills/migrate-to-vinext"
+summary = "Deploy frameworks such as Vite to Cloudflare Workers."
+install_source = "https://github.com/cloudflare/skills/tree/main/skills/frameworks-on-cloudflare"
 
 [[skills]]
 provider_skill_id = "cloudflare/skills/cloudflare"
 local_skill_id = "cloudflare"
 title = "Cloudflare"
 summary = "Build and deploy on the Cloudflare platform."
+install_source = "https://github.com/cloudflare/skills/tree/main/skills/cloudflare"
 
 [[skills]]
 provider_skill_id = "cloudflare/skills/wrangler"
 local_skill_id = "cloudflare-wrangler"
 title = "Cloudflare Wrangler"
 summary = "Use Wrangler CLI for Cloudflare Workers development."
+install_source = "https://github.com/cloudflare/skills/tree/main/skills/wrangler"
 
 [[skills]]
 provider_skill_id = "cloudflare/skills/workers-best-practices"
 local_skill_id = "cloudflare-workers-best-practices"
 title = "Cloudflare Workers Best Practices"
 summary = "Build Cloudflare Workers following best practices."
+install_source = "https://github.com/cloudflare/skills/tree/main/skills/workers-best-practices"
 
 [[skills]]
 provider_skill_id = "cloudflare/skills/web-perf"
 local_skill_id = "cloudflare-web-perf"
 title = "Cloudflare Web Performance"
 summary = "Optimize web performance with Cloudflare."
+install_source = "https://github.com/cloudflare/skills/tree/main/skills/web-perf"
 
 [[skills]]
 provider_skill_id = "openai/skills/cloudflare-deploy"
 local_skill_id = "openai-cloudflare-deploy"
 title = "Cloudflare Deploy (OpenAI)"
 summary = "Deploy applications to Cloudflare Workers."
-install_source = "https://github.com/openai/skills/archive/HEAD.zip#skills/.curated/cloudflare-deploy"
+install_source = "https://github.com/openai/skills/tree/main/skills/.curated/cloudflare-deploy"
 
 [[skills]]
 provider_skill_id = "cloudflare/skills/durable-objects"
 local_skill_id = "cloudflare-durable-objects"
 title = "Cloudflare Durable Objects"
 summary = "Build stateful applications with Cloudflare Durable Objects."
+install_source = "https://github.com/cloudflare/skills/tree/main/skills/durable-objects"
 
 [[skills]]
 provider_skill_id = "cloudflare/skills/agents-sdk"
 local_skill_id = "cloudflare-agents-sdk"
 title = "Cloudflare Agents SDK"
 summary = "Build AI agents with the Cloudflare Agents SDK."
+install_source = "https://github.com/cloudflare/skills/tree/main/skills/agents-sdk"
 
 [[skills]]
 provider_skill_id = "cloudflare/skills/building-mcp-server-on-cloudflare"
 local_skill_id = "cloudflare-mcp-server"
 title = "Cloudflare MCP Server"
 summary = "Build MCP servers on Cloudflare Workers."
+install_source = "https://github.com/cloudflare/skills/tree/main/skills/agents-sdk"
 
 [[skills]]
 provider_skill_id = "cloudflare/skills/sandbox-sdk"
 local_skill_id = "cloudflare-sandbox-sdk"
 title = "Cloudflare Sandbox SDK"
 summary = "Use the Cloudflare Sandbox SDK for isolated execution."
+install_source = "https://github.com/cloudflare/skills/tree/main/skills/sandbox-stable"
 
 [[skills]]
 provider_skill_id = "cloudflare/skills/building-ai-agent-on-cloudflare"
 local_skill_id = "cloudflare-ai-agent"
 title = "Cloudflare AI Agent"
 summary = "Build AI agents on Cloudflare Workers."
+install_source = "https://github.com/cloudflare/skills/tree/main/skills/agents-sdk"
 
 # --- Deno ---
 
@@ -429,30 +404,35 @@ provider_skill_id = "denoland/skills/deno-expert"
 local_skill_id = "deno-expert"
 title = "Deno Expert"
 summary = "Master Deno runtime features and APIs."
+install_source = "https://github.com/denoland/skills/tree/main/skills/deno"
 
 [[skills]]
 provider_skill_id = "denoland/skills/deno-guidance"
 local_skill_id = "deno-guidance"
 title = "Deno Guidance"
 summary = "Follow Deno best practices and conventions."
+install_source = "https://github.com/denoland/skills/tree/main/skills/deno"
 
 [[skills]]
 provider_skill_id = "denoland/skills/deno-frontend"
 local_skill_id = "deno-frontend"
 title = "Deno Frontend"
 summary = "Build frontend applications with Deno."
+install_source = "https://github.com/denoland/skills/tree/main/skills/deno-frontend"
 
 [[skills]]
 provider_skill_id = "denoland/skills/deno-deploy"
 local_skill_id = "deno-deploy"
 title = "Deno Deploy"
 summary = "Deploy applications to Deno Deploy."
+install_source = "https://github.com/denoland/skills/tree/main/skills/deno-deploy"
 
 [[skills]]
 provider_skill_id = "denoland/skills/deno-sandbox"
 local_skill_id = "deno-sandbox"
 title = "Deno Sandbox"
 summary = "Use Deno sandbox for secure code execution."
+install_source = "https://github.com/denoland/skills/tree/main/skills/deno-sandbox"
 
 [[skills]]
 provider_skill_id = "mindrally/skills/deno-typescript"
@@ -476,7 +456,7 @@ provider_skill_id = "dotnet/skills/dotnet"
 local_skill_id = "dotnet"
 title = ".NET"
 summary = "Build and maintain .NET applications with official guidance."
-install_source = "https://github.com/dotnet/skills/archive/HEAD.zip#.agents/skills/dotnet"
+install_source = "https://github.com/dotnet/skills/tree/main/plugins/dotnet/skills/csharp-expert"
 
 # --- ElevenLabs ---
 
@@ -501,28 +481,28 @@ provider_skill_id = "expo/skills/building-native-ui"
 local_skill_id = "expo-building-native-ui"
 title = "Expo Building Native UI"
 summary = "Build native UI components with Expo."
-install_source = "https://github.com/expo/skills/archive/HEAD.zip#plugins/expo/skills/building-native-ui"
+install_source = "https://github.com/expo/skills/archive/HEAD.zip#plugins/expo/skills/expo-native-ui"
 
 [[skills]]
 provider_skill_id = "expo/skills/native-data-fetching"
 local_skill_id = "expo-native-data-fetching"
 title = "Expo Native Data Fetching"
 summary = "Implement data fetching in Expo apps."
-install_source = "https://github.com/expo/skills/archive/HEAD.zip#plugins/expo/skills/native-data-fetching"
+install_source = "https://github.com/expo/skills/archive/HEAD.zip#plugins/expo/skills/expo-data-fetching"
 
 [[skills]]
 provider_skill_id = "expo/skills/upgrading-expo"
 local_skill_id = "expo-upgrading"
 title = "Expo Upgrading"
 summary = "Upgrade Expo SDK versions safely."
-install_source = "https://github.com/expo/skills/archive/HEAD.zip#plugins/expo/skills/upgrading-expo"
+install_source = "https://github.com/expo/skills/archive/HEAD.zip#plugins/expo/skills/expo-upgrade"
 
 [[skills]]
 provider_skill_id = "expo/skills/expo-tailwind-setup"
 local_skill_id = "expo-tailwind-setup"
 title = "Expo Tailwind Setup"
 summary = "Set up Tailwind CSS in Expo projects."
-install_source = "https://github.com/expo/skills/archive/HEAD.zip#plugins/expo/skills/expo-tailwind-setup"
+install_source = "https://github.com/expo/skills/archive/HEAD.zip#plugins/expo/skills/expo-design-system"
 
 [[skills]]
 provider_skill_id = "expo/skills/expo-dev-client"
@@ -536,28 +516,28 @@ provider_skill_id = "expo/skills/expo-deployment"
 local_skill_id = "expo-deployment"
 title = "Expo Deployment"
 summary = "Deploy Expo applications to app stores."
-install_source = "https://github.com/expo/skills/archive/HEAD.zip#plugins/expo/skills/expo-deployment"
+install_source = "https://github.com/expo/skills/archive/HEAD.zip#plugins/expo/skills/eas-app-stores"
 
 [[skills]]
 provider_skill_id = "expo/skills/expo-cicd-workflows"
 local_skill_id = "expo-cicd-workflows"
 title = "Expo CI/CD Workflows"
 summary = "Set up CI/CD pipelines for Expo projects."
-install_source = "https://github.com/expo/skills/archive/HEAD.zip#plugins/expo/skills/expo-cicd-workflows"
+install_source = "https://github.com/expo/skills/archive/HEAD.zip#plugins/expo/skills/eas-workflows"
 
 [[skills]]
 provider_skill_id = "expo/skills/expo-api-routes"
 local_skill_id = "expo-api-routes"
 title = "Expo API Routes"
 summary = "Build API routes in Expo applications."
-install_source = "https://github.com/expo/skills/archive/HEAD.zip#plugins/expo/skills/expo-api-routes"
+install_source = "https://github.com/expo/skills/archive/HEAD.zip#plugins/expo/skills/eas-hosting"
 
 [[skills]]
 provider_skill_id = "expo/skills/use-dom"
 local_skill_id = "expo-use-dom"
 title = "Expo use-dom"
 summary = "Use DOM components in Expo applications."
-install_source = "https://github.com/expo/skills/archive/HEAD.zip#plugins/expo/skills/use-dom"
+install_source = "https://github.com/expo/skills/archive/HEAD.zip#plugins/expo/skills/expo-dom"
 
 # --- Flutter ---
 
@@ -566,7 +546,7 @@ provider_skill_id = "flutter/skills/flutter"
 local_skill_id = "flutter"
 title = "Flutter"
 summary = "Build Flutter applications following official guidance."
-install_source = "https://github.com/flutter/skills/archive/HEAD.zip#skills/flutter"
+install_source = "https://github.com/flutter/skills/archive/HEAD.zip#skills/flutter-apply-architecture-best-practices"
 
 # --- GSAP ---
 
@@ -625,7 +605,7 @@ provider_skill_id = "hashicorp/agent-skills/terraform"
 local_skill_id = "terraform"
 title = "Terraform"
 summary = "Author and maintain Terraform configurations with HashiCorp guidance."
-install_source = "https://github.com/hashicorp/agent-skills/archive/HEAD.zip#skills/terraform"
+install_source = "https://github.com/hashicorp/agent-skills/archive/HEAD.zip#plugins/terraform/skills/terraform-style-guide"
 
 # --- Hono ---
 
@@ -634,7 +614,7 @@ provider_skill_id = "yusukebe/hono-skill/hono"
 local_skill_id = "hono"
 title = "Hono"
 summary = "Build fast web applications with the Hono framework."
-install_source = "https://github.com/yusukebe/hono-skill/archive/HEAD.zip#skills/hono"
+install_source = "https://github.com/honojs/skills/archive/HEAD.zip#skills/hono"
 
 # --- Java ---
 
@@ -643,7 +623,7 @@ provider_skill_id = "github/awesome-copilot/java-docs"
 local_skill_id = "java-docs"
 title = "Java Documentation"
 summary = "Write and maintain Java documentation."
-install_source = "https://github.com/github/awesome-copilot/archive/HEAD.zip#skills/java-docs"
+install_source = "https://github.com/github/awesome-copilot/tree/main/skills/java-docs"
 
 [[skills]]
 provider_skill_id = "affaan-m/everything-claude-code/java-coding-standards"
@@ -659,7 +639,7 @@ provider_skill_id = "github/awesome-copilot/java-springboot"
 local_skill_id = "java-springboot"
 title = "Java Spring Boot"
 summary = "Build Spring Boot applications following best practices."
-install_source = "https://github.com/github/awesome-copilot/archive/HEAD.zip#skills/java-springboot"
+install_source = "https://github.com/github/awesome-copilot/tree/main/skills/java-springboot"
 
 # --- Android ---
 
@@ -731,8 +711,8 @@ summary = "Migrate Kotlin projects to Android Gradle Plugin 9."
 provider_skill_id = "laravel/boost/laravel-boost"
 local_skill_id = "laravel-boost"
 title = "Laravel Boost"
-summary = "Use Laravel Boost guidance for Laravel applications."
-install_source = "https://github.com/laravel/boost/archive/HEAD.zip#.ai/boost"
+summary = "Apply official Laravel PHP development best practices."
+install_source = "https://github.com/laravel/boost/tree/main/.ai/laravel/skill/laravel-best-practices"
 
 # --- NestJS ---
 
@@ -758,18 +738,15 @@ provider_skill_id = "vercel-labs/next-skills/next-best-practices"
 local_skill_id = "next-best-practices"
 title = "Next.js Best Practices"
 summary = "Build Next.js applications following best practices."
+# Last published revision before upstream moved this guidance into the Next.js docs.
+install_source = "https://github.com/vercel-labs/next-skills/tree/31e6ebd130eb63a0310d04c66f7e8d4f2bdd3196/skills/next-best-practices"
 
 [[skills]]
 provider_skill_id = "vercel-labs/next-skills/next-cache-components"
 local_skill_id = "next-cache-components"
 title = "Next.js Cache & Components"
 summary = "Use Next.js caching strategies and server components."
-
-[[skills]]
-provider_skill_id = "vercel-labs/next-skills/next-upgrade"
-local_skill_id = "next-upgrade"
-title = "Next.js Upgrade"
-summary = "Upgrade Next.js versions safely."
+install_source = "https://github.com/vercel/next.js/tree/canary/skills/next-cache-components-optimizer"
 
 # --- Node.js ---
 
@@ -793,7 +770,7 @@ provider_skill_id = "delexw/claude-code-misc/oxlint"
 local_skill_id = "oxlint"
 title = "OxLint"
 summary = "Configure and use OxLint for fast JavaScript/TypeScript linting."
-install_source = "https://github.com/delexw/claude-code-misc/archive/HEAD.zip#skills/oxlint"
+install_source = "https://github.com/oxc-project/oxc/tree/main/.agents/skills/migrate-oxlint"
 
 # --- Pinia ---
 
@@ -808,23 +785,23 @@ summary = "Use Pinia state management in Vue apps following best practices."
 [[skills]]
 provider_skill_id = "inferen-sh/skills/python-executor"
 local_skill_id = "python-executor"
-title = "Python Executor"
-summary = "Execute and iterate on Python code effectively."
-install_source = "https://github.com/inferen-sh/skills/archive/HEAD.zip#python-executor"
+title = "Python SDK"
+summary = "Build Python applications with the inference.sh SDK."
+install_source = "https://github.com/inferen-sh/skills/tree/main/sdk/python-sdk"
 
 [[skills]]
 provider_skill_id = "wshobson/agents/python-testing-patterns"
 local_skill_id = "python-testing-patterns"
 title = "Python Testing Patterns"
 summary = "Apply robust Python testing patterns and workflows."
-install_source = "https://github.com/wshobson/agents/archive/HEAD.zip#skills/python-testing-patterns"
+install_source = "https://github.com/wshobson/agents/archive/HEAD.zip#plugins/python-development/skills/python-testing-patterns"
 
 [[skills]]
 provider_skill_id = "wshobson/agents/fastapi-templates"
 local_skill_id = "fastapi-templates"
 title = "FastAPI Templates"
 summary = "Build FastAPI services using proven templates and patterns."
-install_source = "https://github.com/wshobson/agents/archive/HEAD.zip#skills/fastapi-templates"
+install_source = "https://github.com/wshobson/agents/archive/HEAD.zip#plugins/api-scaffolding/skills/fastapi-templates"
 
 [[skills]]
 provider_skill_id = "mindrally/skills/fastapi-python"
@@ -878,49 +855,35 @@ provider_skill_id = "wispbit-ai/skills/sqlalchemy-alembic-expert-best-practices-
 local_skill_id = "sqlalchemy-alembic-expert-best-practices-code-review"
 title = "SQLAlchemy Alembic Expert"
 summary = "Review SQLAlchemy and Alembic code with expert best practices."
-install_source = "https://github.com/wispbit-ai/skills/archive/HEAD.zip#sqlalchemy-alembic-expert-best-practices-code-review"
+install_source = "https://github.com/wispbit-ai/skills/archive/HEAD.zip#skills/sqlalchemy-alembic-expert-best-practices-code-review"
 
 [[skills]]
 provider_skill_id = "jeffallan/claude-skills/pandas-pro"
 local_skill_id = "pandas-pro"
 title = "Pandas Pro"
 summary = "Analyze and transform data with Pandas."
-install_source = "https://github.com/jeffallan/claude-skills/archive/HEAD.zip#skills/pandas-pro"
-
-[[skills]]
-provider_skill_id = "pluginagentmarketplace/custom-plugin-python/pandas-data-analysis"
-local_skill_id = "pandas-data-analysis"
-title = "Pandas Data Analysis"
-summary = "Perform Python data analysis with Pandas."
-install_source = "https://github.com/pluginagentmarketplace/custom-plugin-python/archive/HEAD.zip#skills/pandas-data-analysis"
-
-[[skills]]
-provider_skill_id = "pluginagentmarketplace/custom-plugin-python/machine-learning"
-local_skill_id = "machine-learning"
-title = "Machine Learning"
-summary = "Apply Python machine learning workflows."
-install_source = "https://github.com/pluginagentmarketplace/custom-plugin-python/archive/HEAD.zip#skills/machine-learning"
+install_source = "https://github.com/jeffallan/claude-skills/tree/main/plugin/skills/pandas-pro"
 
 [[skills]]
 provider_skill_id = "davila7/claude-code-templates/scikit-learn"
 local_skill_id = "scikit-learn"
 title = "Scikit-Learn"
 summary = "Build machine learning workflows with scikit-learn."
-install_source = "https://github.com/davila7/claude-code-templates/archive/HEAD.zip#skills/scikit-learn"
+install_source = "https://github.com/davila7/claude-code-templates/tree/main/cli-tool/components/skills/scientific/scikit-learn"
 
 [[skills]]
 provider_skill_id = "davila7/claude-code-templates/senior-data-scientist"
 local_skill_id = "senior-data-scientist"
 title = "Senior Data Scientist"
 summary = "Use senior data science practices for Python ML work."
-install_source = "https://github.com/davila7/claude-code-templates/archive/HEAD.zip#skills/senior-data-scientist"
+install_source = "https://github.com/davila7/claude-code-templates/tree/main/cli-tool/components/skills/development/senior-data-scientist"
 
 [[skills]]
 provider_skill_id = "wshobson/agents/python-background-jobs"
 local_skill_id = "python-background-jobs"
 title = "Python Background Jobs"
 summary = "Build background job systems in Python."
-install_source = "https://github.com/wshobson/agents/archive/HEAD.zip#skills/python-background-jobs"
+install_source = "https://github.com/wshobson/agents/archive/HEAD.zip#plugins/python-development/skills/python-background-jobs"
 
 [[skills]]
 provider_skill_id = "affaan-m/everything-claude-code/python-patterns"
@@ -1115,7 +1078,7 @@ provider_skill_id = "remotion-dev/skills/remotion-best-practices"
 local_skill_id = "remotion-best-practices"
 title = "Remotion Best Practices"
 summary = "Create programmatic videos with Remotion following best practices."
-install_source = "https://github.com/remotion-dev/skills/archive/HEAD.zip#skills/remotion"
+install_source = "https://github.com/remotion-dev/skills/archive/HEAD.zip#skills/remotion-best-practices"
 
 # --- shadcn/ui ---
 
@@ -1124,7 +1087,7 @@ provider_skill_id = "shadcn/ui/shadcn"
 local_skill_id = "shadcn"
 title = "shadcn/ui"
 summary = "Build applications with shadcn/ui components and patterns."
-install_source = "https://github.com/shadcn-ui/ui/archive/HEAD.zip#apps/www/content/docs/ai"
+install_source = "https://github.com/shadcn-ui/ui/tree/main/skills/shadcn"
 
 # --- Stripe ---
 
@@ -1140,7 +1103,7 @@ provider_skill_id = "stripe/ai/upgrade-stripe"
 local_skill_id = "upgrade-stripe"
 title = "Upgrade Stripe"
 summary = "Upgrade Stripe integrations safely."
-install_source = "https://github.com/stripe/ai/archive/HEAD.zip#skills/upgrade-stripe"
+install_source = "https://github.com/stripe/ai/archive/HEAD.zip#skills/stripe-best-practices"
 
 # --- Supabase ---
 
@@ -1173,6 +1136,7 @@ provider_skill_id = "avdlee/swiftui-agent-skill/swiftui-expert-skill"
 local_skill_id = "swiftui-expert"
 title = "SwiftUI Expert"
 summary = "Build SwiftUI applications with expert-level patterns."
+install_source = "https://github.com/avdlee/swiftui-agent-skill/archive/HEAD.zip#skills/swiftui-expert-skill"
 
 # --- Tailwind CSS ---
 
@@ -1181,7 +1145,7 @@ provider_skill_id = "giuseppe-trisciuoglio/developer-kit/tailwind-css-patterns"
 local_skill_id = "tailwind-css-patterns"
 title = "Tailwind CSS Patterns"
 summary = "Use maintainable Tailwind CSS utility patterns."
-install_source = "https://github.com/giuseppe-trisciuoglio/developer-kit/archive/HEAD.zip#skills/tailwind-css-patterns"
+install_source = "https://github.com/giuseppe-trisciuoglio/developer-kit/tree/main/plugins/developer-kit-typescript/skills/tailwind-css-patterns"
 
 # --- Tauri ---
 
@@ -1190,7 +1154,7 @@ provider_skill_id = "delexw/claude-code-misc/tauri-v2"
 local_skill_id = "tauri-v2"
 title = "Tauri v2"
 summary = "Build desktop applications with Tauri v2."
-install_source = "https://github.com/delexw/claude-code-misc/archive/HEAD.zip#skills/tauri-v2"
+install_source = "https://github.com/Impertio-Studio/Tauri-2-Claude-Skill-Package/tree/main/skills/source/tauri-impl/tauri-impl-project-setup"
 
 # --- Turborepo ---
 
@@ -1199,7 +1163,7 @@ provider_skill_id = "vercel/turborepo/turborepo"
 local_skill_id = "turborepo"
 title = "Turborepo"
 summary = "Configure and optimize Turborepo monorepos."
-install_source = "https://github.com/vercel/turborepo/archive/HEAD.zip#examples/with-agent-skills/.agents/skills/turborepo"
+install_source = "https://github.com/vercel/turborepo/tree/main/skills/turborepo"
 
 # --- TypeScript ---
 
@@ -1210,14 +1174,14 @@ provider_skill_id = "vercel/ai/ai-sdk"
 local_skill_id = "ai-sdk"
 title = "Vercel AI SDK"
 summary = "Build AI-powered applications with the Vercel AI SDK."
-install_source = "https://github.com/vercel/ai/archive/HEAD.zip#packages/ai/.agents/skills/ai-sdk"
+install_source = "https://github.com/vercel/ai/tree/main/skills/ai-sdk"
 
 [[skills]]
 provider_skill_id = "vercel/ai/use-ai-sdk"
 local_skill_id = "use-ai-sdk"
 title = "Use Vercel AI SDK"
 summary = "Use the Vercel AI SDK in AI-powered applications."
-install_source = "https://github.com/vercel/ai/archive/HEAD.zip#packages/ai/.agents/skills/use-ai-sdk"
+install_source = "https://github.com/vercel/ai/tree/main/skills/ai-sdk"
 
 # --- Vercel Deploy ---
 
@@ -1263,12 +1227,6 @@ local_skill_id = "vue"
 title = "Vue (antfu)"
 summary = "Build Vue applications with antfu's patterns and tooling."
 legacy_local_skill_ids = ["antfu-vue"]
-
-[[skills]]
-provider_skill_id = "antfu/skills/vue-best-practices"
-local_skill_id = "vue-best-practices"
-title = "Vue Best Practices"
-summary = "Follow Vue.js best practices and conventions."
 
 # --- WordPress ---
 
@@ -1352,7 +1310,7 @@ provider_skill_id = "github/awesome-copilot/openapi-to-application-code"
 local_skill_id = "openapi-to-application-code"
 title = "OpenAPI to Application Code"
 summary = "Generate application code from OpenAPI/Swagger specifications."
-install_source = "https://github.com/github/awesome-copilot/archive/HEAD.zip#skills/openapi-to-application-code"
+install_source = "https://github.com/github/awesome-copilot/tree/main/skills/openapi-to-application-code"
 
 [[skills]]
 provider_skill_id = "dallay/agents-skills/go-development"
@@ -1583,7 +1541,7 @@ patterns = ["pytest", "Pytest"]
 [[technologies]]
 id = "pandas"
 name = "Pandas"
-skills = ["jeffallan/claude-skills/pandas-pro", "pluginagentmarketplace/custom-plugin-python/pandas-data-analysis"]
+skills = ["jeffallan/claude-skills/pandas-pro"]
 min_confidence = "medium"
 
 [technologies.detect]
@@ -1596,7 +1554,7 @@ patterns = ["pandas", "Pandas"]
 [[technologies]]
 id = "numpy"
 name = "NumPy"
-skills = ["pluginagentmarketplace/custom-plugin-python/machine-learning", "pluginagentmarketplace/custom-plugin-python/pandas-data-analysis"]
+skills = ["davila7/claude-code-templates/scikit-learn"]
 min_confidence = "medium"
 
 [technologies.detect]
@@ -1931,7 +1889,7 @@ packages = ["zod"]
 [[technologies]]
 id = "nextjs"
 name = "Next.js"
-skills = ["dallay/agents-skills/nothing-design", "vercel-labs/next-skills/next-best-practices", "vercel-labs/next-skills/next-cache-components", "vercel-labs/next-skills/next-upgrade"]
+skills = ["dallay/agents-skills/nothing-design", "vercel-labs/next-skills/next-best-practices", "vercel-labs/next-skills/next-cache-components"]
 min_confidence = "medium"
 
 [technologies.detect]
@@ -1941,7 +1899,7 @@ config_files = ["next.config.js", "next.config.mjs", "next.config.ts"]
 [[technologies]]
 id = "vue"
 name = "Vue"
-skills = ["dallay/agents-skills/nothing-design", "hyf0/vue-skills/vue-best-practices", "hyf0/vue-skills/vue-debug-guides", "antfu/skills/vue", "antfu/skills/vue-best-practices"]
+skills = ["dallay/agents-skills/nothing-design", "hyf0/vue-skills/vue-best-practices", "hyf0/vue-skills/vue-debug-guides", "antfu/skills/vue"]
 min_confidence = "medium"
 
 [technologies.detect]
@@ -1982,10 +1940,6 @@ name = "Angular"
 skills = [
   "dallay/agents-skills/nothing-design",
   "angular/skills/angular-developer",
-  "angular/angular/reference-core",
-  "angular/angular/reference-signal-forms",
-  "angular/angular/reference-compiler-cli",
-  "angular/angular/adev-writing-guide",
 ]
 min_confidence = "medium"
 
@@ -2839,7 +2793,7 @@ enabled = true
 id = "expo-clerk"
 name = "Expo + Clerk"
 requires = ["expo", "clerk-expo"]
-skills = ["clerk/skills/clerk-expo-patterns"]
+skills = ["clerk/skills/clerk"]
 enabled = true
 
 [[combos]]

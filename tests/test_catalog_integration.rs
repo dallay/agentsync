@@ -101,6 +101,26 @@ fn offline_catalog_e2e_is_reproducible() {
 }
 
 #[test]
+fn blocking_installer_accepts_local_source_directories() {
+    let temp = TempDir::new().unwrap();
+    let target_root = temp.path().join("skills");
+    std::fs::create_dir_all(&target_root).unwrap();
+    let source = project_root().join("tests/fixtures/curated-skills/valid-skill");
+
+    blocking_fetch_and_install_skill("valid-skill", source.to_str().unwrap(), &target_root)
+        .unwrap();
+
+    assert!(target_root.join("valid-skill/SKILL.md").is_file());
+    assert!(
+        read_registry(&target_root.join("registry.json"))
+            .unwrap()
+            .skills
+            .unwrap_or_default()
+            .contains_key("valid-skill")
+    );
+}
+
+#[test]
 fn phase1_bobmatnyc_catalog_entries_install_offline_and_register_local_ids() {
     let _lock = LOCAL_SKILLS_REPO_ENV_LOCK.lock().unwrap();
     let catalog = EmbeddedSkillCatalog::default();
@@ -278,24 +298,26 @@ fn phase1_bobmatnyc_catalog_resolver_uses_env_var_or_sibling_fallback() {
 
 #[test]
 #[ignore]
-#[allow(unreachable_code)]
 fn every_catalog_skill_installs_successfully() {
     if std::env::var("RUN_E2E").is_err() {
-        eprintln!("Skipping catalog installation test (set RUN_E2E=1 to enable)");
-        return;
+        panic!("Set RUN_E2E=1 to run the full catalog installation E2E");
     }
-
-    // Keep the full-catalog E2E disabled while unrelated external catalog entries remain broken.
-    eprintln!(
-        "Skipping full catalog installation E2E: Phase 1 focused coverage is scoped to the three migrated Bobmatnyc skills"
-    );
-    return;
 
     let catalog = EmbeddedSkillCatalog::default();
     let provider = SkillsShProvider;
     let mut failures = Vec::new();
+    let definitions = catalog.skill_definitions().collect::<Vec<_>>();
+    eprintln!(
+        "Installing and validating all {} catalog skills",
+        definitions.len()
+    );
 
-    for definition in catalog.skill_definitions() {
+    for definition in definitions {
+        eprintln!(
+            "Checking {} [{}]",
+            definition.local_skill_id, definition.provider_skill_id
+        );
+        let failures_before = failures.len();
         let temp = TempDir::new().expect("temp dir should be created");
         let target_root = temp.path().join(".agents").join("skills");
         std::fs::create_dir_all(&target_root).expect("target root should be created");
@@ -325,7 +347,7 @@ fn every_catalog_skill_installs_successfully() {
 
         let skill_dir = target_root.join(&definition.local_skill_id);
         let manifest_path = skill_dir.join("SKILL.md");
-        if !manifest_path.exists() {
+        if !manifest_path.is_file() {
             failures.push(format!(
                 "{} [{}] installed without SKILL.md at {}",
                 definition.local_skill_id,
@@ -353,6 +375,10 @@ fn every_catalog_skill_installs_successfully() {
                 "{} [{}] installed but registry.json could not be read: {}",
                 definition.local_skill_id, definition.provider_skill_id, error
             )),
+        }
+
+        if failures.len() == failures_before {
+            eprintln!("  OK: {}", definition.local_skill_id);
         }
     }
 
