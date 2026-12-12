@@ -4,6 +4,7 @@ use crate::skills::registry::RegistryEntry;
 use anyhow::Error as AnyhowError;
 use reqwest::header::LOCATION;
 use reqwest::{Client, Error as ReqwestError};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -270,12 +271,27 @@ pub fn blocking_fetch_and_install_skill(
     source: &str,
     target_root: &std::path::Path,
 ) -> Result<(), SkillInstallError> {
+    let source_path = Path::new(source);
+    if source_path.is_dir() {
+        return install_from_dir(skill_id, source_path, target_root);
+    }
+
+    let bearer_token = (source.starts_with("https://github.com/") && source.contains("/tree/"))
+        .then(|| std::env::var("GITHUB_TOKEN").ok())
+        .flatten();
+
     // Use existing Tokio runtime when available to avoid panics inside runtime
     let tempdir = match tokio::runtime::Handle::try_current() {
-        Ok(handle) => handle.block_on(fetch_and_unpack_to_tempdir(source))?,
+        Ok(handle) => handle.block_on(fetch_and_unpack_to_tempdir_with_bearer(
+            source,
+            bearer_token.as_deref(),
+        ))?,
         Err(_) => {
             let rt = tokio::runtime::Runtime::new().map_err(SkillInstallError::Io)?;
-            rt.block_on(fetch_and_unpack_to_tempdir(source))?
+            rt.block_on(fetch_and_unpack_to_tempdir_with_bearer(
+                source,
+                bearer_token.as_deref(),
+            ))?
         }
     };
 
@@ -354,6 +370,16 @@ pub async fn fetch_and_unpack_to_tempdir_with_bearer(
 
     let tmp = tempfile::TempDir::new().map_err(SkillInstallError::Io)?;
 
+    if let Some(source) = parse_github_tree_source(url_base)? {
+        if subpath.is_some() {
+            return Err(SkillInstallError::Validation(
+                "GitHub tree sources must not use an archive fragment".into(),
+            ));
+        }
+        fetch_github_tree_source(&source, tmp.path(), bearer_token).await?;
+        return Ok(tmp);
+    }
+
     let (source, ext) = fetch_archive_data(url_base, tmp.path(), bearer_token).await?;
 
     let data = match source {
@@ -374,6 +400,225 @@ pub async fn fetch_and_unpack_to_tempdir_with_bearer(
         return Err(SkillInstallError::Other("unknown archive format".into()));
     }
     Ok(tmp)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct GitHubTreeSource {
+    owner: String,
+    repo: String,
+    reference: String,
+    path: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubContentEntry {
+    path: String,
+    #[serde(rename = "type")]
+    entry_type: String,
+    download_url: Option<String>,
+}
+
+fn parse_github_tree_source(url: &str) -> Result<Option<GitHubTreeSource>, SkillInstallError> {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return Ok(None);
+    };
+    if parsed.scheme() != "https" || parsed.host_str() != Some("github.com") {
+        return Ok(None);
+    }
+
+    let segments = parsed
+        .path_segments()
+        .map(|segments| segments.collect::<Vec<_>>())
+        .unwrap_or_default();
+    if segments.len() < 5 || segments[2] != "tree" {
+        return Ok(None);
+    }
+
+    let path = segments[4..].join("/");
+    if archive_path_is_unsafe(&path) {
+        return Err(SkillInstallError::Validation(
+            "GitHub tree source contains an unsafe path".into(),
+        ));
+    }
+    let owner = segments[0];
+    let repo = segments[1];
+    let reference = segments[3];
+    if owner.is_empty()
+        || repo.is_empty()
+        || reference.is_empty()
+        || archive_path_is_unsafe(owner)
+        || archive_path_is_unsafe(repo)
+        || archive_path_is_unsafe(reference)
+    {
+        return Err(SkillInstallError::Validation(
+            "GitHub tree source has an invalid owner, repository, or reference".into(),
+        ));
+    }
+
+    Ok(Some(GitHubTreeSource {
+        owner: owner.to_string(),
+        repo: repo.to_string(),
+        reference: reference.to_string(),
+        path,
+    }))
+}
+
+async fn fetch_github_tree_source(
+    source: &GitHubTreeSource,
+    destination: &Path,
+    bearer_token: Option<&str>,
+) -> Result<(), SkillInstallError> {
+    const MAX_SOURCE_FILES: usize = 10_000;
+    const MAX_SOURCE_SIZE: u64 = 100 * 1024 * 1024;
+
+    let api_client = Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .user_agent("agentsync-catalog-installer")
+        .build()
+        .map_err(SkillInstallError::Network)?;
+    let raw_client = Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .user_agent("agentsync-catalog-installer")
+        .build()
+        .map_err(SkillInstallError::Network)?;
+
+    let mut directories = std::collections::VecDeque::from([source.path.clone()]);
+    let mut visited = std::collections::HashSet::new();
+    let mut entry_count = 0_usize;
+    let mut total_bytes = 0_u64;
+    let path_prefix = format!("{}/", source.path);
+    const CONTENTS_PAGE_SIZE: usize = 100;
+
+    while let Some(directory) = directories.pop_front() {
+        if !visited.insert(directory.clone()) {
+            continue;
+        }
+
+        let mut page = 1;
+        loop {
+            let mut api_url = url::Url::parse("https://api.github.com")
+                .map_err(|error| SkillInstallError::Other(error.to_string()))?;
+            {
+                let mut segments = api_url
+                    .path_segments_mut()
+                    .map_err(|_| SkillInstallError::Other("invalid GitHub API URL".into()))?;
+                segments.extend(["repos", &source.owner, &source.repo, "contents"]);
+                for segment in directory.split('/') {
+                    segments.push(segment);
+                }
+            }
+            api_url
+                .query_pairs_mut()
+                .append_pair("ref", &source.reference)
+                .append_pair("per_page", &CONTENTS_PAGE_SIZE.to_string())
+                .append_pair("page", &page.to_string());
+
+            let mut request = api_client
+                .get(api_url)
+                .header("Accept", "application/vnd.github+json");
+            if let Some(token) = bearer_token.filter(|token| !token.is_empty()) {
+                request = request.bearer_auth(token);
+            }
+            let entries = request
+                .send()
+                .await
+                .map_err(SkillInstallError::Network)?
+                .error_for_status()
+                .map_err(SkillInstallError::Network)?
+                .json::<Vec<GitHubContentEntry>>()
+                .await
+                .map_err(SkillInstallError::Network)?;
+            let page_len = entries.len();
+
+            for entry in entries {
+                entry_count += 1;
+                if entry_count > MAX_SOURCE_FILES {
+                    return Err(SkillInstallError::Other(format!(
+                        "GitHub skill source contains too many entries: exceeds {MAX_SOURCE_FILES}"
+                    )));
+                }
+                if !entry.path.starts_with(&path_prefix) || archive_path_is_unsafe(&entry.path) {
+                    return Err(SkillInstallError::PathTraversal(entry.path));
+                }
+                if entry.entry_type == "dir" {
+                    directories.push_back(entry.path);
+                    continue;
+                }
+                if entry.entry_type != "file" {
+                    continue;
+                }
+
+                let download_url = entry.download_url.ok_or_else(|| {
+                    SkillInstallError::Other("GitHub file entry has no download URL".into())
+                })?;
+                let raw_url = url::Url::parse(&download_url)
+                    .map_err(|error| SkillInstallError::Other(error.to_string()))?;
+                if raw_url.scheme() != "https"
+                    || raw_url.host_str() != Some("raw.githubusercontent.com")
+                {
+                    return Err(SkillInstallError::Validation(
+                        "GitHub file download URL has an untrusted host".into(),
+                    ));
+                }
+
+                let mut raw_request = raw_client.get(raw_url);
+                if let Some(token) = bearer_token.filter(|token| !token.is_empty()) {
+                    raw_request = raw_request.bearer_auth(token);
+                }
+                let response = raw_request
+                    .send()
+                    .await
+                    .map_err(SkillInstallError::Network)?
+                    .error_for_status()
+                    .map_err(SkillInstallError::Network)?;
+                if let Some(length) = response.content_length()
+                    && total_bytes.saturating_add(length) > MAX_SOURCE_SIZE
+                {
+                    return Err(SkillInstallError::Other(format!(
+                        "GitHub skill source is too large: exceeds {MAX_SOURCE_SIZE} byte limit"
+                    )));
+                }
+
+                let relative_path = entry
+                    .path
+                    .strip_prefix(&path_prefix)
+                    .ok_or_else(|| SkillInstallError::PathTraversal(entry.path.clone()))?;
+                let output_path = destination.join(relative_path);
+                if let Some(parent) = output_path.parent() {
+                    tokio::fs::create_dir_all(parent)
+                        .await
+                        .map_err(SkillInstallError::Io)?;
+                }
+                let mut output = tokio::fs::File::create(&output_path)
+                    .await
+                    .map_err(SkillInstallError::Io)?;
+                let mut stream = response.bytes_stream();
+                use futures_util::StreamExt as _;
+                use tokio::io::AsyncWriteExt;
+                while let Some(chunk) = stream.next().await {
+                    let chunk = chunk.map_err(SkillInstallError::Network)?;
+                    total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+                    if total_bytes > MAX_SOURCE_SIZE {
+                        return Err(SkillInstallError::Other(format!(
+                            "GitHub skill source is too large: exceeds {MAX_SOURCE_SIZE} byte limit"
+                        )));
+                    }
+                    output
+                        .write_all(&chunk)
+                        .await
+                        .map_err(SkillInstallError::Io)?;
+                }
+                output.flush().await.map_err(SkillInstallError::Io)?;
+            }
+
+            if page_len < CONTENTS_PAGE_SIZE {
+                break;
+            }
+            page += 1;
+        }
+    }
+
+    Ok(())
 }
 
 async fn fetch_archive_data(
@@ -914,6 +1159,45 @@ mod tests {
             }
         });
         ready_rx.await.unwrap()
+    }
+
+    #[test]
+    fn github_tree_source_parses_owner_repo_ref_and_path() {
+        assert_eq!(
+            parse_github_tree_source(
+                "https://github.com/octo/skills/tree/main/skills/accessibility"
+            )
+            .unwrap(),
+            Some(GitHubTreeSource {
+                owner: "octo".into(),
+                repo: "skills".into(),
+                reference: "main".into(),
+                path: "skills/accessibility".into(),
+            })
+        );
+        assert!(
+            parse_github_tree_source("https://github.com/octo/skills/archive/HEAD.zip")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            parse_github_tree_source("https://example.com/octo/skills/tree/main/skills/foo")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn github_tree_source_rejects_empty_path_components() {
+        assert!(
+            parse_github_tree_source("https://github.com/octo/skills/tree/main/skills//private")
+                .is_err()
+        );
+        assert!(
+            parse_github_tree_source("/tmp/skill-source")
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

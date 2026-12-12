@@ -180,15 +180,15 @@ fn embedded_catalog_allows_approved_official_external_recommendations() {
 version = "v1"
 
 [[skills]]
-provider_skill_id = "angular/angular/reference-core"
-local_skill_id = "angular-reference-core"
-title = "Angular Core Reference"
-summary = "Official Angular core reference guidance."
+provider_skill_id = "angular/skills/angular-developer"
+local_skill_id = "angular-developer"
+title = "Angular Developer"
+summary = "Official Angular development guidance."
 
 [[technologies]]
 id = "angular"
 name = "Angular"
-skills = ["angular/angular/reference-core"]
+skills = ["angular/skills/angular-developer"]
 "#,
     )
     .unwrap();
@@ -196,7 +196,7 @@ skills = ["angular/angular/reference-core"]
     let angular = catalog
         .get_technology(&TechnologyId::new("angular"))
         .unwrap();
-    assert_eq!(angular.skills, vec!["angular/angular/reference-core"]);
+    assert_eq!(angular.skills, vec!["angular/skills/angular-developer"]);
 }
 
 #[test]
