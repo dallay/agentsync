@@ -868,14 +868,14 @@ provider_skill_id = "davila7/claude-code-templates/scikit-learn"
 local_skill_id = "scikit-learn"
 title = "Scikit-Learn"
 summary = "Build machine learning workflows with scikit-learn."
-install_source = "https://github.com/davila7/claude-code-templates/tree/main/skills/scikit-learn"
+install_source = "https://github.com/davila7/claude-code-templates/tree/main/cli-tool/components/skills/scientific/scikit-learn"
 
 [[skills]]
 provider_skill_id = "davila7/claude-code-templates/senior-data-scientist"
 local_skill_id = "senior-data-scientist"
 title = "Senior Data Scientist"
 summary = "Use senior data science practices for Python ML work."
-install_source = "https://github.com/davila7/claude-code-templates/tree/main/skills/senior-data-scientist"
+install_source = "https://github.com/davila7/claude-code-templates/tree/main/cli-tool/components/skills/development/senior-data-scientist"
 
 [[skills]]
 provider_skill_id = "wshobson/agents/python-background-jobs"
