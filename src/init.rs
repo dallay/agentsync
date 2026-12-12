@@ -1708,7 +1708,14 @@ fn copy_entries_to_dest(
         let entry_path = entry.path();
         let name = entry.file_name();
         let dest = dest_dir.join(&name);
-        if dest.exists() {
+        let occupied = match dest.symlink_metadata() {
+            Ok(_) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => {
+                return Err(error).with_context(|| format!("Failed to inspect {}", dest.display()));
+            }
+        };
+        if occupied {
             println!(
                 "  {} Skipped: {} '{}' already exists in {}/",
                 "⚠".yellow(),
@@ -1957,6 +1964,58 @@ fn write_wizard_config(
     Ok(ManagedFileOutcome::Written)
 }
 
+/// Check the config left in place by the wizard, which may be an older config.
+fn config_syncs_opencode_agents(project_root: &Path, agents_dir: &Path) -> Result<bool> {
+    let config_path = Config::find_config(project_root)?;
+    let config = Config::load(&config_path)?;
+    let source_dir = config.source_dir(&config_path);
+    let linker = crate::Linker::new(config, config_path);
+    let config = linker.config();
+    let canonical_agents = agents_dir.join("agents");
+    let destination = project_root.join(".opencode/agents");
+    let Some(agent) = config.agents.get("opencode").filter(|agent| agent.enabled) else {
+        return Ok(false);
+    };
+    if !config.default_agents.is_empty()
+        && !config
+            .default_agents
+            .iter()
+            .any(|filter| crate::agent_ids::sync_filter_matches("opencode", filter))
+    {
+        return Ok(false);
+    }
+    for target in agent.targets.values() {
+        if source_dir.join(&target.source) != canonical_agents
+            || project_root.join(&target.destination) != destination
+        {
+            continue;
+        }
+        if target.sync_type == SyncType::Symlink {
+            return Ok(true);
+        }
+        if target.sync_type == SyncType::SymlinkContents
+            && let Some(children) =
+                linker.symlink_contents_expected_children(&canonical_agents, target, "opencode")?
+        {
+            let mut covers_originals = true;
+            for entry in fs::read_dir(&destination)? {
+                let name = entry?.file_name();
+                if !children
+                    .iter()
+                    .any(|child| child.source_path.file_name() == Some(&name))
+                {
+                    covers_originals = false;
+                    break;
+                }
+            }
+            if covers_originals {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Back up original files after migration. Returns outcome.
 fn perform_wizard_backup(
     renderer: &mut impl InitWizardRenderer,
@@ -2002,6 +2061,28 @@ fn perform_wizard_backup(
         let src_path = project_root.join(&file.path);
         if !src_path.exists() {
             continue;
+        }
+
+        if file.file_type == AgentFileType::OpenCodeAgents {
+            match config_syncs_opencode_agents(project_root, agents_dir) {
+                Ok(true) => {}
+                Ok(false) => {
+                    println!(
+                        "  {} Kept {}: no matching target in the effective config",
+                        "⚠".yellow(),
+                        file.path.display()
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    println!(
+                        "  {} Kept {}: could not verify its target ({error})",
+                        "⚠".yellow(),
+                        file.path.display()
+                    );
+                    continue;
+                }
+            }
         }
 
         if let Some((agent_name, _)) = skills_choice_for_file_type(&file.file_type) {
@@ -3694,6 +3775,12 @@ mod tests {
         fs::write(source_agents.join("existing.md"), "# Imported version").unwrap();
         fs::write(source_agents.join("new.md"), "# New agent").unwrap();
         fs::write(destination_agents.join("existing.md"), "# Existing version").unwrap();
+        #[cfg(unix)]
+        {
+            fs::write(source_agents.join("dangling.md"), "# Imported version").unwrap();
+            std::os::unix::fs::symlink("missing.md", destination_agents.join("dangling.md"))
+                .unwrap();
+        }
 
         let discovered = DiscoveredFile {
             path: PathBuf::from(".opencode/agents"),
@@ -3710,7 +3797,15 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!((migrated, skipped), (1, 1));
+        assert_eq!((migrated, skipped), (1, if cfg!(unix) { 2 } else { 1 }));
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                fs::read_link(destination_agents.join("dangling.md")).unwrap(),
+                Path::new("missing.md")
+            );
+            assert!(!destination_agents.join("missing.md").exists());
+        }
         assert_eq!(
             fs::read_to_string(destination_agents.join("existing.md")).unwrap(),
             "# Existing version"
@@ -3719,6 +3814,65 @@ mod tests {
             fs::read_to_string(destination_agents.join("new.md")).unwrap(),
             "# New agent"
         );
+    }
+
+    #[test]
+    fn test_wizard_backs_up_opencode_agents_only_with_effective_target() {
+        const LEGACY_CONFIG: &str = "[agents.opencode]\nenabled = true\n";
+        let filtered_config = DEFAULT_CONFIG.replace("pattern = \"*\"", "pattern = \"other-*.md\"");
+        for (effective_config, should_move) in [
+            (LEGACY_CONFIG, false),
+            (&filtered_config, false),
+            (DEFAULT_CONFIG, true),
+        ] {
+            let temp_dir = TempDir::new().unwrap();
+            let root = temp_dir.path();
+            let agents_dir = root.join(".agents");
+            let config_path = agents_dir.join("agentsync.toml");
+            let original = root.join(".opencode/agents/review.md");
+            fs::create_dir_all(original.parent().unwrap()).unwrap();
+            fs::write(&original, "# Review agent").unwrap();
+            fs::create_dir_all(agents_dir.join("agents")).unwrap();
+            fs::write(&config_path, effective_config).unwrap();
+            let files = scan_agent_files(root).unwrap();
+            migrate_file(
+                &files[0],
+                root,
+                &agents_dir,
+                &agents_dir.join("skills"),
+                &agents_dir.join("commands"),
+            )
+            .unwrap();
+            assert!(matches!(
+                write_wizard_config(root, &config_path, DEFAULT_CONFIG, &[], false).unwrap(),
+                ManagedFileOutcome::Preserved
+            ));
+            let mut renderer = ScriptedWizardRenderer {
+                migrate: true,
+                selected_files: vec![0],
+                skills_modes: vec![],
+                backup: true,
+            };
+            perform_wizard_backup(
+                &mut renderer,
+                root,
+                &agents_dir,
+                &files,
+                &[],
+                &BTreeMap::new(),
+                &ManagedFileOutcome::Written,
+            )
+            .unwrap();
+
+            assert_eq!(original.exists(), !should_move);
+            assert_eq!(
+                agents_dir
+                    .join("backup/.opencode/agents/review.md")
+                    .exists(),
+                should_move
+            );
+            assert_eq!(fs::read_to_string(config_path).unwrap(), effective_config);
+        }
     }
 
     #[test]

@@ -434,6 +434,33 @@ fn inspect_reports_invalid_plugin_lock_path_without_aborting() {
 }
 
 #[test]
+fn inspect_distinguishes_custom_agents_from_root_instructions() {
+    let project = TempDir::new().unwrap();
+    let agents_dir = project.path().join(".agents");
+    std::fs::create_dir_all(agents_dir.join("agents")).unwrap();
+    std::fs::write(agents_dir.join("agents/review.md"), "# Review agent").unwrap();
+    std::fs::write(agents_dir.join("AGENTS.md"), "# Instructions").unwrap();
+    std::fs::write(
+        agents_dir.join("agentsync.toml"),
+        agentsync::init::DEFAULT_CONFIG,
+    )
+    .unwrap();
+
+    for (agent, expected_kind) in [("opencode", "other"), ("root", "instructions")] {
+        let output = inspect(&project, agent, false);
+        assert!(output.status.success(), "{:?}", output);
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let target = value["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["target"] == "agents")
+            .unwrap();
+        assert_eq!(target["kind"], expected_kind);
+    }
+}
+
+#[test]
 fn inspect_json_is_stable_read_only_and_secret_safe() {
     let project = project();
     let before = std::fs::read_dir(project.path()).unwrap().count();
