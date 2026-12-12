@@ -5,7 +5,7 @@ services:
     volumes:
       - ./fixtures:/usr/share/nginx/html:ro
     ports:
-      - "8080:80"
+      - "18473:80"
 
   # 2. Test Runner (Ubuntu)
   test-runner-ubuntu:
