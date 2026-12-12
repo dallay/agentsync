@@ -21,6 +21,25 @@
 
 * `BoundedTraversal::traverse` returns success when its callback stops early; symlinks and unsupported entries remain traversal errors.
 
+## [1.55.0](https://github.com/dallay/agentsync/compare/v1.54.0...v1.55.0) (2026-12-12)
+
+
+### Features
+
+* **opencode:** sync custom agents and commands ([#795](https://github.com/dallay/agentsync/issues/795)) ([dcddaa4](https://github.com/dallay/agentsync/commit/dcddaa4a15cada93ec3b1e803fef141aa87b313b))
+
+
+### Bug Fixes
+
+* **deps:** update dependency @astrojs/starlight to ^0.43.0 ([#767](https://github.com/dallay/agentsync/issues/767)) ([ad45e49](https://github.com/dallay/agentsync/commit/ad45e4917eb1d7847280b5c7dbbd62e7b860b521))
+* repair stale skill catalog sources ([#780](https://github.com/dallay/agentsync/issues/780)) ([369cbe6](https://github.com/dallay/agentsync/commit/369cbe6b007da5f225a408596b6124b2b05c6750))
+
+
+### Chores
+
+* configure just tasks and E2E port ([#794](https://github.com/dallay/agentsync/issues/794)) ([9dbd19e](https://github.com/dallay/agentsync/commit/9dbd19e342403df39a56f80b3818733e950aaefd))
+* **deps:** update dependency sharp to v0.35.6 ([#773](https://github.com/dallay/agentsync/issues/773)) ([7058b85](https://github.com/dallay/agentsync/commit/7058b8525a6c4c7b441f562560e08c29649d08ae))
+
 ## [1.54.0](https://github.com/dallay/agentsync/compare/v1.53.2...v1.54.0) (2026-12-11)
 
 
