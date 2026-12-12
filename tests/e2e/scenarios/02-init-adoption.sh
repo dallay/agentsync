@@ -42,7 +42,7 @@ assert_symlink_exists ".claude/skills"
 assert_symlink_exists ".gemini/skills"
 assert_symlink_exists ".codex/skills"
 assert_symlink_exists ".opencode/skills"
-assert_symlink_exists ".opencode/command/fix.md"
+assert_symlink_exists ".opencode/commands/fix.md"
 assert_symlink_exists ".github/copilot-instructions.md"
 
 echo "✅ init adoption repository scenario passed"

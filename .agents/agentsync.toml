@@ -177,7 +177,13 @@ pattern = "*"
 
 [agents.opencode.targets.commands]
 source = "command"
-destination = ".opencode/command"
+destination = ".opencode/commands"
+type = "symlink-contents"
+pattern = "*"
+
+[agents.opencode.targets.agents]
+source = "agents"
+destination = ".opencode/agents"
 type = "symlink-contents"
 pattern = "*"
 

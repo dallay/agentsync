@@ -321,11 +321,16 @@ source = "skills"
 destination = ".opencode/skills"
 type = "symlink"
 
-# Note: intentionally singular per OpenCode convention (.opencode/command, not .opencode/commands)
 [agents.opencode.targets.commands]
 source = "commands"
-destination = ".opencode/command"
+destination = ".opencode/commands"
 type = "symlink-contents"
+
+[agents.opencode.targets.agents]
+source = "agents"
+destination = ".opencode/agents"
+type = "symlink-contents"
+pattern = "*"
 
 # -----------------------------------------------------------------------------
 # Root AGENTS.md
@@ -399,6 +404,17 @@ pub fn init(project_root: &Path, force: bool, config_content: &str) -> Result<()
             "  {} Created directory: {}",
             "✔".green(),
             commands_dir.display()
+        );
+    }
+
+    // Create custom agent definitions directory
+    let custom_agents_dir = agents_dir.join("agents");
+    if !custom_agents_dir.exists() {
+        fs::create_dir_all(&custom_agents_dir)?;
+        println!(
+            "  {} Created directory: {}",
+            "✔".green(),
+            custom_agents_dir.display()
         );
     }
 
@@ -481,6 +497,8 @@ enum AgentFileType {
     FactorySkills,
     VibeSkills,
     AntigravitySkills,
+    // Agent definition directories (contents merged into .agents/agents/ on migration)
+    OpenCodeAgents,
     // Command directories (contents merged into .agents/commands/ on migration)
     ClaudeCommands,
     GeminiCommands,
@@ -662,9 +680,23 @@ fn scan_native_mcp_agents(project_root: &Path, discovered: &mut Vec<DiscoveredFi
     )?;
     discover_dir_with_content(
         project_root,
+        ".opencode/agents",
+        AgentFileType::OpenCodeAgents,
+        "OpenCode agents (.opencode/agents/)",
+        discovered,
+    )?;
+    discover_dir_with_content(
+        project_root,
+        ".opencode/commands",
+        AgentFileType::OpenCodeCommands,
+        "OpenCode commands (.opencode/commands/)",
+        discovered,
+    )?;
+    discover_dir_with_content(
+        project_root,
         ".opencode/command",
         AgentFileType::OpenCodeCommands,
-        "OpenCode commands (.opencode/command/)",
+        "Legacy OpenCode commands (.opencode/command/)",
         discovered,
     )?;
     discover_file(
@@ -1758,6 +1790,11 @@ fn migrate_file(
         | AgentFileType::VibeSkills
         | AgentFileType::AntigravitySkills => copy_entries_to_dest(&src_path, skills_dir, "skill"),
 
+        // Agent definition directories
+        AgentFileType::OpenCodeAgents => {
+            copy_entries_to_dest(&src_path, &agents_dir.join("agents"), "agent")
+        }
+
         // Command directories
         AgentFileType::ClaudeCommands
         | AgentFileType::GeminiCommands
@@ -2181,6 +2218,17 @@ pub fn init_wizard(project_root: &Path, force: bool, template_path: Option<&Path
         );
     }
 
+    // Create custom agent definitions directory
+    let custom_agents_dir = agents_dir.join("agents");
+    if !custom_agents_dir.exists() {
+        fs::create_dir_all(&custom_agents_dir)?;
+        println!(
+            "  {} Created directory: {}",
+            "✔".green(),
+            custom_agents_dir.display()
+        );
+    }
+
     let config_path = agents_dir.join("agentsync.toml");
     let can_write_config = force || !config_path.exists();
     let skills_choices = build_skills_wizard_choices(project_root, &skills_dir, &files_to_migrate);
@@ -2384,6 +2432,17 @@ mod tests {
     }
 
     #[test]
+    fn test_init_creates_custom_agents_directory() {
+        let temp_dir = TempDir::new().unwrap();
+
+        init(temp_dir.path(), false, DEFAULT_CONFIG).unwrap();
+
+        let custom_agents_dir = temp_dir.path().join(".agents").join("agents");
+        assert!(custom_agents_dir.exists());
+        assert!(custom_agents_dir.is_dir());
+    }
+
+    #[test]
     fn test_init_creates_config_file() {
         let temp_dir = TempDir::new().unwrap();
 
@@ -2548,6 +2607,17 @@ mod tests {
                 "{agent} skills sync_type mismatch"
             );
         }
+    }
+
+    #[test]
+    fn test_default_config_maps_opencode_custom_agents() {
+        let config: crate::config::Config = toml::from_str(DEFAULT_CONFIG).unwrap();
+        let target = &config.agents["opencode"].targets["agents"];
+
+        assert_eq!(target.source, "agents");
+        assert_eq!(target.destination, ".opencode/agents");
+        assert_eq!(target.sync_type, crate::config::SyncType::SymlinkContents);
+        assert_eq!(target.pattern.as_deref(), Some("*"));
     }
 
     #[test]
@@ -3635,7 +3705,7 @@ mod tests {
     #[test]
     fn test_scan_agent_files_finds_opencode_commands() {
         let temp_dir = TempDir::new().unwrap();
-        let commands_dir = temp_dir.path().join(".opencode").join("command");
+        let commands_dir = temp_dir.path().join(".opencode").join("commands");
         fs::create_dir_all(&commands_dir).unwrap();
         fs::write(commands_dir.join("deploy.md"), "# Deploy").unwrap();
 
@@ -3646,7 +3716,80 @@ mod tests {
             .filter(|f| f.file_type == AgentFileType::OpenCodeCommands)
             .collect();
         assert_eq!(entry.len(), 1);
+        assert_eq!(entry[0].path.to_str().unwrap(), ".opencode/commands");
+    }
+
+    #[test]
+    fn test_scan_agent_files_finds_opencode_agents() {
+        let temp_dir = TempDir::new().unwrap();
+        let agents_dir = temp_dir.path().join(".opencode").join("agents");
+        fs::create_dir_all(&agents_dir).unwrap();
+        fs::write(agents_dir.join("reviewer.md"), "# Reviewer").unwrap();
+
+        let discovered = scan_agent_files(temp_dir.path()).unwrap();
+
+        let entry: Vec<_> = discovered
+            .iter()
+            .filter(|file| file.file_type == AgentFileType::OpenCodeAgents)
+            .collect();
+        assert_eq!(entry.len(), 1);
+        assert_eq!(entry[0].path.to_str().unwrap(), ".opencode/agents");
+    }
+
+    #[test]
+    fn test_scan_agent_files_finds_legacy_opencode_commands() {
+        let temp_dir = TempDir::new().unwrap();
+        let commands_dir = temp_dir.path().join(".opencode").join("command");
+        fs::create_dir_all(&commands_dir).unwrap();
+        fs::write(commands_dir.join("deploy.md"), "# Deploy").unwrap();
+
+        let discovered = scan_agent_files(temp_dir.path()).unwrap();
+
+        let entry: Vec<_> = discovered
+            .iter()
+            .filter(|file| file.file_type == AgentFileType::OpenCodeCommands)
+            .collect();
+        assert_eq!(entry.len(), 1);
         assert_eq!(entry[0].path.to_str().unwrap(), ".opencode/command");
+    }
+
+    #[test]
+    fn test_migrate_opencode_agents_preserves_existing_entries() {
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = temp_dir.path();
+        let source_agents = project_root.join(".opencode/agents");
+        let agents_dir = project_root.join(".agents");
+        let destination_agents = agents_dir.join("agents");
+        fs::create_dir_all(&source_agents).unwrap();
+        fs::create_dir_all(&destination_agents).unwrap();
+        fs::write(source_agents.join("existing.md"), "# Imported version").unwrap();
+        fs::write(source_agents.join("new.md"), "# New agent").unwrap();
+        fs::write(destination_agents.join("existing.md"), "# Existing version").unwrap();
+
+        let discovered = DiscoveredFile {
+            path: PathBuf::from(".opencode/agents"),
+            file_type: AgentFileType::OpenCodeAgents,
+            display_name: "OpenCode agents".to_string(),
+        };
+
+        let (migrated, skipped) = migrate_file(
+            &discovered,
+            project_root,
+            &agents_dir,
+            &agents_dir.join("skills"),
+            &agents_dir.join("commands"),
+        )
+        .unwrap();
+
+        assert_eq!((migrated, skipped), (1, 1));
+        assert_eq!(
+            fs::read_to_string(destination_agents.join("existing.md")).unwrap(),
+            "# Existing version"
+        );
+        assert_eq!(
+            fs::read_to_string(destination_agents.join("new.md")).unwrap(),
+            "# New agent"
+        );
     }
 
     #[test]
@@ -4151,7 +4294,7 @@ mod tests {
             facts
                 .commands
                 .iter()
-                .any(|target| target.destination == ".opencode/command")
+                .any(|target| target.destination == ".opencode/commands")
         );
     }
 
@@ -4177,7 +4320,7 @@ mod tests {
                 },
             ],
             commands: vec![CommandTargetLayout {
-                destination: ".opencode/command".to_string(),
+                destination: ".opencode/commands".to_string(),
             }],
         };
 
@@ -4196,7 +4339,7 @@ mod tests {
             "`.gemini/skills` is populated from `.agents/skills/` when `agentsync apply` runs"
         ));
         assert!(rendered.contains("add, remove, or rename skill entries"));
-        assert!(rendered.contains("`.opencode/command`"));
+        assert!(rendered.contains("`.opencode/commands`"));
     }
 
     #[test]
@@ -4222,10 +4365,9 @@ type = "symlink"
             )
             .replace(
                 r#"
-# Note: intentionally singular per OpenCode convention (.opencode/command, not .opencode/commands)
 [agents.opencode.targets.commands]
 source = "commands"
-destination = ".opencode/command"
+destination = ".opencode/commands"
 type = "symlink-contents"
 "#,
                 "\n",
@@ -4251,12 +4393,12 @@ type = "symlink-contents"
             !facts
                 .commands
                 .iter()
-                .any(|target| target.destination == ".opencode/command")
+                .any(|target| target.destination == ".opencode/commands")
         );
 
         assert!(!agents_md.contains("`.github/copilot-instructions.md`"));
         assert!(!agents_md.contains("`.codex/skills`"));
-        assert!(!agents_md.contains("`.opencode/command`"));
+        assert!(!agents_md.contains("`.opencode/commands`"));
 
         assert!(agents_md.contains("`CLAUDE.md`"));
         assert!(agents_md.contains("`.claude/skills`"));

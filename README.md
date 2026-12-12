@@ -81,20 +81,23 @@ flowchart LR
 
 Different AI coding tools expect configuration files in various locations:
 
-| Tool               | Instructions                      | Commands             | Skills             |
-|--------------------|-----------------------------------|----------------------|--------------------|
-| **Claude Code**    | `CLAUDE.md`                       | `.claude/commands/`  | `.claude/skills/`  |
-| **GitHub Copilot** | `.github/copilot-instructions.md` | -                    | -                  |
-| **Gemini CLI**     | `GEMINI.md`                       | `.gemini/commands/`  | `.gemini/skills/`  |
-| **Cursor**         | `.cursor/rules/agentsync.mdc`     | -                    | `.cursor/skills/`  |
-| **VS Code**        | -                                 | -                    | -                  |
-| **OpenCode**       | `AGENTS.md`                       | `.opencode/command/` | `.opencode/skills/` |
-| **Z-Code**         | `AGENTS.md`                       | `.zcode/commands/`   | `.agents/skills/`  |
-| **MiniMax Code**   | `AGENTS.md`                       | skills as `/commands` | `.agents/skills/` |
-| **OpenAI Codex**   | `AGENTS.md`                       | -                    | `.codex/skills/`   |
+| Tool               | Instructions                      | Commands             | Agents              | Skills             |
+|--------------------|-----------------------------------|----------------------|---------------------|--------------------|
+| **Claude Code**    | `CLAUDE.md`                       | `.claude/commands/`  | -                   | `.claude/skills/`  |
+| **GitHub Copilot** | `.github/copilot-instructions.md` | -                    | `.github/agents/`   | -                  |
+| **Gemini CLI**     | `GEMINI.md`                       | `.gemini/commands/`  | -                   | `.gemini/skills/`  |
+| **Cursor**         | `.cursor/rules/agentsync.mdc`     | -                    | -                   | `.cursor/skills/`  |
+| **VS Code**        | -                                 | -                    | -                   | -                  |
+| **OpenCode**       | `AGENTS.md`                       | `.opencode/commands/` | `.opencode/agents/` | `.opencode/skills/` |
+| **Z-Code**         | `AGENTS.md`                       | `.zcode/commands/`   | -                   | `.agents/skills/`  |
+| **MiniMax Code**   | `AGENTS.md`                       | skills as `/commands` | -                  | `.agents/skills/` |
+| **OpenAI Codex**   | `AGENTS.md`                       | -                    | -                   | `.codex/skills/`   |
 
 AgentSync maintains a **single source of truth** in `.agents/` and creates symlinks to all required
 locations.
+
+OpenCode custom agent definitions in `.agents/agents/` are synced to `.opencode/agents/`, its
+project-level discovery directory ([official documentation](https://opencode.ai/docs/agents)).
 
 ## Features
 
