@@ -50,10 +50,10 @@ importers:
         version: 0.43.2(astro@7.4.13(@types/node@26.6.11)(yaml@2.9.1))(typescript@7.0.2)
       '@fontsource/geist-mono':
         specifier: ^5.2.7
-        version: 5.3.0
+        version: 5.3.1
       '@fontsource/geist-sans':
         specifier: ^5.2.5
-        version: 5.3.0
+        version: 5.3.1
       '@iconify/json':
         specifier: ^2.2.468
         version: 2.2.564
@@ -485,11 +485,11 @@ packages:
   '@expressive-code/plugin-text-markers@0.44.3':
     resolution: {integrity: sha512-4Ae2xRSDV5kdWPsi40xWbOtoihbzM0zLVjQKkDAnD5KzFXl+6/kd+VhuWOlTRVaJ5cqGk++vCbAaf0MR1XbZlw==}
 
-  '@fontsource/geist-mono@5.3.0':
-    resolution: {integrity: sha512-UtJ1BBBCVpMYdIcW7nEB45UAoAw5M53ZXs2t0ciPW+IokuAAIc56M8+kW5tXbRJCTpDw4XTtU7proT6NdQAHTg==}
+  '@fontsource/geist-mono@5.3.1':
+    resolution: {integrity: sha512-Zln23k+Zpo++dJfjTYZ0rJ9fBmWoNBP2b2F60kkeViwTzx1J0EmpEvSMpP4IBrpxJvNTnp3AVCCjgZA4hffS5g==}
 
-  '@fontsource/geist-sans@5.3.0':
-    resolution: {integrity: sha512-AmG7cE1AvE4NHROPaOl1sN+a02cB5xy6pA/ZV76HXqWTCsJTV2SCBc9DTFHfJqnVOODm7HhXIYtUIb75NP5QXQ==}
+  '@fontsource/geist-sans@5.3.1':
+    resolution: {integrity: sha512-uSKsOZOxmOnGwLeliFyzojmLwTrVoi45AzY2bOPUOwQP7dBl14y8ck0TpwX9filu59SjdLUOZMItNxBL1xzRRA==}
 
   '@iconify/json@2.2.564':
     resolution: {integrity: sha512-S5LfJTXE+2QnPOI9rHZSrxeT4OM38WqjOIS7NTbue3k1xjGsGeZXFHl7e7u+YLFfWAkESYKsAZPdJR7ZKPe0Og==}
@@ -2622,9 +2622,9 @@ snapshots:
     dependencies:
       '@expressive-code/core': 0.44.3
 
-  '@fontsource/geist-mono@5.3.0': {}
+  '@fontsource/geist-mono@5.3.1': {}
 
-  '@fontsource/geist-sans@5.3.0': {}
+  '@fontsource/geist-sans@5.3.1': {}
 
   '@iconify/json@2.2.564':
     dependencies:
