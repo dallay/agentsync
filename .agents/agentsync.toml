@@ -294,7 +294,8 @@ pattern = "*.md"
 # -----------------------------------------------------------------------------
 # Kiro IDE
 # -----------------------------------------------------------------------------
-# Kiro reads AGENTS.md natively and uses .kiro/ paths for workspace resources.
+# Kiro reads AGENTS.md natively and uses .kiro/ paths for workspace resources,
+# including supported workflow recipes from .agents/workflows/.
 [agents.kiro]
 enabled = true
 description = "Kiro IDE - AWS's AI-powered development environment"
@@ -321,6 +322,24 @@ source = "agents"
 destination = ".kiro/agents"
 type = "symlink-contents"
 pattern = "*.json"
+
+[agents.kiro.targets.workflows_json]
+source = "workflows"
+destination = ".kiro/workflows"
+type = "symlink-contents"
+pattern = "*.workflow.json"
+
+[agents.kiro.targets.workflows_yaml]
+source = "workflows"
+destination = ".kiro/workflows"
+type = "symlink-contents"
+pattern = "*.workflow.yaml"
+
+[agents.kiro.targets.workflows_yml]
+source = "workflows"
+destination = ".kiro/workflows"
+type = "symlink-contents"
+pattern = "*.workflow.yml"
 
 # -----------------------------------------------------------------------------
 # Kimi Code CLI

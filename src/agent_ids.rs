@@ -163,6 +163,7 @@ pub fn known_ignore_patterns(agent_name: &str) -> &'static [&'static str] {
                 ".kiro/settings/mcp.json",
                 ".kiro/skills",
                 ".kiro/steering/",
+                ".kiro/workflows/",
             ],
             "kimi" => &[
                 ".kimi-code/AGENTS.md",
@@ -610,6 +611,7 @@ mod tests {
         assert!(patterns.contains(&".kiro/settings/mcp.json"));
         assert!(patterns.contains(&".kiro/agents/"));
         assert!(patterns.contains(&".kiro/skills"));
+        assert!(patterns.contains(&".kiro/workflows/"));
         assert_eq!(known_ignore_patterns("kiro-ide"), patterns);
     }
 

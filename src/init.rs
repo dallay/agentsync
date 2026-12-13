@@ -450,7 +450,7 @@ pattern = "*.md"
 # -----------------------------------------------------------------------------
 # Kiro IDE
 # -----------------------------------------------------------------------------
-# Kiro reads workspace steering, skills, and custom agents from .kiro/ paths;
+# Kiro reads workspace steering, skills, custom agents, and workflows from .kiro/ paths;
 # MCP servers are registered in .kiro/settings/mcp.json.
 [agents.kiro]
 enabled = true
@@ -478,6 +478,24 @@ source = "agents"
 destination = ".kiro/agents"
 type = "symlink-contents"
 pattern = "*.json"
+
+[agents.kiro.targets.workflows_json]
+source = "workflows"
+destination = ".kiro/workflows"
+type = "symlink-contents"
+pattern = "*.workflow.json"
+
+[agents.kiro.targets.workflows_yaml]
+source = "workflows"
+destination = ".kiro/workflows"
+type = "symlink-contents"
+pattern = "*.workflow.yaml"
+
+[agents.kiro.targets.workflows_yml]
+source = "workflows"
+destination = ".kiro/workflows"
+type = "symlink-contents"
+pattern = "*.workflow.yml"
 
 # -----------------------------------------------------------------------------
 # Kimi Code CLI
@@ -621,6 +639,7 @@ pub fn init(project_root: &Path, force: bool, config_content: &str) -> Result<()
 
     create_directory_if_missing(&agents_dir.join("agents"))?;
     create_directory_if_missing(&agents_dir.join("rules"))?;
+    create_directory_if_missing(&agents_dir.join("workflows"))?;
     create_directory_if_missing(&agents_dir.join("pi"))?;
     create_directory_if_missing(&agents_dir.join("extensions"))?;
 
@@ -698,6 +717,7 @@ enum AgentFileType {
     TraeRules,
     WarpInstructions,
     KiroSteering,
+    KiroWorkflows,
     FirebenderConfig,
     FactoryDirectory,
     VibeDirectory,
@@ -752,6 +772,8 @@ enum AgentFileType {
     PiMcpConfig,
     Other,
 }
+
+const KIRO_WORKFLOW_SUFFIXES: &[&str] = &[".workflow.json", ".workflow.yaml", ".workflow.yml"];
 
 /// Check if a directory has at least one entry, propagating IO errors.
 fn dir_has_entries(path: &Path) -> Result<bool> {
@@ -867,6 +889,24 @@ fn discover_dir_with_filename_suffix(
     display_name: &str,
     discovered: &mut Vec<DiscoveredFile>,
 ) -> Result<()> {
+    discover_dir_with_filename_suffixes(
+        project_root,
+        rel_path,
+        &[suffix],
+        file_type,
+        display_name,
+        discovered,
+    )
+}
+
+fn discover_dir_with_filename_suffixes(
+    project_root: &Path,
+    rel_path: &str,
+    suffixes: &[&str],
+    file_type: AgentFileType,
+    display_name: &str,
+    discovered: &mut Vec<DiscoveredFile>,
+) -> Result<()> {
     let relative_path = Path::new(rel_path);
     if relative_path.is_absolute()
         || relative_path.components().any(|component| {
@@ -909,7 +949,9 @@ fn discover_dir_with_filename_suffix(
                 })?;
                 Ok::<_, anyhow::Error>(
                     (file_type.is_file() || file_type.is_symlink())
-                        && entry.file_name().to_string_lossy().ends_with(suffix),
+                        && suffixes
+                            .iter()
+                            .any(|suffix| entry.file_name().to_string_lossy().ends_with(suffix)),
                 )
             })
             .collect::<Result<Vec<_>, _>>()?
@@ -1505,6 +1547,14 @@ fn scan_configurable_agents(
         &["md", "json"],
         AgentFileType::KiroAgents,
         "Kiro custom agents (.kiro/agents/)",
+        discovered,
+    )?;
+    discover_dir_with_filename_suffixes(
+        project_root,
+        ".kiro/workflows",
+        KIRO_WORKFLOW_SUFFIXES,
+        AgentFileType::KiroWorkflows,
+        "Kiro workflows (.kiro/workflows/)",
         discovered,
     )?;
     discover_file(
@@ -2593,6 +2643,19 @@ fn migrate_file(
             |path| {
                 path.extension()
                     .is_some_and(|extension| extension == "md" || extension == "json")
+            },
+        ),
+
+        AgentFileType::KiroWorkflows => copy_entries_to_dest_matching(
+            &src_path,
+            &agents_dir.join("workflows"),
+            "Kiro workflow",
+            |path| {
+                path.file_name().is_some_and(|name| {
+                    KIRO_WORKFLOW_SUFFIXES
+                        .iter()
+                        .any(|suffix| name.to_string_lossy().ends_with(suffix))
+                })
             },
         ),
 
@@ -4352,6 +4415,12 @@ mod tests {
         fs::write(agents.join("reviewer.md"), "---\nname: reviewer\n---").unwrap();
         fs::write(agents.join("security.json"), "{}").unwrap();
         fs::write(agents.join("codex-only.toml"), "name = 'ignored'").unwrap();
+        let workflows = temp_dir.path().join(".kiro/workflows");
+        fs::create_dir_all(&workflows).unwrap();
+        fs::write(workflows.join("review.workflow.json"), "{}").unwrap();
+        fs::write(workflows.join("release.workflow.yaml"), "name: release").unwrap();
+        fs::write(workflows.join("deploy.workflow.yml"), "name: deploy").unwrap();
+        fs::write(workflows.join("unsupported.json"), "{}").unwrap();
 
         let discovered = scan_agent_files(temp_dir.path()).unwrap();
 
@@ -4364,6 +4433,13 @@ mod tests {
             discovered
                 .iter()
                 .any(|file| file.file_type == AgentFileType::KiroAgents)
+        );
+        assert_eq!(
+            discovered
+                .iter()
+                .filter(|file| file.file_type == AgentFileType::KiroWorkflows)
+                .count(),
+            1
         );
     }
 
@@ -5477,6 +5553,54 @@ type = "symlink"
             "{\"name\":\"security\"}"
         );
         assert!(!agents_dir.join("agents/codex-only.toml").exists());
+    }
+
+    #[test]
+    fn test_migrate_kiro_workflows_to_canonical_directory() {
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = temp_dir.path();
+        init(project_root, false, DEFAULT_CONFIG).unwrap();
+
+        let kiro_workflows = project_root.join(".kiro/workflows");
+        fs::create_dir_all(&kiro_workflows).unwrap();
+        for (name, contents) in [
+            ("review.workflow.json", "{\"name\":\"review\"}"),
+            ("release.workflow.yaml", "name: release"),
+            ("deploy.workflow.yml", "name: deploy"),
+            ("unrelated.json", "{}"),
+        ] {
+            fs::write(kiro_workflows.join(name), contents).unwrap();
+        }
+
+        let discovered = DiscoveredFile {
+            path: PathBuf::from(".kiro/workflows"),
+            file_type: AgentFileType::KiroWorkflows,
+            display_name: "Kiro workflows".to_string(),
+        };
+        let agents_dir = project_root.join(".agents");
+        assert_eq!(
+            migrate_file(
+                &discovered,
+                project_root,
+                &agents_dir,
+                &agents_dir.join("skills"),
+                &agents_dir.join("commands"),
+            )
+            .unwrap(),
+            (3, 0)
+        );
+
+        for (name, contents) in [
+            ("review.workflow.json", "{\"name\":\"review\"}"),
+            ("release.workflow.yaml", "name: release"),
+            ("deploy.workflow.yml", "name: deploy"),
+        ] {
+            assert_eq!(
+                fs::read_to_string(agents_dir.join("workflows").join(name)).unwrap(),
+                contents
+            );
+        }
+        assert!(!agents_dir.join("workflows/unrelated.json").exists());
     }
 
     #[test]

@@ -634,9 +634,28 @@ fn merge_standard_mcp_filtered(
 
 macro_rules! impl_standard_mcp_formatter {
     ($formatter:ty, $agent_name:literal, $parse_context:literal, $preserve_settings:literal, $preserve_on_overwrite:literal) => {
-        impl_standard_mcp_formatter!($formatter, $agent_name, $parse_context, $preserve_settings, $preserve_on_overwrite, server_to_json);
+        impl_standard_mcp_formatter!(
+            $formatter,
+            $agent_name,
+            $parse_context,
+            $preserve_settings,
+            $preserve_on_overwrite,
+            server_to_json,
+            &[]
+        );
     };
     ($formatter:ty, $agent_name:literal, $parse_context:literal, $preserve_settings:literal, $preserve_on_overwrite:literal, $server_to_value:path) => {
+        impl_standard_mcp_formatter!(
+            $formatter,
+            $agent_name,
+            $parse_context,
+            $preserve_settings,
+            $preserve_on_overwrite,
+            $server_to_value,
+            &[]
+        );
+    };
+    ($formatter:ty, $agent_name:literal, $parse_context:literal, $preserve_settings:literal, $preserve_on_overwrite:literal, $server_to_value:path, $preserve_existing_fields:expr) => {
         impl McpFormatter for $formatter {
             fn format(&self, servers: &BTreeMap<&str, &McpServerConfig>) -> Value {
                 json!({ "mcpServers": json_map_from_server_refs(servers, $server_to_value) })
@@ -652,7 +671,14 @@ macro_rules! impl_standard_mcp_formatter {
                 new_servers: &BTreeMap<&str, &McpServerConfig>,
             ) -> Result<String> {
                 if $preserve_settings {
-                    merge_standard_mcp_config(existing_content, new_servers, None, $agent_name, $server_to_value)
+                    merge_standard_mcp_config(
+                        existing_content,
+                        new_servers,
+                        None,
+                        $agent_name,
+                        $server_to_value,
+                        $preserve_existing_fields,
+                    )
                 } else {
                     merge_standard_mcp(existing_content, new_servers, $parse_context, $server_to_value)
                 }
@@ -671,6 +697,7 @@ macro_rules! impl_standard_mcp_formatter {
                         unmanaged_server_names,
                         $agent_name,
                         $server_to_value,
+                        $preserve_existing_fields,
                     )
                 } else {
                     self.merge(existing_content, new_servers)
@@ -689,6 +716,7 @@ macro_rules! impl_standard_mcp_formatter {
                         Some(&BTreeSet::new()),
                         $agent_name,
                         $server_to_value,
+                        $preserve_existing_fields,
                     )
                 } else {
                     let existing = parse_standard_mcp(existing_content, $parse_context)?;
@@ -1338,7 +1366,15 @@ impl_standard_mcp_formatter!(
     "Kiro",
     "Failed to parse existing Kiro MCP config as JSON",
     true,
-    false
+    false,
+    server_to_json,
+    &[
+        "disabled",
+        "autoApprove",
+        "disabledTools",
+        "oauthScopes",
+        "oauth",
+    ]
 );
 
 /// Formatter for Kimi Code CLI's project MCP configuration (`.kimi-code/mcp.json`).
@@ -1535,6 +1571,7 @@ fn merge_standard_mcp_config(
     unmanaged_server_names: Option<&BTreeSet<String>>,
     agent_name: &str,
     server_to_value: fn(&McpServerConfig) -> Value,
+    preserve_existing_fields: &[&str],
 ) -> Result<String> {
     let mut existing_doc: Value = serde_json::from_str(existing_content)
         .with_context(|| format!("Failed to parse existing {agent_name} MCP config as JSON"))?;
@@ -1554,7 +1591,20 @@ fn merge_standard_mcp_config(
     }
 
     for (name, config) in new_servers {
-        existing_servers.insert((*name).to_string(), server_to_value(config));
+        let mut server = server_to_value(config);
+        if let (Some(server_object), Some(existing_object)) = (
+            server.as_object_mut(),
+            existing_servers.get(*name).and_then(Value::as_object),
+        ) {
+            for field in preserve_existing_fields {
+                if !server_object.contains_key(*field)
+                    && let Some(value) = existing_object.get(*field)
+                {
+                    server_object.insert((*field).to_string(), value.clone());
+                }
+            }
+        }
+        existing_servers.insert((*name).to_string(), server);
     }
 
     if let Some(doc_obj) = existing_doc.as_object_mut() {
