@@ -132,7 +132,7 @@ type = "symlink-contents"
 pattern = "*.md"
 
 [agents.cursor.targets.commands]
-source = "commands"
+source = "command"
 destination = ".cursor/commands"
 type = "symlink-contents"
 pattern = "*.md"
@@ -223,10 +223,10 @@ type = "symlink-contents"
 pattern = "*"
 
 [agents.opencode.targets.agents]
-source = "agents"
-destination = ".opencode/agents"
-type = "symlink-contents"
-pattern = "*.md"
+source = ".agents/agents"
+destination = ".opencode/agents/{relative_path}/{file_name}"
+type = "nested-glob"
+pattern = "**/*.md"
 
 # -----------------------------------------------------------------------------
 # Pi Coding Agent
@@ -280,7 +280,7 @@ enabled = true
 description = "Qwen Code - Alibaba's AI coding assistant"
 
 [agents.qwen.targets.commands]
-source = ".agents/commands"
+source = ".agents/command"
 destination = ".qwen/commands/{relative_path}/{file_name}"
 type = "nested-glob"
 pattern = "**/*.md"
@@ -344,7 +344,7 @@ type = "symlink-contents"
 pattern = "*.md"
 
 [agents.kilocode.targets.commands]
-source = "commands"
+source = "command"
 destination = ".kilo/commands"
 type = "symlink-contents"
 pattern = "*.md"
@@ -365,7 +365,7 @@ type = "symlink-contents"
 pattern = "*.md"
 
 [agents.commandcode.targets.commands]
-source = ".agents/commands"
+source = ".agents/command"
 destination = ".commandcode/commands/{relative_path}/{file_name}"
 type = "nested-glob"
 pattern = "**/*.md"

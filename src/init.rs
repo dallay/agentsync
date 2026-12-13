@@ -380,10 +380,10 @@ destination = ".opencode/commands"
 type = "symlink-contents"
 
 [agents.opencode.targets.agents]
-source = "agents"
-destination = ".opencode/agents"
-type = "symlink-contents"
-pattern = "*.md"
+source = ".agents/agents"
+destination = ".opencode/agents/{relative_path}/{file_name}"
+type = "nested-glob"
+pattern = "**/*.md"
 
 # -----------------------------------------------------------------------------
 # Pi Coding Agent
@@ -744,8 +744,11 @@ fn dir_has_files_with_extensions(path: &Path, extensions: &[&str]) -> Result<boo
     for entry in fs::read_dir(path)
         .with_context(|| format!("Failed to read directory: {}", path.display()))?
     {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
+        let entry =
+            entry.with_context(|| format!("Failed to read entry in: {}", path.display()))?;
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("Failed to inspect entry: {}", entry.path().display()))?;
         if (file_type.is_file() || file_type.is_symlink())
             && entry
                 .path()
@@ -844,9 +847,12 @@ fn discover_dir_with_filename_suffix(
         let has_matching_file = fs::read_dir(&path)
             .with_context(|| format!("Failed to read directory: {}", path.display()))?
             .map(|entry| {
-                let entry = entry?;
-                let file_type = entry.file_type()?;
-                Ok::<_, std::io::Error>(
+                let entry = entry
+                    .with_context(|| format!("Failed to read entry in: {}", path.display()))?;
+                let file_type = entry.file_type().with_context(|| {
+                    format!("Failed to inspect entry: {}", entry.path().display())
+                })?;
+                Ok::<_, anyhow::Error>(
                     (file_type.is_file() || file_type.is_symlink())
                         && entry.file_name().to_string_lossy().ends_with(suffix),
                 )
@@ -2217,6 +2223,33 @@ fn run_experimental_tui_intro() -> Result<ExperimentalTuiIntroOutcome> {
     }
 }
 
+fn merge_selected_instructions(
+    project_root: &Path,
+    files: &[DiscoveredFile],
+) -> Result<(Option<String>, usize)> {
+    let instruction_files: Vec<_> = files
+        .iter()
+        .filter(|f| {
+            matches!(
+                f.file_type,
+                AgentFileType::ClaudeInstructions
+                    | AgentFileType::RootAgentsFile
+                    | AgentFileType::CopilotInstructions
+                    | AgentFileType::WindsurfRules
+                    | AgentFileType::ClineRules
+                    | AgentFileType::CrushInstructions
+                    | AgentFileType::AmpInstructions
+                    | AgentFileType::GooseHints
+                    | AgentFileType::WarpInstructions
+                    | AgentFileType::GeminiInstructions
+                    | AgentFileType::QwenInstructions
+            )
+        })
+        .collect();
+
+    merge_instruction_files(project_root, &instruction_files)
+}
+
 /// Merge multiple instruction files into a single string with section headings.
 fn merge_instruction_files(
     project_root: &Path,
@@ -2263,7 +2296,7 @@ fn copy_entries_to_dest(
     dest_dir: &Path,
     entry_kind: &str,
 ) -> Result<(usize, usize)> {
-    copy_entries_to_dest_matching(src_path, dest_dir, entry_kind, |_| true)
+    copy_entries_to_dest_impl(src_path, dest_dir, entry_kind, None)
 }
 
 fn copy_toml_entries_to_dest(
@@ -2283,6 +2316,15 @@ fn copy_entries_to_dest_matching(
     entry_kind: &str,
     matches: impl Fn(&Path) -> bool,
 ) -> Result<(usize, usize)> {
+    copy_entries_to_dest_impl(src_path, dest_dir, entry_kind, Some(&matches))
+}
+
+fn copy_entries_to_dest_impl(
+    src_path: &Path,
+    dest_dir: &Path,
+    entry_kind: &str,
+    filter: Option<&dyn Fn(&Path) -> bool>,
+) -> Result<(usize, usize)> {
     use colored::Colorize;
     let mut migrated = 0;
     let mut skipped = 0;
@@ -2293,8 +2335,29 @@ fn copy_entries_to_dest_matching(
     for entry in fs::read_dir(src_path)? {
         let entry = entry?;
         let entry_path = entry.path();
-        if !matches(&entry_path) {
+        if filter.is_some_and(|matches| !matches(&entry_path)) {
             continue;
+        }
+        let metadata = entry_path.symlink_metadata()?;
+        let mut filtered_referent = None;
+        if filter.is_some() {
+            if metadata.is_symlink() {
+                let referent = match entry_path.canonicalize() {
+                    Ok(referent) => referent,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => {
+                        return Err(error).with_context(|| {
+                            format!("Failed to resolve resource: {}", entry_path.display())
+                        });
+                    }
+                };
+                if !referent.is_file() {
+                    continue;
+                }
+                filtered_referent = Some(referent);
+            } else if !metadata.is_file() {
+                continue;
+            }
         }
         let name = entry.file_name();
         let dest = dest_dir.join(&name);
@@ -2315,8 +2378,15 @@ fn copy_entries_to_dest_matching(
             );
             skipped += 1;
         } else {
-            let metadata = entry_path.symlink_metadata()?;
-            if metadata.file_type().is_symlink() {
+            if let Some(referent) = filtered_referent {
+                if referent.starts_with(&source_root) {
+                    // Copy under the matching name so filtering and backup cannot break it.
+                    fs::copy(referent, &dest)?;
+                } else {
+                    // Bypass any intermediate links that will move with the source.
+                    create_migration_symlink(&referent, &dest, false)?;
+                }
+            } else if metadata.is_symlink() {
                 copy_symlink(&entry_path, &dest, &source_root)?;
             } else if metadata.is_dir() {
                 copy_dir_all_from_root(&entry_path, &dest, &source_root)?;
@@ -2359,18 +2429,24 @@ fn copy_symlink(src: &Path, dst: &Path, source_root: &Path) -> Result<()> {
         }
     };
 
+    create_migration_symlink(
+        &relocated_target,
+        dst,
+        cfg!(windows) && fs::metadata(src).is_ok_and(|metadata| metadata.is_dir()),
+    )
+}
+
+fn create_migration_symlink(target: &Path, dst: &Path, _is_dir: bool) -> Result<()> {
     #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(&relocated_target, dst)
-            .with_context(|| format!("Failed to recreate symlink: {}", dst.display()))?;
-    }
+    std::os::unix::fs::symlink(target, dst)
+        .with_context(|| format!("Failed to recreate symlink: {}", dst.display()))?;
     #[cfg(windows)]
     {
         use std::os::windows::fs as windows_fs;
-        if fs::metadata(src).is_ok_and(|metadata| metadata.is_dir()) {
-            windows_fs::symlink_dir(&relocated_target, dst)
+        if _is_dir {
+            windows_fs::symlink_dir(target, dst)
         } else {
-            windows_fs::symlink_file(&relocated_target, dst)
+            windows_fs::symlink_file(target, dst)
         }
         .with_context(|| format!("Failed to recreate symlink: {}", dst.display()))?;
     }
@@ -2758,6 +2834,14 @@ fn config_syncs_opencode_agents(project_root: &Path, agents_dir: &Path) -> Resul
         return Ok(false);
     }
     for target in agent.targets.values() {
+        if target.sync_type == SyncType::NestedGlob {
+            if project_root.join(&target.source) == canonical_agents
+                && linker.nested_glob_covers_directory(target, &canonical_agents, &destination)?
+            {
+                return Ok(true);
+            }
+            continue;
+        }
         if source_dir.join(&target.source) != canonical_agents
             || project_root.join(&target.destination) != destination
         {
@@ -2870,6 +2954,7 @@ fn perform_wizard_backup(
                 | AgentFileType::FactoryMcpConfig
                 | AgentFileType::OpenCodeConfig
                 | AgentFileType::PiMcpConfig
+                | AgentFileType::CommandCodeInstructions
                 | AgentFileType::Other
         ) {
             continue;
@@ -3111,28 +3196,8 @@ pub fn init_wizard(project_root: &Path, force: bool, template_path: Option<&Path
     // Migrate selected files
     println!("\n{}", "🔄 Migrating files...".cyan());
 
-    // Collect all instruction files first (plain text files that get merged into AGENTS.md)
-    let instruction_files: Vec<_> = files_to_migrate
-        .iter()
-        .filter(|f| {
-            matches!(
-                f.file_type,
-                AgentFileType::ClaudeInstructions
-                    | AgentFileType::RootAgentsFile
-                    | AgentFileType::CopilotInstructions
-                    | AgentFileType::WindsurfRules
-                    | AgentFileType::ClineRules
-                    | AgentFileType::CrushInstructions
-                    | AgentFileType::AmpInstructions
-                    | AgentFileType::GooseHints
-                    | AgentFileType::WarpInstructions
-                    | AgentFileType::GeminiInstructions
-            )
-        })
-        .collect();
-
     let (migrated_content, instruction_files_merged) =
-        merge_instruction_files(project_root, &instruction_files)?;
+        merge_selected_instructions(project_root, &files_to_migrate)?;
 
     // Track migration counts
     let mut files_actually_migrated = 0;
@@ -3463,13 +3528,13 @@ mod tests {
         assert_eq!(codex_agents_target.pattern.as_deref(), Some("*.toml"));
 
         let agents_target = &config.agents["opencode"].targets["agents"];
-        assert_eq!(agents_target.source, "agents");
-        assert_eq!(agents_target.destination, ".opencode/agents");
+        assert_eq!(agents_target.source, ".agents/agents");
         assert_eq!(
-            agents_target.sync_type,
-            crate::config::SyncType::SymlinkContents
+            agents_target.destination,
+            ".opencode/agents/{relative_path}/{file_name}"
         );
-        assert_eq!(agents_target.pattern.as_deref(), Some("*.md"));
+        assert_eq!(agents_target.sync_type, SyncType::NestedGlob);
+        assert_eq!(agents_target.pattern.as_deref(), Some("**/*.md"));
     }
 
     #[test]
@@ -5765,7 +5830,7 @@ type = "symlink"
     fn test_wizard_backs_up_opencode_agents_only_with_effective_target() {
         const LEGACY_CONFIG: &str = "[agents.opencode]\nenabled = true\n";
         let filtered_config =
-            DEFAULT_CONFIG.replace("pattern = \"*.md\"", "pattern = \"other-*.md\"");
+            DEFAULT_CONFIG.replace("pattern = \"**/*.md\"", "pattern = \"**/other-*.md\"");
         for (effective_config, should_move) in [
             (LEGACY_CONFIG, false),
             (&filtered_config, false),
@@ -5775,7 +5840,7 @@ type = "symlink"
             let root = temp_dir.path();
             let agents_dir = root.join(".agents");
             let config_path = agents_dir.join("agentsync.toml");
-            let original = root.join(".opencode/agents/review.md");
+            let original = root.join(".opencode/agents/team/review.md");
             fs::create_dir_all(original.parent().unwrap()).unwrap();
             fs::write(&original, "# Review agent").unwrap();
             fs::create_dir_all(agents_dir.join("agents")).unwrap();
@@ -5813,11 +5878,113 @@ type = "symlink"
             assert_eq!(original.exists(), !should_move);
             assert_eq!(
                 agents_dir
-                    .join("backup/.opencode/agents/review.md")
+                    .join("backup/.opencode/agents/team/review.md")
                     .exists(),
                 should_move
             );
             assert_eq!(fs::read_to_string(config_path).unwrap(), effective_config);
+        }
+    }
+
+    #[test]
+    fn wizard_merges_qwen_and_keeps_command_code_fallback() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        let agents_dir = root.join(".agents");
+        let fallback = root.join(".commandcode/AGENTS.md");
+        fs::create_dir_all(fallback.parent().unwrap()).unwrap();
+        fs::write(&fallback, "Manual instructions").unwrap();
+        fs::write(root.join("QWEN.md"), "Qwen instructions").unwrap();
+
+        let files = scan_agent_files(root).unwrap();
+        let (merged, count) = merge_selected_instructions(root, &files).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(merged.as_deref(), Some("Qwen instructions"));
+        let mut renderer = ScriptedWizardRenderer {
+            migrate: true,
+            selected_files: vec![],
+            skills_modes: vec![],
+            backup: true,
+        };
+        perform_wizard_backup(
+            &mut renderer,
+            root,
+            &agents_dir,
+            &files,
+            &[],
+            &BTreeMap::new(),
+            &ManagedFileOutcome::Written,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&fallback).unwrap(),
+            "Manual instructions"
+        );
+        assert!(agents_dir.join("backup/QWEN.md").is_file());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn filtered_migration_copies_local_symlink_content_only_under_matching_name() {
+        let temp_dir = TempDir::new().unwrap();
+        let source = temp_dir.path().join("source");
+        let destination = temp_dir.path().join("destination");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&destination).unwrap();
+        fs::write(source.join("definition.txt"), "Custom agent").unwrap();
+        fs::write(source.join("unrelated.txt"), "Unrelated").unwrap();
+        std::os::unix::fs::symlink(source.join("definition.txt"), source.join("agent.md")).unwrap();
+        let external = temp_dir.path().join("external.txt");
+        fs::write(&external, "External agent").unwrap();
+        std::os::unix::fs::symlink(&external, source.join("intermediate.txt")).unwrap();
+        std::os::unix::fs::symlink(source.join("intermediate.txt"), source.join("external.md"))
+            .unwrap();
+        assert_eq!(
+            copy_entries_to_dest_matching(&source, &destination, "agent", |path| {
+                path.extension().is_some_and(|extension| extension == "md")
+            })
+            .unwrap(),
+            (2, 0)
+        );
+        fs::rename(&source, temp_dir.path().join("backup")).unwrap();
+        assert_eq!(
+            fs::read_to_string(destination.join("agent.md")).unwrap(),
+            "Custom agent"
+        );
+        assert_eq!(
+            fs::read_link(destination.join("external.md")).unwrap(),
+            external.canonicalize().unwrap()
+        );
+        assert_eq!(fs::read_dir(&destination).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn opencode_configs_sync_nested_markdown_leaves() {
+        for config_content in [DEFAULT_CONFIG, include_str!("../.agents/agentsync.toml")] {
+            let temp_dir = TempDir::new().unwrap();
+            let root = temp_dir.path();
+            let source = root.join(".agents/agents");
+            fs::create_dir_all(source.join("team")).unwrap();
+            fs::write(source.join("flat.md"), "Flat agent").unwrap();
+            fs::write(source.join("team/nested.md"), "Nested agent").unwrap();
+            fs::write(source.join("team/ignored.txt"), "Not an agent").unwrap();
+            let config_path = root.join(".agents/agentsync.toml");
+            fs::write(&config_path, config_content).unwrap();
+            let mut config = Config::load(&config_path).unwrap();
+            config.agents.retain(|name, _| name == "opencode");
+            let linker = Linker::new(config, config_path);
+            linker.sync(&SyncOptions::default()).unwrap();
+
+            let dest = root.join(".opencode/agents");
+            assert_eq!(
+                fs::read_to_string(dest.join("flat.md")).unwrap(),
+                "Flat agent"
+            );
+            assert_eq!(
+                fs::read_to_string(dest.join("team/nested.md")).unwrap(),
+                "Nested agent"
+            );
+            assert!(!dest.join("team/ignored.txt").exists());
         }
     }
 
