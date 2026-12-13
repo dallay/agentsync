@@ -62,7 +62,7 @@ fn native_mcp_registry_has_complete_unique_metadata() {
         .iter()
         .map(McpAgent::documentation)
         .collect();
-    assert_eq!(docs.len(), 17);
+    assert_eq!(docs.len(), 18);
     let mut ids: Vec<_> = docs.iter().map(|doc| doc.id).collect();
     ids.sort_unstable();
     ids.dedup();
@@ -104,6 +104,12 @@ fn native_mcp_registry_has_complete_unique_metadata() {
     }));
     assert!(docs.iter().any(|doc| {
         doc.id == "kiro" && doc.destination == ".kiro/settings/mcp.json" && !doc.global
+    }));
+    assert!(docs.iter().any(|doc| {
+        doc.id == "kimi"
+            && doc.destination == ".kimi-code/mcp.json"
+            && doc.notes.contains("preserves other project settings")
+            && !doc.global
     }));
     assert!(docs.iter().any(|doc| {
         doc.id == "kilocode"

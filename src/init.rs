@@ -170,7 +170,7 @@ marker = "AI Agent Symlinks"
 # =============================================================================
 # Define MCP servers once here, and AgentSync will generate the appropriate
 # config files for each AI agent (Claude, Copilot, Codex, Cursor, Gemini, Antigravity, Qwen, Kiro,
-# MiniMax Code, VS Code, OpenCode, Pi, Z-Code, and Junie).
+# Kimi Code CLI, MiniMax Code, VS Code, OpenCode, Pi, Z-Code, and Junie).
 #
 # [mcp]
 # enabled = true
@@ -478,6 +478,31 @@ source = "agents"
 destination = ".kiro/agents"
 type = "symlink-contents"
 pattern = "*.json"
+
+# -----------------------------------------------------------------------------
+# Kimi Code CLI
+# -----------------------------------------------------------------------------
+# Kimi Code reads project instructions and resources from .kimi-code/ paths;
+# MCP servers are registered in .kimi-code/mcp.json.
+[agents.kimi]
+enabled = true
+description = "Kimi Code CLI - Moonshot AI's coding agent"
+
+[agents.kimi.targets.instructions]
+source = "AGENTS.md"
+destination = ".kimi-code/AGENTS.md"
+type = "symlink"
+
+[agents.kimi.targets.skills]
+source = "skills"
+destination = ".kimi-code/skills"
+type = "symlink"
+
+[agents.kimi.targets.agents]
+source = "agents"
+destination = ".kimi-code/agents"
+type = "symlink-contents"
+pattern = "*.md"
 
 # -----------------------------------------------------------------------------
 # Kilo Code

@@ -377,6 +377,29 @@ por separado. Consulta la documentación oficial de Kiro sobre [steering](https:
 [comandos slash](https://kiro.dev/docs/ide/chat/slash-commands), [MCP](https://kiro.dev/docs/mcp/configuration)
 y [hooks](https://kiro.dev/docs/hooks).
 
+### Recursos del proyecto en Kimi Code CLI
+
+La raíz de datos de usuario de Kimi Code CLI es `~/.kimi-code/`; `KIMI_CODE_HOME` permite
+reubicar los datos específicos de Kimi, incluidos `AGENTS.md`, `mcp.json`, `skills/` y `agents/`
+globales. Los recursos compartidos de `~/.agents/` permanecen en el directorio real del usuario.
+AgentSync solo escribe recursos del proyecto, nunca la raíz de datos de usuario.
+
+| Recurso | Ubicaciones del proyecto | Ubicaciones de usuario y precedencia |
+| :--- | :--- | :--- |
+| Instrucciones | `AGENTS.md`; `.kimi-code/AGENTS.md` | `$KIMI_CODE_HOME/AGENTS.md` (por defecto `~/.kimi-code/AGENTS.md`) y `~/.agents/AGENTS.md`; los archivos del proyecto se cargan según la jerarquía del workspace. |
+| Skills | `.kimi-code/skills/<name>/SKILL.md`; `.agents/skills/<name>/SKILL.md` | `$KIMI_CODE_HOME/skills/` (por defecto `~/.kimi-code/skills/`) y `~/.agents/skills/`; las del proyecto prevalecen sobre las del usuario. Markdown con frontmatter YAML; se invocan como `/skill:<name>`. |
+| Agentes personalizados | `.kimi-code/agents/*.md`; `.agents/agents/*.md` | `$KIMI_CODE_HOME/agents/` (por defecto `~/.kimi-code/agents/`) y `~/.agents/agents/`; los agentes del proyecto prevalecen si se repite el nombre. Markdown con frontmatter YAML. |
+| Servidores MCP | `.kimi-code/mcp.json` (`mcpServers`) | `$KIMI_CODE_HOME/mcp.json` (por defecto `~/.kimi-code/mcp.json`); los servidores del proyecto prevalecen sobre los del usuario si se repite el nombre. AgentSync conserva los servidores de proyecto no administrados y otros ajustes JSON de nivel superior. |
+| Comandos | No hay un directorio de comandos separado para el proyecto | Las skills ofrecen comandos slash; AgentSync no crea un destino de comandos. |
+
+AgentSync enlaza las fuentes canónicas `.agents/AGENTS.md`, `.agents/skills/` y `.agents/agents/`
+a las rutas de proyecto documentadas para Kimi. Kimi también descubre skills y agentes directamente
+desde los directorios compartidos `.agents/`. Consulta la documentación oficial de Kimi Code CLI
+sobre [ubicaciones de datos](https://www.kimi.com/code/docs/en/kimi-code-cli/configuration/data-locations.html),
+[Agent Skills](https://www.kimi.com/code/docs/en/kimi-code-cli/customization/skills.html),
+[agentes](https://www.kimi.com/code/docs/en/kimi-code-cli/customization/agents.html) y
+[MCP](https://www.kimi.com/code/docs/en/kimi-code-cli/customization/mcp.html).
+
 ### Alcance y precedencia de recursos de Claude Code
 
 AgentSync sincroniza únicamente recursos del proyecto; no escribe en `~/.claude/` ni instala plugins del marketplace. Los destinos integrados enlazan `.agents/agents/` con `.claude/agents/` y `.agents/rules/` con `.claude/rules/`, además de los destinos existentes `CLAUDE.md`, `.claude/skills/`, `.claude/commands/` y `.mcp.json`.
@@ -395,7 +418,7 @@ Consulta la documentación oficial de Anthropic sobre el [directorio del proyect
 
 AgentSync tiene dos niveles de compatibilidad:
 
-- **Generación MCP nativa** (formateador integrado y comportamiento de combinación): `claude`, `claude-desktop`, `copilot`, `codex`, `gemini`, `antigravity`, `qwen`, `kiro`, `cursor`, `vscode`, `opencode`, `pi`, `zcode`, `minimax`, `junie`.
+- **Generación MCP nativa** (formateador integrado y comportamiento de combinación): `claude`, `claude-desktop`, `copilot`, `codex`, `gemini`, `antigravity`, `qwen`, `kiro`, `kimi`, `cursor`, `vscode`, `opencode`, `pi`, `zcode`, `minimax`, `junie`.
 - **Destinos de sincronización configurables** (reglas/skills mediante symlink): cualquier agente, si declaras entradas `[agents.<name>.targets.*]`.
 
 La matriz siguiente documenta ubicaciones comunes de agentes e indica cuáles puede administrar AgentSync actualmente.
@@ -425,6 +448,7 @@ La matriz siguiente documenta ubicaciones comunes de agentes e indica cuáles pu
 | Junie | - | Sin formateador MCP nativo; omite `.junie/` | Configurable |
 | Kilo Code | `AGENTS.md`; `.kilocode/rules/*.md` (se carga por compatibilidad) | `.kilo/kilo.json` (objeto `mcp`); `.kilo/commands/*.md`; `.kilo/agents/*.md` | Descubrimiento nativo de `.agents/skills/` |
 | Kiro IDE | `AGENTS.md`; `.kiro/steering/*.md` | `.kiro/settings/mcp.json` (MCP nativo del proyecto); `.kiro/agents/*.{md,json}` | `.kiro/skills/`; skills y agentes aparecen como comandos slash |
+| Kimi Code CLI | `AGENTS.md`, `.kimi-code/AGENTS.md` | `.kimi-code/mcp.json` (MCP nativo del proyecto); `.kimi-code/agents/*.md` | `.kimi-code/skills/`; las skills son comandos slash |
 | MiniMax Code | `AGENTS.md` | `.mcp.json` (MCP nativo) | Configurable |
 | Mistral Vibe | - | Sin formateador MCP nativo; omite `.vibe/config.toml`, `.vibe/skills/` | Configurable |
 | Open Hands | - | Sin formateador MCP nativo; omite `.openhands/microagents/` | Configurable |

@@ -36,6 +36,14 @@ de usuario. Las opciones de servidor específicas de Kiro, como `autoApprove`, `
 `oauthScopes`, no están representadas en el esquema MCP compartido de AgentSync; los servidores
 administrados se regeneran sin esos campos. Consulta la [documentación oficial de MCP de Kiro](https://kiro.dev/docs/mcp/configuration).
 
+Kimi Code CLI carga los servidores MCP del proyecto desde `.kimi-code/mcp.json` y los del usuario
+desde `$KIMI_CODE_HOME/mcp.json` (por defecto, `~/.kimi-code/mcp.json`). `KIMI_CODE_HOME` reubica
+los datos de usuario específicos de Kimi; AgentSync solo escribe el archivo del proyecto. Un
+servidor del proyecto con el mismo nombre prevalece sobre el de usuario. AgentSync usa el formato
+JSON estándar `mcpServers` y, al combinar, conserva los servidores de proyecto no administrados y
+otros ajustes de nivel superior. Consulta la [documentación oficial de MCP](https://www.kimi.com/code/docs/en/kimi-code-cli/customization/mcp.html)
+y las [ubicaciones de datos](https://www.kimi.com/code/docs/en/kimi-code-cli/configuration/data-locations.html) de Kimi Code CLI.
+
 Los servidores MCP del proyecto Kilo Code usan el objeto raíz `mcp` de la configuración del proyecto.
 AgentSync reutiliza un `kilo.json` o `kilo.jsonc` existente en la raíz o dentro de `.kilo/`; si no
 existe ninguno, crea `.kilo/kilo.json`. Conserva los demás ajustes de Kilo, servidores no administrados
@@ -57,8 +65,8 @@ merge_strategy = "merge"
 
 ### Estrategia de combinación
 
-- **`merge` (predeterminada):** AgentSync lee el archivo de configuración existente del asistente, agrega los servidores definidos en TOML y conserva los servidores no administrados. Si hay un conflicto con el mismo nombre de servidor, prevalece la configuración TOML. Para Pi, Qwen Code, Kiro IDE, Kilo Code y Junie, el journal registra los nombres MCP administrados por AgentSync por separado de la instantánea de restauración. `merge` conserva los demás nombres de servidor, incluidos los agregados después del primer `apply`, y quita los servidores previamente administrados que ya no están declarados. Si no quedan servidores habilitados, `apply` solo limpia un destino de Junie que ya figure en el journal.
-- **`overwrite`:** AgentSync reemplaza la lista de servidores MCP con los servidores definidos en TOML. Los formatos que conservan ajustes nativos, incluidos Pi, Qwen Code, Kilo Code y Junie, mantienen los campos de nivel superior no relacionados.
+- **`merge` (predeterminada):** AgentSync lee el archivo de configuración existente del asistente, agrega los servidores definidos en TOML y conserva los servidores no administrados. Si hay un conflicto con el mismo nombre de servidor, prevalece la configuración TOML. Para Pi, Qwen Code, Kiro IDE, Kimi Code CLI, Kilo Code y Junie, el journal registra los nombres MCP administrados por AgentSync por separado de la instantánea de restauración. `merge` conserva los demás nombres de servidor, incluidos los agregados después del primer `apply`, y quita los servidores previamente administrados que ya no están declarados. Si no quedan servidores habilitados, `apply` solo limpia un destino de Junie que ya figure en el journal.
+- **`overwrite`:** AgentSync reemplaza la lista de servidores MCP con los servidores definidos en TOML. Los formatos que conservan ajustes nativos, incluidos Pi, Qwen Code, Kimi Code CLI, Kilo Code y Junie, mantienen los campos de nivel superior no relacionados.
 
 ### Revertir configuraciones MCP
 
@@ -75,7 +83,7 @@ Si se omite una restauración, guarda o resuelve de forma segura las ediciones p
 
 Si no existe un journal de una versión anterior de AgentSync, `revert` no puede reconstruir el archivo previo a `apply`. Deja la configuración MCP intacta y, cuando corresponde, muestra una advertencia; no elimina servidores según sus nombres o valores. Revertir salida MCP generada por plugins usa la misma instantánea y no resuelve, materializa ni ejecuta plugins.
 
-Este mecanismo de instantáneas se aplica de manera uniforme a los 17 registros de agentes MCP nativos. En los formatos que incluyen ajustes de nivel superior junto a la lista de servidores, como Claude Desktop, Gemini CLI, OpenCode, Pi, Qwen Code, Kilo Code, Z-Code y Junie, la restauración exacta en bytes los conserva sin lógica de eliminación específica.
+Este mecanismo de instantáneas se aplica de manera uniforme a los 18 registros de agentes MCP nativos. En los formatos que incluyen ajustes de nivel superior junto a la lista de servidores, como Claude Desktop, Gemini CLI, OpenCode, Pi, Qwen Code, Kimi Code CLI, Kilo Code, Z-Code y Junie, la restauración exacta en bytes los conserva sin lógica de eliminación específica.
 
 #### Ubicación y privacidad del journal
 
@@ -102,6 +110,7 @@ La configuración MCP de Claude Desktop es global, pero el registro del journal 
 - **Gemini CLI** — `.gemini/settings.json` (ID de agente: `gemini`) — JSON; agrega `trust: true`
 - **Qwen Code** — `.qwen/settings.json` (ID de agente: `qwen`) — JSON; formato MCP estándar; conserva otros ajustes del proyecto
 - **Kiro IDE** — `.kiro/settings/mcp.json` (ID de agente: `kiro`) — JSON; formato MCP estándar
+- **Kimi Code CLI** — `.kimi-code/mcp.json` (ID de agente: `kimi`) — JSON; formato MCP estándar; conserva otros ajustes del proyecto
 - **Kilo Code** — `.kilo/kilo.json` (ID de agente: `kilocode`) — JSON; usa `mcp`, reutiliza un `kilo.json` o `kilo.jsonc` existente y conserva otros ajustes
 - **Antigravity CLI** — `.agents/mcp_config.json` (ID de agente: `antigravity`) — JSON; formato estándar de proyecto; usa los recursos nativos de `.agents/`
 - **VS Code** — `.vscode/mcp.json` (ID de agente: `vscode`) — JSON; compartido con GitHub Copilot

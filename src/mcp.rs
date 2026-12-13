@@ -74,6 +74,8 @@ pub enum McpAgent {
     QwenCode,
     /// Kiro IDE (.kiro/settings/mcp.json)
     Kiro,
+    /// Kimi Code CLI (.kimi-code/mcp.json)
+    Kimi,
     /// Kilo Code (.kilo/kilo.json)
     KiloCode,
     /// Antigravity CLI (.agents/mcp_config.json)
@@ -171,6 +173,14 @@ impl McpAgent {
                 global: false,
                 notes: "Standard MCP format",
             },
+            Self::Kimi => McpAgentDocumentation {
+                id: "kimi",
+                name: "Kimi Code CLI",
+                destination: ".kimi-code/mcp.json",
+                format: "JSON",
+                global: false,
+                notes: "Standard MCP format; preserves other project settings",
+            },
             Self::KiloCode => McpAgentDocumentation {
                 id: "kilocode",
                 name: "Kilo Code",
@@ -256,6 +266,7 @@ impl McpAgent {
             McpAgent::GeminiCli,
             McpAgent::QwenCode,
             McpAgent::Kiro,
+            McpAgent::Kimi,
             McpAgent::KiloCode,
             McpAgent::AntigravityCli,
             McpAgent::VsCode,
@@ -279,6 +290,7 @@ impl McpAgent {
             McpAgent::GeminiCli => "gemini",
             McpAgent::QwenCode => "qwen",
             McpAgent::Kiro => "kiro",
+            McpAgent::Kimi => "kimi",
             McpAgent::KiloCode => "kilocode",
             McpAgent::AntigravityCli => "antigravity",
             McpAgent::VsCode => "vscode",
@@ -302,6 +314,7 @@ impl McpAgent {
             McpAgent::GeminiCli => "Gemini CLI",
             McpAgent::QwenCode => "Qwen Code",
             McpAgent::Kiro => "Kiro IDE",
+            McpAgent::Kimi => "Kimi Code CLI",
             McpAgent::KiloCode => "Kilo Code",
             McpAgent::AntigravityCli => "Antigravity CLI",
             McpAgent::VsCode => "VS Code",
@@ -336,6 +349,7 @@ impl McpAgent {
             McpAgent::GeminiCli => ".gemini/settings.json",
             McpAgent::QwenCode => ".qwen/settings.json",
             McpAgent::Kiro => ".kiro/settings/mcp.json",
+            McpAgent::Kimi => ".kimi-code/mcp.json",
             McpAgent::KiloCode => ".kilo/kilo.json",
             McpAgent::AntigravityCli => ".agents/mcp_config.json",
             McpAgent::VsCode => ".vscode/mcp.json",
@@ -392,6 +406,7 @@ impl McpAgent {
             McpAgent::GeminiCli => Box::new(GeminiCliFormatter),
             McpAgent::QwenCode => Box::new(QwenCodeFormatter),
             McpAgent::Kiro => Box::new(KiroFormatter),
+            McpAgent::Kimi => Box::new(KimiFormatter),
             McpAgent::KiloCode => Box::new(KiloCodeFormatter),
             McpAgent::AntigravityCli => Box::new(AntigravityCliFormatter),
             McpAgent::VsCode => Box::new(VsCodeFormatter),
@@ -415,6 +430,7 @@ impl McpAgent {
             "gemini" => Some(McpAgent::GeminiCli),
             "qwen" => Some(McpAgent::QwenCode),
             "kiro" => Some(McpAgent::Kiro),
+            "kimi" => Some(McpAgent::Kimi),
             "kilocode" => Some(McpAgent::KiloCode),
             "antigravity" => Some(McpAgent::AntigravityCli),
             "vscode" => Some(McpAgent::VsCode),
@@ -1314,6 +1330,18 @@ impl_standard_mcp_formatter!(
     "Failed to parse existing Kiro MCP config as JSON",
     true,
     false
+);
+
+/// Formatter for Kimi Code CLI's project MCP configuration (`.kimi-code/mcp.json`).
+#[derive(Debug)]
+pub struct KimiFormatter;
+
+impl_standard_mcp_formatter!(
+    KimiFormatter,
+    "Kimi Code CLI",
+    "Failed to parse existing Kimi Code CLI MCP config as JSON",
+    true,
+    true
 );
 
 /// Formatter for Kilo Code's project config (`.kilo/kilo.json`).
@@ -3288,8 +3316,9 @@ mod tests {
     #[test]
     fn test_agent_all_returns_all_agents() {
         let agents = McpAgent::all();
-        assert_eq!(agents.len(), 17);
+        assert_eq!(agents.len(), 18);
         assert!(agents.contains(&McpAgent::ClaudeCode));
+        assert!(agents.contains(&McpAgent::Kimi));
         assert!(agents.contains(&McpAgent::CommandCode));
         assert!(agents.contains(&McpAgent::ClaudeDesktop));
         assert!(agents.contains(&McpAgent::GithubCopilot));

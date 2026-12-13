@@ -323,6 +323,31 @@ type = "symlink-contents"
 pattern = "*.json"
 
 # -----------------------------------------------------------------------------
+# Kimi Code CLI
+# -----------------------------------------------------------------------------
+# Kimi Code reads project instructions and resources from .kimi-code/ paths;
+# MCP servers are registered in .kimi-code/mcp.json.
+[agents.kimi]
+enabled = true
+description = "Kimi Code CLI - Moonshot AI's coding agent"
+
+[agents.kimi.targets.instructions]
+source = "AGENTS.md"
+destination = ".kimi-code/AGENTS.md"
+type = "symlink"
+
+[agents.kimi.targets.skills]
+source = "skills"
+destination = ".kimi-code/skills"
+type = "symlink"
+
+[agents.kimi.targets.agents]
+source = "agents"
+destination = ".kimi-code/agents"
+type = "symlink-contents"
+pattern = "*.md"
+
+# -----------------------------------------------------------------------------
 # Kilo Code
 # -----------------------------------------------------------------------------
 # Kilo Code reads AGENTS.md and .agents/skills/ natively. The current project
