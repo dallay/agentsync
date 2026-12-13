@@ -610,6 +610,80 @@ fn merge_standard_mcp_filtered(
     serde_json::to_string_pretty(&output).context("Failed to serialize merged config")
 }
 
+macro_rules! impl_standard_mcp_formatter {
+    ($formatter:ty, $agent_name:literal, $parse_context:literal, $preserve_settings:literal, $preserve_on_overwrite:literal) => {
+        impl McpFormatter for $formatter {
+            fn format(&self, servers: &BTreeMap<&str, &McpServerConfig>) -> Value {
+                format_standard_mcp(servers)
+            }
+
+            fn parse_existing(&self, content: &str) -> Result<BTreeMap<String, Value>> {
+                parse_standard_mcp(content, $parse_context)
+            }
+
+            fn merge(
+                &self,
+                existing_content: &str,
+                new_servers: &BTreeMap<&str, &McpServerConfig>,
+            ) -> Result<String> {
+                if $preserve_settings {
+                    merge_standard_mcp_config(existing_content, new_servers, None, $agent_name)
+                } else {
+                    merge_standard_mcp(existing_content, new_servers, $parse_context)
+                }
+            }
+
+            fn merge_with_unmanaged_servers(
+                &self,
+                existing_content: &str,
+                new_servers: &BTreeMap<&str, &McpServerConfig>,
+                unmanaged_server_names: Option<&BTreeSet<String>>,
+            ) -> Result<String> {
+                if $preserve_settings {
+                    merge_standard_mcp_config(
+                        existing_content,
+                        new_servers,
+                        unmanaged_server_names,
+                        $agent_name,
+                    )
+                } else {
+                    self.merge(existing_content, new_servers)
+                }
+            }
+
+            fn cleanup_removed_servers(
+                &self,
+                existing_content: &str,
+                new_servers: &BTreeMap<&str, &McpServerConfig>,
+            ) -> Result<String> {
+                if $preserve_settings {
+                    merge_standard_mcp_config(
+                        existing_content,
+                        new_servers,
+                        Some(&BTreeSet::new()),
+                        $agent_name,
+                    )
+                } else {
+                    let existing = parse_standard_mcp(existing_content, $parse_context)?;
+                    let filtered_existing = existing
+                        .into_iter()
+                        .filter(|(name, _)| new_servers.contains_key(name.as_str()))
+                        .collect();
+                    merge_standard_mcp_filtered(filtered_existing, new_servers, $parse_context)
+                }
+            }
+
+            fn preserve_on_overwrite(&self) -> bool {
+                $preserve_on_overwrite
+            }
+
+            fn preserve_unmanaged_on_merge(&self) -> bool {
+                $preserve_settings
+            }
+        }
+    };
+}
+
 // =============================================================================
 // Claude Code Formatter
 // =============================================================================
@@ -619,53 +693,13 @@ fn merge_standard_mcp_filtered(
 #[derive(Debug)]
 pub struct ClaudeCodeFormatter;
 
-impl McpFormatter for ClaudeCodeFormatter {
-    fn format(&self, servers: &BTreeMap<&str, &McpServerConfig>) -> Value {
-        format_standard_mcp(servers)
-    }
-
-    fn parse_existing(&self, content: &str) -> Result<BTreeMap<String, Value>> {
-        parse_standard_mcp(content, "Failed to parse existing MCP config as JSON")
-    }
-
-    fn merge(
-        &self,
-        existing_content: &str,
-        new_servers: &BTreeMap<&str, &McpServerConfig>,
-    ) -> Result<String> {
-        merge_standard_mcp(
-            existing_content,
-            new_servers,
-            "Failed to parse existing MCP config as JSON",
-        )
-    }
-
-    fn cleanup_removed_servers(
-        &self,
-        existing_content: &str,
-        new_servers: &BTreeMap<&str, &McpServerConfig>,
-    ) -> Result<String> {
-        // For standard MCP format, we can use the same merge function
-        // but with a clean slate - only keep servers that are in new_servers
-        let existing = parse_standard_mcp(
-            existing_content,
-            "Failed to parse existing MCP config as JSON",
-        )?;
-
-        // Filter existing servers to only keep those that are in new_servers
-        let filtered_existing: BTreeMap<String, Value> = existing
-            .into_iter()
-            .filter(|(name, _)| new_servers.contains_key(name.as_str()))
-            .collect();
-
-        // Now merge with new servers (this will override any matching ones)
-        merge_standard_mcp_filtered(
-            filtered_existing,
-            new_servers,
-            "Failed to parse existing MCP config as JSON",
-        )
-    }
-}
+impl_standard_mcp_formatter!(
+    ClaudeCodeFormatter,
+    "Claude Code",
+    "Failed to parse existing MCP config as JSON",
+    false,
+    false
+);
 
 // =============================================================================
 // Claude Desktop Formatter
@@ -770,53 +804,13 @@ impl McpFormatter for ClaudeDesktopFormatter {
 #[derive(Debug)]
 pub struct GithubCopilotFormatter;
 
-impl McpFormatter for GithubCopilotFormatter {
-    fn format(&self, servers: &BTreeMap<&str, &McpServerConfig>) -> Value {
-        format_standard_mcp(servers)
-    }
-
-    fn parse_existing(&self, content: &str) -> Result<BTreeMap<String, Value>> {
-        parse_standard_mcp(
-            content,
-            "Failed to parse existing Copilot MCP config as JSON",
-        )
-    }
-
-    fn merge(
-        &self,
-        existing_content: &str,
-        new_servers: &BTreeMap<&str, &McpServerConfig>,
-    ) -> Result<String> {
-        merge_standard_mcp(
-            existing_content,
-            new_servers,
-            "Failed to parse existing Copilot MCP config as JSON",
-        )
-    }
-
-    fn cleanup_removed_servers(
-        &self,
-        existing_content: &str,
-        new_servers: &BTreeMap<&str, &McpServerConfig>,
-    ) -> Result<String> {
-        // Same logic as Claude Code - use standard MCP format
-        let existing = parse_standard_mcp(
-            existing_content,
-            "Failed to parse existing Copilot MCP config as JSON",
-        )?;
-
-        let filtered_existing: BTreeMap<String, Value> = existing
-            .into_iter()
-            .filter(|(name, _)| new_servers.contains_key(name.as_str()))
-            .collect();
-
-        merge_standard_mcp_filtered(
-            filtered_existing,
-            new_servers,
-            "Failed to parse existing Copilot MCP config as JSON",
-        )
-    }
-}
+impl_standard_mcp_formatter!(
+    GithubCopilotFormatter,
+    "Copilot",
+    "Failed to parse existing Copilot MCP config as JSON",
+    false,
+    false
+);
 
 // =============================================================================
 // OpenAI Codex CLI Formatter
@@ -1134,53 +1128,13 @@ impl McpFormatter for AntigravityCliFormatter {
 #[derive(Debug)]
 pub struct VsCodeFormatter;
 
-impl McpFormatter for VsCodeFormatter {
-    fn format(&self, servers: &BTreeMap<&str, &McpServerConfig>) -> Value {
-        format_standard_mcp(servers)
-    }
-
-    fn parse_existing(&self, content: &str) -> Result<BTreeMap<String, Value>> {
-        parse_standard_mcp(
-            content,
-            "Failed to parse existing VS Code MCP config as JSON",
-        )
-    }
-
-    fn merge(
-        &self,
-        existing_content: &str,
-        new_servers: &BTreeMap<&str, &McpServerConfig>,
-    ) -> Result<String> {
-        merge_standard_mcp(
-            existing_content,
-            new_servers,
-            "Failed to parse existing VS Code MCP config as JSON",
-        )
-    }
-
-    fn cleanup_removed_servers(
-        &self,
-        existing_content: &str,
-        new_servers: &BTreeMap<&str, &McpServerConfig>,
-    ) -> Result<String> {
-        // Same logic as Claude Code - use standard MCP format
-        let existing = parse_standard_mcp(
-            existing_content,
-            "Failed to parse existing VS Code MCP config as JSON",
-        )?;
-
-        let filtered_existing: BTreeMap<String, Value> = existing
-            .into_iter()
-            .filter(|(name, _)| new_servers.contains_key(name.as_str()))
-            .collect();
-
-        merge_standard_mcp_filtered(
-            filtered_existing,
-            new_servers,
-            "Failed to parse existing VS Code MCP config as JSON",
-        )
-    }
-}
+impl_standard_mcp_formatter!(
+    VsCodeFormatter,
+    "VS Code",
+    "Failed to parse existing VS Code MCP config as JSON",
+    false,
+    false
+);
 
 // =============================================================================
 // Cursor Formatter
@@ -1191,53 +1145,13 @@ impl McpFormatter for VsCodeFormatter {
 #[derive(Debug)]
 pub struct CursorFormatter;
 
-impl McpFormatter for CursorFormatter {
-    fn format(&self, servers: &BTreeMap<&str, &McpServerConfig>) -> Value {
-        format_standard_mcp(servers)
-    }
-
-    fn parse_existing(&self, content: &str) -> Result<BTreeMap<String, Value>> {
-        parse_standard_mcp(
-            content,
-            "Failed to parse existing Cursor MCP config as JSON",
-        )
-    }
-
-    fn merge(
-        &self,
-        existing_content: &str,
-        new_servers: &BTreeMap<&str, &McpServerConfig>,
-    ) -> Result<String> {
-        merge_standard_mcp(
-            existing_content,
-            new_servers,
-            "Failed to parse existing Cursor MCP config as JSON",
-        )
-    }
-
-    fn cleanup_removed_servers(
-        &self,
-        existing_content: &str,
-        new_servers: &BTreeMap<&str, &McpServerConfig>,
-    ) -> Result<String> {
-        // Same logic as Claude Code - use standard MCP format
-        let existing = parse_standard_mcp(
-            existing_content,
-            "Failed to parse existing Cursor MCP config as JSON",
-        )?;
-
-        let filtered_existing: BTreeMap<String, Value> = existing
-            .into_iter()
-            .filter(|(name, _)| new_servers.contains_key(name.as_str()))
-            .collect();
-
-        merge_standard_mcp_filtered(
-            filtered_existing,
-            new_servers,
-            "Failed to parse existing Cursor MCP config as JSON",
-        )
-    }
-}
+impl_standard_mcp_formatter!(
+    CursorFormatter,
+    "Cursor",
+    "Failed to parse existing Cursor MCP config as JSON",
+    false,
+    false
+);
 
 // =============================================================================
 // OpenCode Formatter
@@ -1365,162 +1279,38 @@ impl McpFormatter for MiniMaxFormatter {
 #[derive(Debug)]
 pub struct PiFormatter;
 
-impl McpFormatter for PiFormatter {
-    fn format(&self, servers: &BTreeMap<&str, &McpServerConfig>) -> Value {
-        format_standard_mcp(servers)
-    }
-
-    fn parse_existing(&self, content: &str) -> Result<BTreeMap<String, Value>> {
-        parse_standard_mcp(content, "Failed to parse existing Pi MCP config as JSON")
-    }
-
-    fn merge(
-        &self,
-        existing_content: &str,
-        new_servers: &BTreeMap<&str, &McpServerConfig>,
-    ) -> Result<String> {
-        merge_standard_mcp_config(existing_content, new_servers, None, "Pi")
-    }
-
-    fn merge_with_unmanaged_servers(
-        &self,
-        existing_content: &str,
-        new_servers: &BTreeMap<&str, &McpServerConfig>,
-        unmanaged_server_names: Option<&BTreeSet<String>>,
-    ) -> Result<String> {
-        merge_standard_mcp_config(existing_content, new_servers, unmanaged_server_names, "Pi")
-    }
-
-    fn cleanup_removed_servers(
-        &self,
-        existing_content: &str,
-        new_servers: &BTreeMap<&str, &McpServerConfig>,
-    ) -> Result<String> {
-        merge_standard_mcp_config(existing_content, new_servers, Some(&BTreeSet::new()), "Pi")
-    }
-
-    fn preserve_on_overwrite(&self) -> bool {
-        true
-    }
-
-    fn preserve_unmanaged_on_merge(&self) -> bool {
-        true
-    }
-}
+impl_standard_mcp_formatter!(
+    PiFormatter,
+    "Pi",
+    "Failed to parse existing Pi MCP config as JSON",
+    true,
+    true
+);
 
 /// Formatter for Qwen Code's project settings (`.qwen/settings.json`), which
 /// stores MCP servers alongside unrelated settings.
 #[derive(Debug)]
 pub struct QwenCodeFormatter;
 
-impl McpFormatter for QwenCodeFormatter {
-    fn format(&self, servers: &BTreeMap<&str, &McpServerConfig>) -> Value {
-        format_standard_mcp(servers)
-    }
-
-    fn parse_existing(&self, content: &str) -> Result<BTreeMap<String, Value>> {
-        parse_standard_mcp(
-            content,
-            "Failed to parse existing Qwen Code MCP config as JSON",
-        )
-    }
-
-    fn merge(
-        &self,
-        existing_content: &str,
-        new_servers: &BTreeMap<&str, &McpServerConfig>,
-    ) -> Result<String> {
-        merge_standard_mcp_config(existing_content, new_servers, None, "Qwen Code")
-    }
-
-    fn merge_with_unmanaged_servers(
-        &self,
-        existing_content: &str,
-        new_servers: &BTreeMap<&str, &McpServerConfig>,
-        unmanaged_server_names: Option<&BTreeSet<String>>,
-    ) -> Result<String> {
-        merge_standard_mcp_config(
-            existing_content,
-            new_servers,
-            unmanaged_server_names,
-            "Qwen Code",
-        )
-    }
-
-    fn cleanup_removed_servers(
-        &self,
-        existing_content: &str,
-        new_servers: &BTreeMap<&str, &McpServerConfig>,
-    ) -> Result<String> {
-        merge_standard_mcp_config(
-            existing_content,
-            new_servers,
-            Some(&BTreeSet::new()),
-            "Qwen Code",
-        )
-    }
-
-    fn preserve_on_overwrite(&self) -> bool {
-        true
-    }
-
-    fn preserve_unmanaged_on_merge(&self) -> bool {
-        true
-    }
-}
+impl_standard_mcp_formatter!(
+    QwenCodeFormatter,
+    "Qwen Code",
+    "Failed to parse existing Qwen Code MCP config as JSON",
+    true,
+    true
+);
 
 /// Formatter for Kiro's workspace MCP configuration (.kiro/settings/mcp.json).
 #[derive(Debug)]
 pub struct KiroFormatter;
 
-impl McpFormatter for KiroFormatter {
-    fn format(&self, servers: &BTreeMap<&str, &McpServerConfig>) -> Value {
-        format_standard_mcp(servers)
-    }
-
-    fn parse_existing(&self, content: &str) -> Result<BTreeMap<String, Value>> {
-        parse_standard_mcp(content, "Failed to parse existing Kiro MCP config as JSON")
-    }
-
-    fn merge(
-        &self,
-        existing_content: &str,
-        new_servers: &BTreeMap<&str, &McpServerConfig>,
-    ) -> Result<String> {
-        merge_standard_mcp_config(existing_content, new_servers, None, "Kiro")
-    }
-
-    fn merge_with_unmanaged_servers(
-        &self,
-        existing_content: &str,
-        new_servers: &BTreeMap<&str, &McpServerConfig>,
-        unmanaged_server_names: Option<&BTreeSet<String>>,
-    ) -> Result<String> {
-        merge_standard_mcp_config(
-            existing_content,
-            new_servers,
-            unmanaged_server_names,
-            "Kiro",
-        )
-    }
-
-    fn cleanup_removed_servers(
-        &self,
-        existing_content: &str,
-        new_servers: &BTreeMap<&str, &McpServerConfig>,
-    ) -> Result<String> {
-        merge_standard_mcp_config(
-            existing_content,
-            new_servers,
-            Some(&BTreeSet::new()),
-            "Kiro",
-        )
-    }
-
-    fn preserve_unmanaged_on_merge(&self) -> bool {
-        true
-    }
-}
+impl_standard_mcp_formatter!(
+    KiroFormatter,
+    "Kiro",
+    "Failed to parse existing Kiro MCP config as JSON",
+    true,
+    false
+);
 
 /// Formatter for Kilo Code's project config (`.kilo/kilo.json`).
 #[derive(Debug)]
@@ -1708,58 +1498,13 @@ fn merge_standard_mcp_config(
         .with_context(|| format!("Failed to serialize merged {agent_name} config"))
 }
 
-impl McpFormatter for JunieFormatter {
-    fn format(&self, servers: &BTreeMap<&str, &McpServerConfig>) -> Value {
-        format_standard_mcp(servers)
-    }
-
-    fn parse_existing(&self, content: &str) -> Result<BTreeMap<String, Value>> {
-        parse_standard_mcp(content, "Failed to parse existing Junie MCP config as JSON")
-    }
-
-    fn merge(
-        &self,
-        existing_content: &str,
-        new_servers: &BTreeMap<&str, &McpServerConfig>,
-    ) -> Result<String> {
-        merge_standard_mcp_config(existing_content, new_servers, None, "Junie")
-    }
-
-    fn merge_with_unmanaged_servers(
-        &self,
-        existing_content: &str,
-        new_servers: &BTreeMap<&str, &McpServerConfig>,
-        unmanaged_server_names: Option<&BTreeSet<String>>,
-    ) -> Result<String> {
-        merge_standard_mcp_config(
-            existing_content,
-            new_servers,
-            unmanaged_server_names,
-            "Junie",
-        )
-    }
-
-    fn cleanup_removed_servers(
-        &self,
-        existing_content: &str,
-        new_servers: &BTreeMap<&str, &McpServerConfig>,
-    ) -> Result<String> {
-        merge_standard_mcp_config(
-            existing_content,
-            new_servers,
-            Some(&BTreeSet::new()),
-            "Junie",
-        )
-    }
-
-    fn preserve_on_overwrite(&self) -> bool {
-        true
-    }
-
-    fn preserve_unmanaged_on_merge(&self) -> bool {
-        true
-    }
-}
+impl_standard_mcp_formatter!(
+    JunieFormatter,
+    "Junie",
+    "Failed to parse existing Junie MCP config as JSON",
+    true,
+    true
+);
 
 impl McpFormatter for OpenCodeFormatter {
     fn format(&self, servers: &BTreeMap<&str, &McpServerConfig>) -> Value {
