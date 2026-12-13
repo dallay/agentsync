@@ -1361,13 +1361,21 @@ impl_standard_mcp_formatter!(
 #[derive(Debug)]
 pub struct KiroFormatter;
 
+fn server_to_kiro_json(config: &McpServerConfig) -> Value {
+    let mut server = server_to_json(config);
+    if let Some(fields) = server.as_object_mut() {
+        fields.insert("disabled".to_string(), json!(config.disabled));
+    }
+    server
+}
+
 impl_standard_mcp_formatter!(
     KiroFormatter,
     "Kiro",
     "Failed to parse existing Kiro MCP config as JSON",
     true,
     false,
-    server_to_json,
+    server_to_kiro_json,
     &[
         "disabled",
         "autoApprove",
