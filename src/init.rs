@@ -6592,7 +6592,7 @@ type = "symlink"
         let rendered = build_default_config_with_skills_modes(DEFAULT_CONFIG, &modes);
         let facts = build_wizard_layout_facts(&rendered).unwrap();
 
-        assert_eq!(facts.instructions.len(), 5);
+        assert_eq!(facts.instructions.len(), 6);
         assert!(
             facts
                 .instructions
@@ -6615,7 +6615,7 @@ type = "symlink"
             facts
                 .instructions
                 .iter()
-                .any(|target| target.destination == "AGENTS.md")
+                .any(|target| target.destination == ".kimi-code/AGENTS.md")
         );
         assert!(
             facts
@@ -6624,7 +6624,7 @@ type = "symlink"
                 .any(|target| target.destination == "AGENTS.md")
         );
 
-        assert_eq!(facts.skills.len(), 3);
+        assert_eq!(facts.skills.len(), 4);
         assert!(
             !facts
                 .skills
@@ -6636,6 +6636,9 @@ type = "symlink"
         }));
         assert!(facts.skills.iter().any(|target| {
             target.destination == ".kiro/skills" && target.sync_type == SyncType::Symlink
+        }));
+        assert!(facts.skills.iter().any(|target| {
+            target.destination == ".kimi-code/skills" && target.sync_type == SyncType::Symlink
         }));
 
         assert_eq!(facts.commands.len(), 9);
