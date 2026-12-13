@@ -130,8 +130,22 @@ Por ejemplo, crea `.agents/AGENTS.md` con las instrucciones compartidas de tu pr
 .agents/
 ├── AGENTS.md
 ├── skills/
+├── commands/
+├── agents/
 └── agentsync.toml
 ```
+
+Para Gemini CLI, coloca los comandos TOML en `.agents/commands/` y los subagentes Markdown con frontmatter YAML en `.agents/agents/`; AgentSync los enlaza a `.gemini/commands/` y `.gemini/agents/`. Gemini descubre las skills de `.agents/skills/` de forma nativa. Codex también descubre `AGENTS.md` y `.agents/skills/` directamente; AgentSync enlaza los archivos de agentes TOML desde `.agents/agents/` a `.codex/agents/`.
+
+Antigravity CLI descubre `AGENTS.md`, `.agents/skills/`, `.agents/rules/` y `.agents/agents/` directamente, sin destinos redundantes. AgentSync genera los servidores MCP del workspace en `.agents/mcp_config.json` y no modifica la configuración MCP global de Gemini; consulta la <BaseLink href="/reference/configuration/">referencia de configuración de Antigravity</BaseLink> para conocer las rutas oficiales.
+
+Cursor descubre `AGENTS.md` y `.agents/skills/` de forma nativa. AgentSync sincroniza las reglas `.agents/rules/*.mdc` y los agentes Markdown con `.cursor/rules/` y `.cursor/agents/`; los archivos existentes `.cursor/commands/*.md` siguen siendo compatibles como flujo heredado, aunque Cursor recomienda skills para prompts reutilizables. Los servidores MCP del proyecto usan `.cursor/mcp.json`. Consulta la <BaseLink href="/reference/configuration/">referencia de configuración de Cursor</BaseLink> para las rutas y formatos oficiales.
+
+GitHub Copilot en VS Code descubre `AGENTS.md` y `.agents/skills/` de forma nativa. AgentSync sincroniza instrucciones dirigidas por ruta, agentes personalizados y archivos de prompt en `.github/instructions/*.instructions.md`, `.github/agents/*.agent.md` y `.github/prompts/*.prompt.md`. Consulta la <BaseLink href="/reference/configuration/">referencia de configuración de VS Code y Copilot</BaseLink> para conocer los sufijos y formatos requeridos.
+
+Kilo Code descubre `AGENTS.md` y `.agents/skills/` de forma nativa. AgentSync sincroniza agentes Markdown y comandos en `.kilo/agents/` y `.kilo/commands/`, reglas compatibles con la ruta heredada en `.kilocode/rules/` y MCP del proyecto en un `kilo.json`/`kilo.jsonc` existente o en `.kilo/kilo.json`; consulta la <BaseLink href="/reference/configuration/">referencia de configuración de Kilo Code</BaseLink> para conocer las rutas y formatos oficiales.
+
+Command Code lee `AGENTS.md` del proyecto y descubre `.agents/skills/` de forma nativa. AgentSync proyecta los subagentes Markdown en `.commandcode/agents/` y los comandos slash anidados en `.commandcode/commands/`, y usa el `.mcp.json` del proyecto compartido con Claude Code; consulta la <BaseLink href="/reference/configuration/">referencia de configuración de Command Code</BaseLink> para conocer las rutas y el alcance oficiales.
 
 ## Revisa y aplica
 

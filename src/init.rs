@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, IsTerminal};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::config::{Config, SyncType, TargetConfig};
 use crate::skills_layout::{detect_skills_layout_match, detect_skills_mode_mismatch};
@@ -169,8 +169,8 @@ marker = "AI Agent Symlinks"
 # MCP (Model Context Protocol) Configuration
 # =============================================================================
 # Define MCP servers once here, and AgentSync will generate the appropriate
-# config files for each AI agent (Claude, Copilot, Codex, Cursor, Gemini, MiniMax Code, VS Code,
-# OpenCode, and Z-Code).
+# config files for each AI agent (Claude, Copilot, Codex, Cursor, Gemini, Antigravity, Qwen, Kiro,
+# MiniMax Code, VS Code, OpenCode, Pi, Z-Code, and Junie).
 #
 # [mcp]
 # enabled = true
@@ -195,8 +195,8 @@ marker = "AI Agent Symlinks"
 # Each target has:
 #   - source: Path relative to source_dir
 #   - destination: Path relative to project root
-#   - type: "symlink", "symlink-contents", or "module-map"
-#   - pattern: (optional) Glob pattern for symlink-contents
+#   - type: "symlink", "symlink-contents", "nested-glob", or "module-map"
+#   - pattern: (optional) Glob pattern for symlink-contents or nested-glob
 
 # -----------------------------------------------------------------------------
 # Claude Code
@@ -220,6 +220,16 @@ source = "commands"
 destination = ".claude/commands"
 type = "symlink-contents"
 
+[agents.claude.targets.agents]
+source = "agents"
+destination = ".claude/agents"
+type = "symlink"
+
+[agents.claude.targets.rules]
+source = "rules"
+destination = ".claude/rules"
+type = "symlink"
+
 # -----------------------------------------------------------------------------
 # Claude Desktop (MCP servers only - syncs to global config)
 # -----------------------------------------------------------------------------
@@ -239,12 +249,50 @@ source = "AGENTS.md"
 destination = ".github/copilot-instructions.md"
 type = "symlink"
 
+[agents.copilot.targets.rules]
+source = "rules"
+destination = ".github/instructions"
+type = "symlink-contents"
+pattern = "*.instructions.md"
+
+[agents.copilot.targets.agents]
+source = "agents"
+destination = ".github/agents"
+type = "symlink-contents"
+pattern = "*.agent.md"
+
+[agents.copilot.targets.commands]
+source = "commands"
+destination = ".github/prompts"
+type = "symlink-contents"
+pattern = "*.prompt.md"
+
 # -----------------------------------------------------------------------------
 # Cursor
 # -----------------------------------------------------------------------------
+# Cursor reads AGENTS.md and .agents/skills/ natively. Project rules, custom
+# agents, and slash commands use Cursor-specific workspace paths.
 [agents.cursor]
 enabled = true
 description = "Cursor - AI code editor and CLI"
+
+[agents.cursor.targets.rules]
+source = "rules"
+destination = ".cursor/rules"
+type = "symlink-contents"
+pattern = "*.mdc"
+
+[agents.cursor.targets.agents]
+source = "agents"
+destination = ".cursor/agents"
+type = "symlink-contents"
+pattern = "*.md"
+
+[agents.cursor.targets.commands]
+source = "commands"
+destination = ".cursor/commands"
+type = "symlink-contents"
+pattern = "*.md"
 
 # -----------------------------------------------------------------------------
 # OpenAI Codex CLI
@@ -253,14 +301,17 @@ description = "Cursor - AI code editor and CLI"
 enabled = true
 description = "OpenAI Codex CLI - OpenAI's AI coding agent"
 
-[agents.codex.targets.skills]
-source = "skills"
-destination = ".codex/skills"
-type = "symlink"
+[agents.codex.targets.agents]
+source = "agents"
+destination = ".codex/agents"
+type = "symlink-contents"
+pattern = "*.toml"
 
 # -----------------------------------------------------------------------------
 # Gemini CLI
 # -----------------------------------------------------------------------------
+# Gemini CLI discovers `.agents/skills/` natively; only project-specific
+# commands and subagents need link targets.
 [agents.gemini]
 enabled = true
 description = "Gemini CLI - Google's AI coding assistant"
@@ -270,15 +321,17 @@ source = "AGENTS.md"
 destination = "GEMINI.md"
 type = "symlink"
 
-[agents.gemini.targets.skills]
-source = "skills"
-destination = ".gemini/skills"
-type = "symlink"
-
 [agents.gemini.targets.commands]
-source = "commands"
-destination = ".gemini/commands"
+source = ".agents/commands"
+destination = ".gemini/commands/{relative_path}/{file_name}"
+type = "nested-glob"
+pattern = "**/*.toml"
+
+[agents.gemini.targets.agents]
+source = "agents"
+destination = ".gemini/agents"
 type = "symlink-contents"
+pattern = "*.md"
 
 # -----------------------------------------------------------------------------
 # MiniMax Code
@@ -327,10 +380,152 @@ destination = ".opencode/commands"
 type = "symlink-contents"
 
 [agents.opencode.targets.agents]
-source = "agents"
-destination = ".opencode/agents"
+source = ".agents/agents"
+destination = ".opencode/agents/{relative_path}/{file_name}"
+type = "nested-glob"
+pattern = "**/*.md"
+
+# -----------------------------------------------------------------------------
+# Pi Coding Agent
+# -----------------------------------------------------------------------------
+# Pi reads the root AGENTS.md and canonical .agents/skills directly. It has no
+# built-in custom-agent format; project prompts and extensions use .pi/ paths.
+# Optional system prompts are sourced from .agents/pi/.
+[agents.pi]
+enabled = true
+description = "Pi Coding Agent - Minimal extensible coding agent"
+
+[agents.pi.targets.prompts]
+source = "commands"
+destination = ".pi/prompts"
+type = "symlink-contents"
+pattern = "*.md"
+
+[agents.pi.targets.extensions]
+source = "extensions"
+destination = ".pi/extensions"
 type = "symlink-contents"
 pattern = "*"
+
+[agents.pi.targets.system_prompt]
+source = "pi/SYSTEM.md"
+destination = ".pi/SYSTEM.md"
+type = "symlink"
+
+[agents.pi.targets.append_system_prompt]
+source = "pi/APPEND_SYSTEM.md"
+destination = ".pi/APPEND_SYSTEM.md"
+type = "symlink"
+
+# -----------------------------------------------------------------------------
+# Antigravity CLI
+# -----------------------------------------------------------------------------
+# Antigravity reads AGENTS.md, .agents/skills/, .agents/rules/, and
+# .agents/agents/ natively. MCP servers use .agents/mcp_config.json.
+[agents.antigravity]
+enabled = true
+description = "Antigravity CLI - Google's agentic coding assistant"
+
+# -----------------------------------------------------------------------------
+# Qwen Code
+# -----------------------------------------------------------------------------
+# Qwen Code reads AGENTS.md and .agents/skills/ natively; commands and subagents use .qwen/ paths.
+# MCP servers are registered in .qwen/settings.json.
+[agents.qwen]
+enabled = true
+description = "Qwen Code - Alibaba's AI coding assistant"
+
+[agents.qwen.targets.commands]
+source = ".agents/commands"
+destination = ".qwen/commands/{relative_path}/{file_name}"
+type = "nested-glob"
+pattern = "**/*.md"
+
+[agents.qwen.targets.agents]
+source = "agents"
+destination = ".qwen/agents"
+type = "symlink-contents"
+pattern = "*.md"
+
+# -----------------------------------------------------------------------------
+# Kiro IDE
+# -----------------------------------------------------------------------------
+# Kiro reads workspace steering, skills, and custom agents from .kiro/ paths;
+# MCP servers are registered in .kiro/settings/mcp.json.
+[agents.kiro]
+enabled = true
+description = "Kiro IDE - AWS's AI-powered development environment"
+
+[agents.kiro.targets.steering]
+source = "rules"
+destination = ".kiro/steering"
+type = "symlink-contents"
+pattern = "*.md"
+
+[agents.kiro.targets.skills]
+source = "skills"
+destination = ".kiro/skills"
+type = "symlink"
+
+[agents.kiro.targets.agents]
+source = "agents"
+destination = ".kiro/agents"
+type = "symlink-contents"
+pattern = "*.md"
+
+[agents.kiro.targets.agents_json]
+source = "agents"
+destination = ".kiro/agents"
+type = "symlink-contents"
+pattern = "*.json"
+
+# -----------------------------------------------------------------------------
+# Kilo Code
+# -----------------------------------------------------------------------------
+# Kilo Code reads AGENTS.md and .agents/skills/ natively. The current project
+# config uses .kilo/kilo.json for MCP; legacy .kilocode/rules/ stays auto-loaded.
+[agents.kilocode]
+enabled = true
+description = "Kilo Code - AI coding agent"
+
+[agents.kilocode.targets.rules]
+source = "rules"
+destination = ".kilocode/rules"
+type = "symlink-contents"
+pattern = "*.md"
+
+[agents.kilocode.targets.agents]
+source = "agents"
+destination = ".kilo/agents"
+type = "symlink-contents"
+pattern = "*.md"
+
+[agents.kilocode.targets.commands]
+source = "commands"
+destination = ".kilo/commands"
+type = "symlink-contents"
+pattern = "*.md"
+
+# -----------------------------------------------------------------------------
+# Command Code
+# -----------------------------------------------------------------------------
+# Command Code reads AGENTS.md and .agents/skills/ natively. Project agents and
+# slash commands are stored under .commandcode/; project MCP is shared in .mcp.json.
+[agents.commandcode]
+enabled = true
+description = "Command Code - AI coding agent"
+
+[agents.commandcode.targets.agents]
+source = "agents"
+destination = ".commandcode/agents"
+type = "symlink-contents"
+pattern = "*.md"
+
+[agents.commandcode.targets.commands]
+source = ".agents/commands"
+destination = ".commandcode/commands/{relative_path}/{file_name}"
+type = "nested-glob"
+pattern = "**/*.md"
 
 # -----------------------------------------------------------------------------
 # Root AGENTS.md
@@ -400,6 +595,9 @@ pub fn init(project_root: &Path, force: bool, config_content: &str) -> Result<()
     create_directory_if_missing(&commands_dir)?;
 
     create_directory_if_missing(&agents_dir.join("agents"))?;
+    create_directory_if_missing(&agents_dir.join("rules"))?;
+    create_directory_if_missing(&agents_dir.join("pi"))?;
+    create_directory_if_missing(&agents_dir.join("extensions"))?;
 
     // Create config file
     if config_path.exists() && !force {
@@ -445,6 +643,9 @@ enum AgentFileType {
     // Instruction / rules files (merged into AGENTS.md on migration)
     ClaudeInstructions,
     CopilotInstructions,
+    CopilotInstructionFiles,
+    CopilotAgents,
+    CopilotPrompts,
     RootAgentsFile,
     WindsurfRules,
     ClineRules,
@@ -457,9 +658,16 @@ enum AgentFileType {
     OpenHandsMicroagents,
     JunieDirectory,
     AugmentRules,
-    KilocodeDirectory,
+    KiloRules,
+    KiloSkills,
+    KiloAgents,
+    KiloCommands,
+    CommandCodeInstructions,
+    CommandCodeSkills,
+    CommandCodeAgents,
+    CommandCodeCommands,
     GooseHints,
-    QwenDirectory,
+    QwenInstructions,
     RooRules,
     ZedSettings,
     TraeRules,
@@ -473,18 +681,30 @@ enum AgentFileType {
     // Skill directories (contents merged into .agents/skills/ on migration)
     ClaudeSkills,
     CursorSkills,
-    CodexSkills,
     GeminiSkills,
+    QwenSkills,
+    KiroSkills,
     OpenCodeSkills,
     RooSkills,
     FactorySkills,
     VibeSkills,
     AntigravitySkills,
     // Agent definition directories (contents merged into .agents/agents/ on migration)
+    ClaudeAgents,
+    CursorAgents,
+    CodexAgents,
+    GeminiAgents,
+    QwenAgents,
+    KiroAgents,
     OpenCodeAgents,
+    // Rule directories (contents merged into .agents/rules/ on migration)
+    ClaudeRules,
+    CursorRules,
     // Command directories (contents merged into .agents/commands/ on migration)
     ClaudeCommands,
+    CursorCommands,
     GeminiCommands,
+    QwenCommands,
     OpenCodeCommands,
     // Directory / config files (copied as-is on migration)
     CursorDirectory,
@@ -499,8 +719,12 @@ enum AgentFileType {
     KiroMcpConfig,
     AmazonQMcpConfig,
     KilocodeMcpConfig,
+    KiloConfig,
     FactoryMcpConfig,
     OpenCodeConfig,
+    PiSystemPrompt,
+    PiAppendSystemPrompt,
+    PiMcpConfig,
     Other,
 }
 
@@ -510,6 +734,31 @@ fn dir_has_entries(path: &Path) -> Result<bool> {
         .with_context(|| format!("Failed to read directory: {}", path.display()))?
         .next()
         .is_some())
+}
+
+fn dir_has_files_with_extension(path: &Path, extension: &str) -> Result<bool> {
+    dir_has_files_with_extensions(path, &[extension])
+}
+
+fn dir_has_files_with_extensions(path: &Path, extensions: &[&str]) -> Result<bool> {
+    for entry in fs::read_dir(path)
+        .with_context(|| format!("Failed to read directory: {}", path.display()))?
+    {
+        let entry =
+            entry.with_context(|| format!("Failed to read entry in: {}", path.display()))?;
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("Failed to inspect entry: {}", entry.path().display()))?;
+        if (file_type.is_file() || file_type.is_symlink())
+            && entry
+                .path()
+                .extension()
+                .is_some_and(|value| extensions.iter().any(|extension| value == *extension))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Discover a single file and push it if it exists.
@@ -566,6 +815,111 @@ fn discover_dir_with_content(
     Ok(())
 }
 
+fn discover_dir_with_extension(
+    project_root: &Path,
+    rel_path: &str,
+    extension: &str,
+    file_type: AgentFileType,
+    display_name: &str,
+    discovered: &mut Vec<DiscoveredFile>,
+) -> Result<()> {
+    let path = project_root.join(rel_path);
+    if path.exists() && path.is_dir() && dir_has_files_with_extension(&path, extension)? {
+        discovered.push(DiscoveredFile {
+            path: rel_path.into(),
+            file_type,
+            display_name: display_name.to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn discover_dir_with_filename_suffix(
+    project_root: &Path,
+    rel_path: &str,
+    suffix: &str,
+    file_type: AgentFileType,
+    display_name: &str,
+    discovered: &mut Vec<DiscoveredFile>,
+) -> Result<()> {
+    let relative_path = Path::new(rel_path);
+    if relative_path.is_absolute()
+        || relative_path.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Ok(());
+    }
+
+    let project_root = match project_root.canonicalize() {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("Failed to resolve project root"),
+    };
+    let path = match project_root.join(relative_path).canonicalize() {
+        Ok(path) if path.starts_with(&project_root) => path,
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "Failed to resolve project directory: {}",
+                    relative_path.display()
+                )
+            });
+        }
+    };
+
+    if path.is_dir() {
+        let has_matching_file = fs::read_dir(&path)
+            .with_context(|| format!("Failed to read directory: {}", path.display()))?
+            .map(|entry| {
+                let entry = entry
+                    .with_context(|| format!("Failed to read entry in: {}", path.display()))?;
+                let file_type = entry.file_type().with_context(|| {
+                    format!("Failed to inspect entry: {}", entry.path().display())
+                })?;
+                Ok::<_, anyhow::Error>(
+                    (file_type.is_file() || file_type.is_symlink())
+                        && entry.file_name().to_string_lossy().ends_with(suffix),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .any(|matches| matches);
+        if has_matching_file {
+            discovered.push(DiscoveredFile {
+                path: rel_path.into(),
+                file_type,
+                display_name: display_name.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn discover_dir_with_extensions(
+    project_root: &Path,
+    rel_path: &str,
+    extensions: &[&str],
+    file_type: AgentFileType,
+    display_name: &str,
+    discovered: &mut Vec<DiscoveredFile>,
+) -> Result<()> {
+    let path = project_root.join(rel_path);
+    if path.exists() && path.is_dir() && dir_has_files_with_extensions(&path, extensions)? {
+        discovered.push(DiscoveredFile {
+            path: rel_path.into(),
+            file_type,
+            display_name: display_name.to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Scan for native MCP agent files (Claude, Copilot, Cursor, Gemini, OpenCode, Codex, etc.)
 fn scan_native_mcp_agents(project_root: &Path, discovered: &mut Vec<DiscoveredFile>) -> Result<()> {
     // Claude Code
@@ -590,6 +944,20 @@ fn scan_native_mcp_agents(project_root: &Path, discovered: &mut Vec<DiscoveredFi
         "Claude Code commands (.claude/commands/)",
         discovered,
     )?;
+    discover_dir_with_content(
+        project_root,
+        ".claude/agents",
+        AgentFileType::ClaudeAgents,
+        "Claude Code subagents (.claude/agents/)",
+        discovered,
+    )?;
+    discover_dir_with_content(
+        project_root,
+        ".claude/rules",
+        AgentFileType::ClaudeRules,
+        "Claude Code rules (.claude/rules/)",
+        discovered,
+    )?;
 
     // GitHub Copilot
     discover_file(
@@ -599,6 +967,30 @@ fn scan_native_mcp_agents(project_root: &Path, discovered: &mut Vec<DiscoveredFi
         ".github/copilot-instructions.md (Copilot instructions)",
         discovered,
     );
+    discover_dir_with_filename_suffix(
+        project_root,
+        ".github/instructions",
+        ".instructions.md",
+        AgentFileType::CopilotInstructionFiles,
+        "Copilot path-specific instructions (.github/instructions/*.instructions.md)",
+        discovered,
+    )?;
+    discover_dir_with_filename_suffix(
+        project_root,
+        ".github/agents",
+        ".agent.md",
+        AgentFileType::CopilotAgents,
+        "Copilot custom agents (.github/agents/*.agent.md)",
+        discovered,
+    )?;
+    discover_dir_with_filename_suffix(
+        project_root,
+        ".github/prompts",
+        ".prompt.md",
+        AgentFileType::CopilotPrompts,
+        "Copilot prompt files (.github/prompts/*.prompt.md)",
+        discovered,
+    )?;
     discover_file(
         project_root,
         ".vscode/mcp.json",
@@ -620,6 +1012,30 @@ fn scan_native_mcp_agents(project_root: &Path, discovered: &mut Vec<DiscoveredFi
         ".cursor/skills",
         AgentFileType::CursorSkills,
         "Cursor skills (.cursor/skills/)",
+        discovered,
+    )?;
+    discover_dir_with_extension(
+        project_root,
+        ".cursor/rules",
+        "mdc",
+        AgentFileType::CursorRules,
+        "Cursor project rules (.cursor/rules/*.mdc)",
+        discovered,
+    )?;
+    discover_dir_with_extension(
+        project_root,
+        ".cursor/agents",
+        "md",
+        AgentFileType::CursorAgents,
+        "Cursor custom agents (.cursor/agents/*.md)",
+        discovered,
+    )?;
+    discover_dir_with_extension(
+        project_root,
+        ".cursor/commands",
+        "md",
+        AgentFileType::CursorCommands,
+        "Cursor slash commands (.cursor/commands/*.md)",
         discovered,
     )?;
     discover_file(
@@ -652,6 +1068,50 @@ fn scan_native_mcp_agents(project_root: &Path, discovered: &mut Vec<DiscoveredFi
         "Gemini commands (.gemini/commands/)",
         discovered,
     )?;
+    discover_dir_with_content(
+        project_root,
+        ".gemini/agents",
+        AgentFileType::GeminiAgents,
+        "Gemini subagents (.gemini/agents/)",
+        discovered,
+    )?;
+
+    // Qwen Code
+    discover_file(
+        project_root,
+        "QWEN.md",
+        AgentFileType::QwenInstructions,
+        "QWEN.md (Qwen Code instructions)",
+        discovered,
+    );
+    discover_dir_with_content(
+        project_root,
+        ".qwen/skills",
+        AgentFileType::QwenSkills,
+        "Qwen Code skills (.qwen/skills/)",
+        discovered,
+    )?;
+    discover_dir_with_content(
+        project_root,
+        ".qwen/commands",
+        AgentFileType::QwenCommands,
+        "Qwen Code commands (.qwen/commands/)",
+        discovered,
+    )?;
+    discover_dir_with_content(
+        project_root,
+        ".qwen/agents",
+        AgentFileType::QwenAgents,
+        "Qwen Code subagents (.qwen/agents/)",
+        discovered,
+    )?;
+    discover_file(
+        project_root,
+        ".qwen/settings.json",
+        AgentFileType::McpConfig,
+        ".qwen/settings.json (Qwen Code settings and MCP configuration)",
+        discovered,
+    );
 
     // OpenCode
     discover_dir_with_content(
@@ -689,6 +1149,34 @@ fn scan_native_mcp_agents(project_root: &Path, discovered: &mut Vec<DiscoveredFi
         "opencode.json (OpenCode configuration)",
         discovered,
     );
+    discover_file(
+        project_root,
+        ".pi/mcp.json",
+        AgentFileType::PiMcpConfig,
+        ".pi/mcp.json (Pi MCP configuration)",
+        discovered,
+    );
+    discover_file(
+        project_root,
+        ".pi/SYSTEM.md",
+        AgentFileType::PiSystemPrompt,
+        ".pi/SYSTEM.md (Pi project system prompt)",
+        discovered,
+    );
+    discover_file(
+        project_root,
+        ".pi/APPEND_SYSTEM.md",
+        AgentFileType::PiAppendSystemPrompt,
+        ".pi/APPEND_SYSTEM.md (Pi appended system prompt)",
+        discovered,
+    );
+    discover_file(
+        project_root,
+        ".agents/mcp_config.json",
+        AgentFileType::McpConfig,
+        ".agents/mcp_config.json (Antigravity MCP configuration)",
+        discovered,
+    );
 
     // Generic MCP
     discover_file(
@@ -709,11 +1197,12 @@ fn scan_native_mcp_agents(project_root: &Path, discovered: &mut Vec<DiscoveredFi
     );
 
     // Codex CLI
-    discover_dir_with_content(
+    discover_dir_with_extension(
         project_root,
-        ".codex/skills",
-        AgentFileType::CodexSkills,
-        "Codex skills (.codex/skills/)",
+        ".codex/agents",
+        "toml",
+        AgentFileType::CodexAgents,
+        "Codex subagents (.codex/agents/*.toml)",
         discovered,
     )?;
     discover_file(
@@ -823,32 +1312,117 @@ fn scan_configurable_agents(
         ".augment/rules/ (Augment Code rules)",
         discovered,
     );
-    discover_dir(
+    discover_dir_with_extension(
         project_root,
-        ".kilocode",
-        AgentFileType::KilocodeDirectory,
-        ".kilocode/ (Kilo Code configuration)",
+        ".kilocode/rules",
+        "md",
+        AgentFileType::KiloRules,
+        "Kilo Code rules (.kilocode/rules/*.md)",
         discovered,
-    );
+    )?;
+    discover_dir_with_extension(
+        project_root,
+        ".kilo/rules",
+        "md",
+        AgentFileType::KiloRules,
+        "Kilo Code rules (.kilo/rules/*.md)",
+        discovered,
+    )?;
+    for (path, label) in [
+        (".kilo/agents", "Kilo Code agents (.kilo/agents/*.md)"),
+        (".kilo/agent", "Kilo Code agents (.kilo/agent/*.md)"),
+        (
+            ".kilocode/agents",
+            "Legacy Kilo Code agents (.kilocode/agents/*.md)",
+        ),
+    ] {
+        discover_dir_with_extension(
+            project_root,
+            path,
+            "md",
+            AgentFileType::KiloAgents,
+            label,
+            discovered,
+        )?;
+    }
+    for (path, label) in [
+        (".kilo/commands", "Kilo Code commands (.kilo/commands/*.md)"),
+        (
+            ".kilocode/workflows",
+            "Legacy Kilo Code workflows (.kilocode/workflows/*.md)",
+        ),
+    ] {
+        discover_dir_with_extension(
+            project_root,
+            path,
+            "md",
+            AgentFileType::KiloCommands,
+            label,
+            discovered,
+        )?;
+    }
+    discover_dir_with_content(
+        project_root,
+        ".kilo/skills",
+        AgentFileType::KiloSkills,
+        "Kilo Code skills (.kilo/skills/)",
+        discovered,
+    )?;
     discover_file(
         project_root,
         ".kilocode/mcp.json",
         AgentFileType::KilocodeMcpConfig,
-        ".kilocode/mcp.json (Kilo Code MCP configuration)",
+        ".kilocode/mcp.json (legacy Kilo Code MCP configuration)",
         discovered,
     );
+    for path in [
+        ".kilo/kilo.json",
+        ".kilo/kilo.jsonc",
+        "kilo.json",
+        "kilo.jsonc",
+    ] {
+        discover_file(
+            project_root,
+            path,
+            AgentFileType::KiloConfig,
+            &format!("{path} (Kilo Code project configuration)"),
+            discovered,
+        );
+    }
+    discover_file(
+        project_root,
+        ".commandcode/AGENTS.md",
+        AgentFileType::CommandCodeInstructions,
+        "Command Code fallback instructions (.commandcode/AGENTS.md; merge into .agents/AGENTS.md)",
+        discovered,
+    );
+    discover_dir_with_extension(
+        project_root,
+        ".commandcode/agents",
+        "md",
+        AgentFileType::CommandCodeAgents,
+        "Command Code agents (.commandcode/agents/*.md)",
+        discovered,
+    )?;
+    discover_dir_with_content(
+        project_root,
+        ".commandcode/commands",
+        AgentFileType::CommandCodeCommands,
+        "Command Code commands (.commandcode/commands/)",
+        discovered,
+    )?;
+    discover_dir_with_content(
+        project_root,
+        ".commandcode/skills",
+        AgentFileType::CommandCodeSkills,
+        "Command Code skills (.commandcode/skills/)",
+        discovered,
+    )?;
     discover_file(
         project_root,
         ".goosehints",
         AgentFileType::GooseHints,
         ".goosehints (Goose hints)",
-        discovered,
-    );
-    discover_dir(
-        project_root,
-        ".qwen",
-        AgentFileType::QwenDirectory,
-        ".qwen/ (Qwen Code configuration)",
         discovered,
     );
     discover_dir(
@@ -893,6 +1467,21 @@ fn scan_configurable_agents(
         ".kiro/steering/ (Kiro steering documents)",
         discovered,
     );
+    discover_dir_with_content(
+        project_root,
+        ".kiro/skills",
+        AgentFileType::KiroSkills,
+        "Kiro skills (.kiro/skills/)",
+        discovered,
+    )?;
+    discover_dir_with_extensions(
+        project_root,
+        ".kiro/agents",
+        &["md", "json"],
+        AgentFileType::KiroAgents,
+        "Kiro custom agents (.kiro/agents/)",
+        discovered,
+    )?;
     discover_file(
         project_root,
         ".kiro/settings/mcp.json",
@@ -994,8 +1583,8 @@ struct SkillsWizardChoice {
 fn skills_choice_for_file_type(file_type: &AgentFileType) -> Option<(&'static str, &'static str)> {
     match file_type {
         AgentFileType::ClaudeSkills => Some(("claude", ".claude/skills")),
-        AgentFileType::CodexSkills => Some(("codex", ".codex/skills")),
         AgentFileType::GeminiSkills => Some(("gemini", ".gemini/skills")),
+        AgentFileType::KiroSkills => Some(("kiro", ".kiro/skills")),
         AgentFileType::OpenCodeSkills => Some(("opencode", ".opencode/skills")),
         _ => None,
     }
@@ -1239,12 +1828,24 @@ fn build_wizard_layout_facts(rendered_config: &str) -> Result<AgentLayoutFacts> 
                     }
                 }
                 "commands"
-                    if target.source == "commands"
-                        && target.sync_type == SyncType::SymlinkContents =>
+                    if matches!(target.source.as_str(), "commands" | ".agents/commands")
+                        && matches!(
+                            target.sync_type,
+                            SyncType::SymlinkContents | SyncType::NestedGlob
+                        ) =>
                 {
-                    facts.commands.push(CommandTargetLayout {
-                        destination: target.destination,
-                    });
+                    let destination = if target.sync_type == SyncType::NestedGlob {
+                        target
+                            .destination
+                            .split("/{relative_path}")
+                            .next()
+                            .unwrap_or(&target.destination)
+                            .trim_end_matches('/')
+                            .to_string()
+                    } else {
+                        target.destination
+                    };
+                    facts.commands.push(CommandTargetLayout { destination });
                 }
                 _ => {}
             }
@@ -1652,6 +2253,33 @@ fn run_experimental_tui_intro() -> Result<ExperimentalTuiIntroOutcome> {
     }
 }
 
+fn merge_selected_instructions(
+    project_root: &Path,
+    files: &[DiscoveredFile],
+) -> Result<(Option<String>, usize)> {
+    let instruction_files: Vec<_> = files
+        .iter()
+        .filter(|f| {
+            matches!(
+                f.file_type,
+                AgentFileType::ClaudeInstructions
+                    | AgentFileType::RootAgentsFile
+                    | AgentFileType::CopilotInstructions
+                    | AgentFileType::WindsurfRules
+                    | AgentFileType::ClineRules
+                    | AgentFileType::CrushInstructions
+                    | AgentFileType::AmpInstructions
+                    | AgentFileType::GooseHints
+                    | AgentFileType::WarpInstructions
+                    | AgentFileType::GeminiInstructions
+                    | AgentFileType::QwenInstructions
+            )
+        })
+        .collect();
+
+    merge_instruction_files(project_root, &instruction_files)
+}
+
 /// Merge multiple instruction files into a single string with section headings.
 fn merge_instruction_files(
     project_root: &Path,
@@ -1698,6 +2326,35 @@ fn copy_entries_to_dest(
     dest_dir: &Path,
     entry_kind: &str,
 ) -> Result<(usize, usize)> {
+    copy_entries_to_dest_impl(src_path, dest_dir, entry_kind, None)
+}
+
+fn copy_toml_entries_to_dest(
+    src_path: &Path,
+    dest_dir: &Path,
+    entry_kind: &str,
+) -> Result<(usize, usize)> {
+    copy_entries_to_dest_matching(src_path, dest_dir, entry_kind, |path| {
+        path.extension()
+            .is_some_and(|extension| extension == "toml")
+    })
+}
+
+fn copy_entries_to_dest_matching(
+    src_path: &Path,
+    dest_dir: &Path,
+    entry_kind: &str,
+    matches: impl Fn(&Path) -> bool,
+) -> Result<(usize, usize)> {
+    copy_entries_to_dest_impl(src_path, dest_dir, entry_kind, Some(&matches))
+}
+
+fn copy_entries_to_dest_impl(
+    src_path: &Path,
+    dest_dir: &Path,
+    entry_kind: &str,
+    filter: Option<&dyn Fn(&Path) -> bool>,
+) -> Result<(usize, usize)> {
     use colored::Colorize;
     let mut migrated = 0;
     let mut skipped = 0;
@@ -1708,6 +2365,30 @@ fn copy_entries_to_dest(
     for entry in fs::read_dir(src_path)? {
         let entry = entry?;
         let entry_path = entry.path();
+        if filter.is_some_and(|matches| !matches(&entry_path)) {
+            continue;
+        }
+        let metadata = entry_path.symlink_metadata()?;
+        let mut filtered_referent = None;
+        if filter.is_some() {
+            if metadata.is_symlink() {
+                let referent = match entry_path.canonicalize() {
+                    Ok(referent) => referent,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => {
+                        return Err(error).with_context(|| {
+                            format!("Failed to resolve resource: {}", entry_path.display())
+                        });
+                    }
+                };
+                if !referent.is_file() {
+                    continue;
+                }
+                filtered_referent = Some(referent);
+            } else if !metadata.is_file() {
+                continue;
+            }
+        }
         let name = entry.file_name();
         let dest = dest_dir.join(&name);
         let occupied = match dest.symlink_metadata() {
@@ -1727,8 +2408,15 @@ fn copy_entries_to_dest(
             );
             skipped += 1;
         } else {
-            let metadata = entry_path.symlink_metadata()?;
-            if metadata.file_type().is_symlink() {
+            if let Some(referent) = filtered_referent {
+                if referent.starts_with(&source_root) {
+                    // Copy under the matching name so filtering and backup cannot break it.
+                    fs::copy(referent, &dest)?;
+                } else {
+                    // Bypass any intermediate links that will move with the source.
+                    create_migration_symlink(&referent, &dest, false)?;
+                }
+            } else if metadata.is_symlink() {
                 copy_symlink(&entry_path, &dest, &source_root)?;
             } else if metadata.is_dir() {
                 copy_dir_all_from_root(&entry_path, &dest, &source_root)?;
@@ -1771,18 +2459,24 @@ fn copy_symlink(src: &Path, dst: &Path, source_root: &Path) -> Result<()> {
         }
     };
 
+    create_migration_symlink(
+        &relocated_target,
+        dst,
+        cfg!(windows) && fs::metadata(src).is_ok_and(|metadata| metadata.is_dir()),
+    )
+}
+
+fn create_migration_symlink(target: &Path, dst: &Path, _is_dir: bool) -> Result<()> {
     #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(&relocated_target, dst)
-            .with_context(|| format!("Failed to recreate symlink: {}", dst.display()))?;
-    }
+    std::os::unix::fs::symlink(target, dst)
+        .with_context(|| format!("Failed to recreate symlink: {}", dst.display()))?;
     #[cfg(windows)]
     {
         use std::os::windows::fs as windows_fs;
-        if fs::metadata(src).is_ok_and(|metadata| metadata.is_dir()) {
-            windows_fs::symlink_dir(&relocated_target, dst)
+        if _is_dir {
+            windows_fs::symlink_dir(target, dst)
         } else {
-            windows_fs::symlink_file(&relocated_target, dst)
+            windows_fs::symlink_file(target, dst)
         }
         .with_context(|| format!("Failed to recreate symlink: {}", dst.display()))?;
     }
@@ -1812,29 +2506,136 @@ fn migrate_file(
         | AgentFileType::AmpInstructions
         | AgentFileType::GooseHints
         | AgentFileType::WarpInstructions
-        | AgentFileType::GeminiInstructions => Ok((0, 0)),
+        | AgentFileType::GeminiInstructions
+        | AgentFileType::QwenInstructions => Ok((0, 0)),
+
+        AgentFileType::CommandCodeInstructions => {
+            println!(
+                "  {}: `.commandcode/AGENTS.md` is a fallback and will be shadowed by AgentSync's root `AGENTS.md`; merge its contents into `.agents/AGENTS.md` before applying.",
+                "Warning".yellow()
+            );
+            Ok((0, 1))
+        }
 
         // Skill directories
         AgentFileType::ClaudeSkills
         | AgentFileType::CursorSkills
-        | AgentFileType::CodexSkills
         | AgentFileType::GeminiSkills
+        | AgentFileType::QwenSkills
+        | AgentFileType::KiroSkills
         | AgentFileType::OpenCodeSkills
+        | AgentFileType::KiloSkills
+        | AgentFileType::CommandCodeSkills
         | AgentFileType::RooSkills
         | AgentFileType::FactorySkills
         | AgentFileType::VibeSkills
         | AgentFileType::AntigravitySkills => copy_entries_to_dest(&src_path, skills_dir, "skill"),
 
         // Agent definition directories
-        AgentFileType::OpenCodeAgents => {
+        AgentFileType::CodexAgents => {
+            copy_toml_entries_to_dest(&src_path, &agents_dir.join("agents"), "Codex agent")
+        }
+
+        AgentFileType::CopilotAgents => copy_entries_to_dest_matching(
+            &src_path,
+            &agents_dir.join("agents"),
+            "Copilot custom agent",
+            |path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().ends_with(".agent.md"))
+            },
+        ),
+
+        AgentFileType::CursorAgents => copy_entries_to_dest_matching(
+            &src_path,
+            &agents_dir.join("agents"),
+            "Cursor custom agent",
+            |path| path.extension().is_some_and(|extension| extension == "md"),
+        ),
+
+        AgentFileType::ClaudeAgents
+        | AgentFileType::GeminiAgents
+        | AgentFileType::QwenAgents
+        | AgentFileType::OpenCodeAgents
+        | AgentFileType::CommandCodeAgents => {
             copy_entries_to_dest(&src_path, &agents_dir.join("agents"), "agent")
         }
 
+        AgentFileType::KiroAgents => copy_entries_to_dest_matching(
+            &src_path,
+            &agents_dir.join("agents"),
+            "Kiro custom agent",
+            |path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "md" || extension == "json")
+            },
+        ),
+
+        AgentFileType::KiloAgents => copy_entries_to_dest_matching(
+            &src_path,
+            &agents_dir.join("agents"),
+            "Kilo Code agent",
+            |path| path.extension().is_some_and(|extension| extension == "md"),
+        ),
+
+        AgentFileType::CursorRules => copy_entries_to_dest_matching(
+            &src_path,
+            &agents_dir.join("rules"),
+            "Cursor project rule",
+            |path| path.extension().is_some_and(|extension| extension == "mdc"),
+        ),
+
+        AgentFileType::ClaudeRules => {
+            copy_entries_to_dest(&src_path, &agents_dir.join("rules"), "rule")
+        }
+
+        AgentFileType::KiloRules => copy_entries_to_dest_matching(
+            &src_path,
+            &agents_dir.join("rules"),
+            "Kilo Code rule",
+            |path| path.extension().is_some_and(|extension| extension == "md"),
+        ),
+
+        AgentFileType::CopilotInstructionFiles => copy_entries_to_dest_matching(
+            &src_path,
+            &agents_dir.join("rules"),
+            "Copilot instruction file",
+            |path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().ends_with(".instructions.md"))
+            },
+        ),
+
+        AgentFileType::KiroSteering => {
+            copy_entries_to_dest(&src_path, &agents_dir.join("rules"), "steering file")
+        }
+
         // Command directories
+        AgentFileType::CursorCommands => {
+            copy_entries_to_dest_matching(&src_path, commands_dir, "Cursor command", |path| {
+                path.extension().is_some_and(|extension| extension == "md")
+            })
+        }
+
+        AgentFileType::CopilotPrompts => {
+            copy_entries_to_dest_matching(&src_path, commands_dir, "Copilot prompt", |path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().ends_with(".prompt.md"))
+            })
+        }
+
         AgentFileType::ClaudeCommands
         | AgentFileType::GeminiCommands
-        | AgentFileType::OpenCodeCommands => {
+        | AgentFileType::QwenCommands
+        | AgentFileType::OpenCodeCommands
+        | AgentFileType::CommandCodeCommands => {
             copy_entries_to_dest(&src_path, commands_dir, "command")
+        }
+
+        AgentFileType::KiloCommands => {
+            copy_entries_to_dest_matching(&src_path, commands_dir, "Kilo Code command", |path| {
+                path.extension().is_some_and(|extension| extension == "md")
+            })
         }
 
         // Directories — copy to .agents/
@@ -1845,11 +2646,8 @@ fn migrate_file(
         | AgentFileType::OpenHandsMicroagents
         | AgentFileType::JunieDirectory
         | AgentFileType::AugmentRules
-        | AgentFileType::KilocodeDirectory
-        | AgentFileType::QwenDirectory
         | AgentFileType::RooRules
         | AgentFileType::TraeRules
-        | AgentFileType::KiroSteering
         | AgentFileType::FactoryDirectory
         | AgentFileType::VibeDirectory
         | AgentFileType::JetBrainsRules => {
@@ -1872,6 +2670,39 @@ fn migrate_file(
                 Ok((1, 0))
             } else {
                 Ok((0, 0))
+            }
+        }
+
+        AgentFileType::PiSystemPrompt | AgentFileType::PiAppendSystemPrompt => {
+            let file_name = src_path
+                .file_name()
+                .context("Pi system prompt has no filename")?;
+            let dest_path = agents_dir.join("pi").join(file_name);
+            match dest_path.symlink_metadata() {
+                Ok(_) => {
+                    println!(
+                        "  {} Skipped: Pi system prompt '{}' already exists in .agents/pi/",
+                        "⚠".yellow(),
+                        file_name.to_string_lossy()
+                    );
+                    Ok((0, 1))
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    if let Some(parent) = dest_path.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::copy(&src_path, &dest_path)?;
+                    println!(
+                        "  {} Copied Pi system prompt: {} → .agents/pi/{}",
+                        "✔".green(),
+                        file.path.display(),
+                        file_name.to_string_lossy()
+                    );
+                    Ok((1, 0))
+                }
+                Err(error) => Err(error).with_context(|| {
+                    format!("Failed to inspect destination: {}", dest_path.display())
+                }),
             }
         }
 
@@ -1912,8 +2743,10 @@ fn migrate_file(
         | AgentFileType::KiroMcpConfig
         | AgentFileType::AmazonQMcpConfig
         | AgentFileType::KilocodeMcpConfig
+        | AgentFileType::KiloConfig
         | AgentFileType::FactoryMcpConfig
-        | AgentFileType::OpenCodeConfig => {
+        | AgentFileType::OpenCodeConfig
+        | AgentFileType::PiMcpConfig => {
             println!(
                 "  {} Note: {} detected. You can configure MCP servers in agentsync.toml",
                 "ℹ".blue(),
@@ -2031,6 +2864,14 @@ fn config_syncs_opencode_agents(project_root: &Path, agents_dir: &Path) -> Resul
         return Ok(false);
     }
     for target in agent.targets.values() {
+        if target.sync_type == SyncType::NestedGlob {
+            if project_root.join(&target.source) == canonical_agents
+                && linker.nested_glob_covers_directory(target, &canonical_agents, &destination)?
+            {
+                return Ok(true);
+            }
+            continue;
+        }
         if source_dir.join(&target.source) != canonical_agents
             || project_root.join(&target.destination) != destination
         {
@@ -2139,8 +2980,11 @@ fn perform_wizard_backup(
                 | AgentFileType::KiroMcpConfig
                 | AgentFileType::AmazonQMcpConfig
                 | AgentFileType::KilocodeMcpConfig
+                | AgentFileType::KiloConfig
                 | AgentFileType::FactoryMcpConfig
                 | AgentFileType::OpenCodeConfig
+                | AgentFileType::PiMcpConfig
+                | AgentFileType::CommandCodeInstructions
                 | AgentFileType::Other
         ) {
             continue;
@@ -2365,6 +3209,9 @@ pub fn init_wizard(project_root: &Path, force: bool, template_path: Option<&Path
     create_directory_if_missing(&commands_dir)?;
 
     create_directory_if_missing(&agents_dir.join("agents"))?;
+    create_directory_if_missing(&agents_dir.join("rules"))?;
+    create_directory_if_missing(&agents_dir.join("pi"))?;
+    create_directory_if_missing(&agents_dir.join("extensions"))?;
 
     let config_path = agents_dir.join("agentsync.toml");
     let can_write_config = force || !config_path.exists();
@@ -2379,28 +3226,8 @@ pub fn init_wizard(project_root: &Path, force: bool, template_path: Option<&Path
     // Migrate selected files
     println!("\n{}", "🔄 Migrating files...".cyan());
 
-    // Collect all instruction files first (plain text files that get merged into AGENTS.md)
-    let instruction_files: Vec<_> = files_to_migrate
-        .iter()
-        .filter(|f| {
-            matches!(
-                f.file_type,
-                AgentFileType::ClaudeInstructions
-                    | AgentFileType::RootAgentsFile
-                    | AgentFileType::CopilotInstructions
-                    | AgentFileType::WindsurfRules
-                    | AgentFileType::ClineRules
-                    | AgentFileType::CrushInstructions
-                    | AgentFileType::AmpInstructions
-                    | AgentFileType::GooseHints
-                    | AgentFileType::WarpInstructions
-                    | AgentFileType::GeminiInstructions
-            )
-        })
-        .collect();
-
     let (migrated_content, instruction_files_merged) =
-        merge_instruction_files(project_root, &instruction_files)?;
+        merge_selected_instructions(project_root, &files_to_migrate)?;
 
     // Track migration counts
     let mut files_actually_migrated = 0;
@@ -2490,6 +3317,7 @@ fn copy_dir_all_from_root(src: &Path, dst: &Path, source_root: &Path) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Linker, SyncOptions};
     use std::collections::BTreeMap;
     use tempfile::TempDir;
 
@@ -2537,7 +3365,7 @@ mod tests {
     }
 
     #[test]
-    fn test_init_creates_skill_and_agent_directories() {
+    fn test_init_creates_skill_agent_and_extension_directories() {
         let temp_dir = TempDir::new().unwrap();
 
         init(temp_dir.path(), false, DEFAULT_CONFIG).unwrap();
@@ -2548,6 +3376,9 @@ mod tests {
         let custom_agents_dir = temp_dir.path().join(".agents").join("agents");
         assert!(custom_agents_dir.exists());
         assert!(custom_agents_dir.is_dir());
+        let extensions_dir = temp_dir.path().join(".agents").join("extensions");
+        assert!(extensions_dir.exists());
+        assert!(extensions_dir.is_dir());
     }
 
     #[test]
@@ -2684,13 +3515,11 @@ mod tests {
     }
 
     #[test]
-    fn test_default_config_all_agents_have_skills_symlink_target() {
+    fn test_default_config_agents_with_agent_specific_skills_have_symlink_target() {
         let config: crate::config::Config = toml::from_str(DEFAULT_CONFIG).unwrap();
 
         let cases = [
             ("claude", ".claude/skills"),
-            ("codex", ".codex/skills"),
-            ("gemini", ".gemini/skills"),
             ("opencode", ".opencode/skills"),
         ];
 
@@ -2716,14 +3545,26 @@ mod tests {
             );
         }
 
-        let agents_target = &config.agents["opencode"].targets["agents"];
-        assert_eq!(agents_target.source, "agents");
-        assert_eq!(agents_target.destination, ".opencode/agents");
+        assert!(!config.agents["codex"].targets.contains_key("skills"));
+        assert!(!config.agents["gemini"].targets.contains_key("skills"));
+
+        let codex_agents_target = &config.agents["codex"].targets["agents"];
+        assert_eq!(codex_agents_target.source, "agents");
+        assert_eq!(codex_agents_target.destination, ".codex/agents");
         assert_eq!(
-            agents_target.sync_type,
+            codex_agents_target.sync_type,
             crate::config::SyncType::SymlinkContents
         );
-        assert_eq!(agents_target.pattern.as_deref(), Some("*"));
+        assert_eq!(codex_agents_target.pattern.as_deref(), Some("*.toml"));
+
+        let agents_target = &config.agents["opencode"].targets["agents"];
+        assert_eq!(agents_target.source, ".agents/agents");
+        assert_eq!(
+            agents_target.destination,
+            ".opencode/agents/{relative_path}/{file_name}"
+        );
+        assert_eq!(agents_target.sync_type, SyncType::NestedGlob);
+        assert_eq!(agents_target.pattern.as_deref(), Some("**/*.md"));
     }
 
     #[test]
@@ -2786,6 +3627,122 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn test_scan_agent_files_does_not_follow_copilot_agents_outside_project() {
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = temp_dir.path().join("project");
+        let external_agents = temp_dir.path().join("external-agents");
+        fs::create_dir_all(project_root.join(".github")).unwrap();
+        fs::create_dir_all(&external_agents).unwrap();
+        fs::write(external_agents.join("reviewer.agent.md"), "# Reviewer").unwrap();
+        std::os::unix::fs::symlink(&external_agents, project_root.join(".github/agents")).unwrap();
+
+        let discovered = scan_agent_files(&project_root).unwrap();
+
+        assert!(
+            !discovered
+                .iter()
+                .any(|file| file.file_type == AgentFileType::CopilotAgents)
+        );
+    }
+
+    #[test]
+    fn test_scan_agent_files_finds_cursor_native_resources_by_supported_extension() {
+        let temp_dir = TempDir::new().unwrap();
+        let rules_dir = temp_dir.path().join(".cursor/rules");
+        fs::create_dir_all(&rules_dir).unwrap();
+        fs::write(
+            rules_dir.join("project.mdc"),
+            "---\nalwaysApply: true\n---\nRules",
+        )
+        .unwrap();
+        fs::write(rules_dir.join("ignored.md"), "Not a Cursor project rule").unwrap();
+        let agents_dir = temp_dir.path().join(".cursor/agents");
+        fs::create_dir_all(&agents_dir).unwrap();
+        fs::write(
+            agents_dir.join("reviewer.md"),
+            "---\nname: reviewer\n---\nReview",
+        )
+        .unwrap();
+        fs::write(agents_dir.join("ignored.toml"), "name = 'ignored'").unwrap();
+        let commands_dir = temp_dir.path().join(".cursor/commands");
+        fs::create_dir_all(&commands_dir).unwrap();
+        fs::write(commands_dir.join("review.md"), "Review the changes").unwrap();
+        fs::write(commands_dir.join("ignored.txt"), "Not a Markdown command").unwrap();
+
+        let discovered = scan_agent_files(temp_dir.path()).unwrap();
+
+        assert!(
+            discovered
+                .iter()
+                .any(|file| file.file_type == AgentFileType::CursorRules)
+        );
+        assert!(
+            discovered
+                .iter()
+                .any(|file| file.file_type == AgentFileType::CursorAgents)
+        );
+        assert!(
+            discovered
+                .iter()
+                .any(|file| file.file_type == AgentFileType::CursorCommands)
+        );
+    }
+
+    #[test]
+    fn test_migrate_cursor_resources_to_canonical_directories() {
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = temp_dir.path();
+        let agents_dir = project_root.join(".agents");
+        let skills_dir = agents_dir.join("skills");
+        let commands_dir = agents_dir.join("commands");
+        fs::create_dir_all(agents_dir.join("rules")).unwrap();
+        fs::create_dir_all(agents_dir.join("agents")).unwrap();
+        fs::create_dir_all(&skills_dir).unwrap();
+        fs::create_dir_all(&commands_dir).unwrap();
+
+        let rules_dir = project_root.join(".cursor/rules");
+        fs::create_dir_all(&rules_dir).unwrap();
+        fs::write(rules_dir.join("project.mdc"), "Rule").unwrap();
+        fs::write(rules_dir.join("ignored.md"), "Not a Cursor rule").unwrap();
+        let cursor_agents_dir = project_root.join(".cursor/agents");
+        fs::create_dir_all(&cursor_agents_dir).unwrap();
+        fs::write(cursor_agents_dir.join("reviewer.md"), "Agent").unwrap();
+        fs::write(cursor_agents_dir.join("ignored.toml"), "Not a Cursor agent").unwrap();
+        let cursor_commands_dir = project_root.join(".cursor/commands");
+        fs::create_dir_all(&cursor_commands_dir).unwrap();
+        fs::write(cursor_commands_dir.join("review.md"), "Command").unwrap();
+        fs::write(
+            cursor_commands_dir.join("ignored.txt"),
+            "Not a Cursor command",
+        )
+        .unwrap();
+
+        for (file_type, path) in [
+            (AgentFileType::CursorRules, ".cursor/rules"),
+            (AgentFileType::CursorAgents, ".cursor/agents"),
+            (AgentFileType::CursorCommands, ".cursor/commands"),
+        ] {
+            let file = DiscoveredFile {
+                path: path.into(),
+                file_type,
+                display_name: path.to_string(),
+            };
+            assert_eq!(
+                migrate_file(&file, project_root, &agents_dir, &skills_dir, &commands_dir).unwrap(),
+                (1, 0)
+            );
+        }
+
+        assert!(agents_dir.join("rules/project.mdc").is_file());
+        assert!(!agents_dir.join("rules/ignored.md").exists());
+        assert!(agents_dir.join("agents/reviewer.md").is_file());
+        assert!(!agents_dir.join("agents/ignored.toml").exists());
+        assert!(commands_dir.join("review.md").is_file());
+        assert!(!commands_dir.join("ignored.txt").exists());
+    }
+
+    #[test]
     fn test_scan_agent_files_finds_mcp_json() {
         let temp_dir = TempDir::new().unwrap();
         let mcp_path = temp_dir.path().join(".mcp.json");
@@ -2814,6 +3771,116 @@ mod tests {
             discovered[0].path.to_str().unwrap(),
             ".github/copilot-instructions.md"
         );
+    }
+
+    #[test]
+    fn test_scan_agent_files_finds_copilot_resources_by_supported_suffix() {
+        let temp_dir = TempDir::new().unwrap();
+        let github = temp_dir.path().join(".github");
+        fs::create_dir_all(github.join("agents")).unwrap();
+        fs::create_dir_all(github.join("instructions")).unwrap();
+        fs::create_dir_all(github.join("prompts")).unwrap();
+        fs::write(github.join("agents/reviewer.agent.md"), "Agent").unwrap();
+        fs::write(github.join("agents/ignored.md"), "Not a Copilot agent").unwrap();
+        fs::write(
+            github.join("instructions/tests.instructions.md"),
+            "---\napplyTo: 'tests/**'\n---\nTest guidance",
+        )
+        .unwrap();
+        fs::write(
+            github.join("instructions/ignored.md"),
+            "Not a Copilot instruction file",
+        )
+        .unwrap();
+        fs::write(
+            github.join("prompts/review.prompt.md"),
+            "Review this change",
+        )
+        .unwrap();
+        fs::write(github.join("prompts/ignored.md"), "Not a Copilot prompt").unwrap();
+
+        let discovered = scan_agent_files(temp_dir.path()).unwrap();
+
+        assert_eq!(discovered.len(), 3);
+        assert!(
+            discovered
+                .iter()
+                .any(|file| file.file_type == AgentFileType::CopilotAgents)
+        );
+        assert!(
+            discovered
+                .iter()
+                .any(|file| file.file_type == AgentFileType::CopilotInstructionFiles)
+        );
+        assert!(
+            discovered
+                .iter()
+                .any(|file| file.file_type == AgentFileType::CopilotPrompts)
+        );
+    }
+
+    #[test]
+    fn test_migrate_copilot_resources_to_canonical_directories() {
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = temp_dir.path();
+        let agents_dir = project_root.join(".agents");
+        let skills_dir = agents_dir.join("skills");
+        let commands_dir = agents_dir.join("commands");
+        fs::create_dir_all(agents_dir.join("agents")).unwrap();
+        fs::create_dir_all(agents_dir.join("rules")).unwrap();
+        fs::create_dir_all(&skills_dir).unwrap();
+        fs::create_dir_all(&commands_dir).unwrap();
+        fs::create_dir_all(project_root.join(".github/agents")).unwrap();
+        fs::create_dir_all(project_root.join(".github/instructions")).unwrap();
+        fs::create_dir_all(project_root.join(".github/prompts")).unwrap();
+        fs::write(
+            project_root.join(".github/agents/reviewer.agent.md"),
+            "Agent",
+        )
+        .unwrap();
+        fs::write(project_root.join(".github/agents/ignored.md"), "Ignored").unwrap();
+        fs::write(
+            project_root.join(".github/instructions/tests.instructions.md"),
+            "Instructions",
+        )
+        .unwrap();
+        fs::write(
+            project_root.join(".github/instructions/ignored.md"),
+            "Ignored",
+        )
+        .unwrap();
+        fs::write(
+            project_root.join(".github/prompts/review.prompt.md"),
+            "Prompt",
+        )
+        .unwrap();
+        fs::write(project_root.join(".github/prompts/ignored.md"), "Ignored").unwrap();
+
+        for (file_type, path) in [
+            (AgentFileType::CopilotAgents, ".github/agents"),
+            (
+                AgentFileType::CopilotInstructionFiles,
+                ".github/instructions",
+            ),
+            (AgentFileType::CopilotPrompts, ".github/prompts"),
+        ] {
+            let file = DiscoveredFile {
+                path: path.into(),
+                file_type,
+                display_name: path.to_string(),
+            };
+            assert_eq!(
+                migrate_file(&file, project_root, &agents_dir, &skills_dir, &commands_dir).unwrap(),
+                (1, 0)
+            );
+        }
+
+        assert!(agents_dir.join("agents/reviewer.agent.md").is_file());
+        assert!(!agents_dir.join("agents/ignored.md").exists());
+        assert!(agents_dir.join("rules/tests.instructions.md").is_file());
+        assert!(!agents_dir.join("rules/ignored.md").exists());
+        assert!(commands_dir.join("review.prompt.md").is_file());
+        assert!(!commands_dir.join("ignored.md").exists());
     }
 
     #[test]
@@ -2965,15 +4032,229 @@ mod tests {
     }
 
     #[test]
-    fn test_scan_agent_files_finds_kilocode_dir() {
+    fn test_scan_agent_files_finds_kilocode_resources_and_config() {
         let temp_dir = TempDir::new().unwrap();
-        let path = temp_dir.path().join(".kilocode");
-        fs::create_dir_all(&path).unwrap();
+        let rule = temp_dir.path().join(".kilocode/rules/style.md");
+        fs::create_dir_all(rule.parent().unwrap()).unwrap();
+        fs::write(&rule, "Use the shared style.").unwrap();
+        let skill = temp_dir.path().join(".kilo/skills/review/SKILL.md");
+        fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        fs::write(&skill, "# Review").unwrap();
+        let agent = temp_dir.path().join(".kilo/agents/reviewer.md");
+        fs::create_dir_all(agent.parent().unwrap()).unwrap();
+        fs::write(&agent, "---\nname: reviewer\n---\nReview safely.").unwrap();
+        let command = temp_dir.path().join(".kilo/commands/review.md");
+        fs::create_dir_all(command.parent().unwrap()).unwrap();
+        fs::write(&command, "Review the changes.").unwrap();
+        fs::create_dir_all(temp_dir.path().join(".kilo")).unwrap();
+        fs::write(temp_dir.path().join(".kilo/kilo.json"), "{}").unwrap();
+        fs::write(temp_dir.path().join("kilo.jsonc"), "{}").unwrap();
 
         let discovered = scan_agent_files(temp_dir.path()).unwrap();
 
-        assert_eq!(discovered.len(), 1);
-        assert_eq!(discovered[0].file_type, AgentFileType::KilocodeDirectory);
+        assert_eq!(discovered.len(), 6);
+        assert!(
+            discovered
+                .iter()
+                .any(|file| file.file_type == AgentFileType::KiloRules)
+        );
+        assert!(
+            discovered
+                .iter()
+                .any(|file| file.file_type == AgentFileType::KiloSkills)
+        );
+        assert!(
+            discovered
+                .iter()
+                .any(|file| file.file_type == AgentFileType::KiloAgents)
+        );
+        assert!(
+            discovered
+                .iter()
+                .any(|file| file.file_type == AgentFileType::KiloCommands)
+        );
+        assert_eq!(
+            discovered
+                .iter()
+                .filter(|file| file.file_type == AgentFileType::KiloConfig)
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn test_scan_agent_files_finds_commandcode_resources() {
+        let temp_dir = TempDir::new().unwrap();
+        let agents = temp_dir.path().join(".commandcode/agents");
+        fs::create_dir_all(&agents).unwrap();
+        fs::write(
+            agents.join("reviewer.md"),
+            "---\nname: reviewer\n---\nReview safely.",
+        )
+        .unwrap();
+        let commands = temp_dir.path().join(".commandcode/commands");
+        fs::create_dir_all(&commands).unwrap();
+        fs::write(commands.join("review.md"), "Review this change.").unwrap();
+        let skills = temp_dir.path().join(".commandcode/skills/review");
+        fs::create_dir_all(&skills).unwrap();
+        fs::write(skills.join("SKILL.md"), "# Review").unwrap();
+        fs::write(
+            temp_dir.path().join(".commandcode/AGENTS.md"),
+            "Command Code-specific instructions.",
+        )
+        .unwrap();
+
+        let discovered = scan_agent_files(temp_dir.path()).unwrap();
+
+        assert_eq!(discovered.len(), 4);
+        assert!(discovered.iter().any(|file| {
+            file.file_type == AgentFileType::CommandCodeInstructions
+                && file.path.as_path() == Path::new(".commandcode/AGENTS.md")
+        }));
+        assert!(
+            discovered
+                .iter()
+                .any(|file| file.file_type == AgentFileType::CommandCodeAgents)
+        );
+        assert!(
+            discovered
+                .iter()
+                .any(|file| file.file_type == AgentFileType::CommandCodeCommands)
+        );
+        assert!(
+            discovered
+                .iter()
+                .any(|file| file.file_type == AgentFileType::CommandCodeSkills)
+        );
+    }
+
+    #[test]
+    fn test_migrate_kilo_resources_into_canonical_directories() {
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = temp_dir.path();
+        let agents_dir = project_root.join(".agents");
+        let skills_dir = agents_dir.join("skills");
+        let canonical_agents = agents_dir.join("agents");
+        let commands_dir = agents_dir.join("commands");
+        fs::create_dir_all(&skills_dir).unwrap();
+        fs::create_dir_all(&canonical_agents).unwrap();
+        fs::create_dir_all(&commands_dir).unwrap();
+        fs::create_dir_all(agents_dir.join("rules")).unwrap();
+
+        let rule = project_root.join(".kilocode/rules/style.md");
+        fs::create_dir_all(rule.parent().unwrap()).unwrap();
+        fs::write(&rule, "Use the shared style.").unwrap();
+        let skill = project_root.join(".kilo/skills/review/SKILL.md");
+        fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        fs::write(&skill, "# Review").unwrap();
+        let agent = project_root.join(".kilo/agents/reviewer.md");
+        fs::create_dir_all(agent.parent().unwrap()).unwrap();
+        fs::write(&agent, "---\nname: reviewer\n---\nReview safely.").unwrap();
+        let command = project_root.join(".kilo/commands/review.md");
+        fs::create_dir_all(command.parent().unwrap()).unwrap();
+        fs::write(&command, "Review the changes.").unwrap();
+
+        for (path, file_type) in [
+            (".kilocode/rules", AgentFileType::KiloRules),
+            (".kilo/skills", AgentFileType::KiloSkills),
+            (".kilo/agents", AgentFileType::KiloAgents),
+            (".kilo/commands", AgentFileType::KiloCommands),
+        ] {
+            let (migrated, skipped) = migrate_file(
+                &DiscoveredFile {
+                    path: path.into(),
+                    file_type,
+                    display_name: path.to_string(),
+                },
+                project_root,
+                &agents_dir,
+                &skills_dir,
+                &commands_dir,
+            )
+            .unwrap();
+            assert_eq!(migrated, 1, "expected one directory entry from {path}");
+            assert_eq!(skipped, 0);
+        }
+
+        assert_eq!(
+            fs::read_to_string(agents_dir.join("rules/style.md")).unwrap(),
+            "Use the shared style."
+        );
+        assert_eq!(
+            fs::read_to_string(skills_dir.join("review/SKILL.md")).unwrap(),
+            "# Review"
+        );
+        assert!(canonical_agents.join("reviewer.md").exists());
+        assert!(commands_dir.join("review.md").exists());
+    }
+
+    #[test]
+    fn test_migrate_commandcode_resources_into_canonical_directories() {
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = temp_dir.path();
+        let agents_dir = project_root.join(".agents");
+        let skills_dir = agents_dir.join("skills");
+        let canonical_agents = agents_dir.join("agents");
+        let commands_dir = agents_dir.join("commands");
+        fs::create_dir_all(&skills_dir).unwrap();
+        fs::create_dir_all(&canonical_agents).unwrap();
+        fs::create_dir_all(&commands_dir).unwrap();
+
+        let agent = project_root.join(".commandcode/agents/reviewer.md");
+        fs::create_dir_all(agent.parent().unwrap()).unwrap();
+        fs::write(&agent, "---\nname: reviewer\n---\nReview safely.").unwrap();
+        let command = project_root.join(".commandcode/commands/review.md");
+        fs::create_dir_all(command.parent().unwrap()).unwrap();
+        fs::write(&command, "Review this change.").unwrap();
+        let skill = project_root.join(".commandcode/skills/review/SKILL.md");
+        fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        fs::write(&skill, "# Review").unwrap();
+        let instructions = project_root.join(".commandcode/AGENTS.md");
+        fs::create_dir_all(instructions.parent().unwrap()).unwrap();
+        fs::write(&instructions, "Command Code-specific instructions.").unwrap();
+
+        let (migrated, skipped) = migrate_file(
+            &DiscoveredFile {
+                path: ".commandcode/AGENTS.md".into(),
+                file_type: AgentFileType::CommandCodeInstructions,
+                display_name: "Command Code fallback instructions".to_string(),
+            },
+            project_root,
+            &agents_dir,
+            &skills_dir,
+            &commands_dir,
+        )
+        .unwrap();
+        assert_eq!((migrated, skipped), (0, 1));
+        assert_eq!(
+            fs::read_to_string(&instructions).unwrap(),
+            "Command Code-specific instructions."
+        );
+
+        for (path, file_type) in [
+            (".commandcode/agents", AgentFileType::CommandCodeAgents),
+            (".commandcode/commands", AgentFileType::CommandCodeCommands),
+            (".commandcode/skills", AgentFileType::CommandCodeSkills),
+        ] {
+            let (migrated, skipped) = migrate_file(
+                &DiscoveredFile {
+                    path: path.into(),
+                    file_type,
+                    display_name: path.to_string(),
+                },
+                project_root,
+                &agents_dir,
+                &skills_dir,
+                &commands_dir,
+            )
+            .unwrap();
+            assert_eq!(migrated, 1, "expected one directory entry from {path}");
+            assert_eq!(skipped, 0);
+        }
+
+        assert!(canonical_agents.join("reviewer.md").exists());
+        assert!(commands_dir.join("review.md").exists());
+        assert!(skills_dir.join("review/SKILL.md").exists());
     }
 
     #[test]
@@ -3032,6 +4313,33 @@ mod tests {
 
         assert_eq!(discovered.len(), 1);
         assert_eq!(discovered[0].file_type, AgentFileType::KiroSteering);
+    }
+
+    #[test]
+    fn test_scan_agent_files_finds_kiro_skills_and_supported_agents() {
+        let temp_dir = TempDir::new().unwrap();
+        let skill = temp_dir.path().join(".kiro/skills/review/SKILL.md");
+        fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        fs::write(&skill, "# Review").unwrap();
+
+        let agents = temp_dir.path().join(".kiro/agents");
+        fs::create_dir_all(&agents).unwrap();
+        fs::write(agents.join("reviewer.md"), "---\nname: reviewer\n---").unwrap();
+        fs::write(agents.join("security.json"), "{}").unwrap();
+        fs::write(agents.join("codex-only.toml"), "name = 'ignored'").unwrap();
+
+        let discovered = scan_agent_files(temp_dir.path()).unwrap();
+
+        assert!(
+            discovered
+                .iter()
+                .any(|file| file.file_type == AgentFileType::KiroSkills)
+        );
+        assert!(
+            discovered
+                .iter()
+                .any(|file| file.file_type == AgentFileType::KiroAgents)
+        );
     }
 
     #[test]
@@ -3904,24 +5212,45 @@ type = "symlink"
     }
 
     #[test]
-    fn test_scan_agent_files_finds_codex_skills() {
+    fn test_scan_agent_files_finds_codex_agents() {
         let temp_dir = TempDir::new().unwrap();
-        let skills_dir = temp_dir
-            .path()
-            .join(".codex")
-            .join("skills")
-            .join("my-skill");
-        fs::create_dir_all(&skills_dir).unwrap();
-        fs::write(skills_dir.join("SKILL.md"), "# Skill").unwrap();
+        let agent_path = temp_dir.path().join(".codex/agents/reviewer.toml");
+        fs::create_dir_all(agent_path.parent().unwrap()).unwrap();
+        fs::write(
+            &agent_path,
+            "name = \"reviewer\"\ndescription = \"Review changes.\"\ndeveloper_instructions = \"Review safely.\"\n",
+        )
+        .unwrap();
+        fs::write(
+            agent_path.parent().unwrap().join("README.md"),
+            "Not an agent.",
+        )
+        .unwrap();
 
         let discovered = scan_agent_files(temp_dir.path()).unwrap();
 
         let entry: Vec<_> = discovered
             .iter()
-            .filter(|f| f.file_type == AgentFileType::CodexSkills)
+            .filter(|f| f.file_type == AgentFileType::CodexAgents)
             .collect();
         assert_eq!(entry.len(), 1);
-        assert_eq!(entry[0].path.to_str().unwrap(), ".codex/skills");
+        assert_eq!(entry[0].path.to_str().unwrap(), ".codex/agents");
+    }
+
+    #[test]
+    fn test_scan_agent_files_ignores_codex_directory_without_toml_agents() {
+        let temp_dir = TempDir::new().unwrap();
+        let codex_agents = temp_dir.path().join(".codex/agents");
+        fs::create_dir_all(&codex_agents).unwrap();
+        fs::write(codex_agents.join("README.md"), "Not an agent.").unwrap();
+
+        let discovered = scan_agent_files(temp_dir.path()).unwrap();
+
+        assert!(
+            discovered
+                .iter()
+                .all(|file| file.file_type != AgentFileType::CodexAgents)
+        );
     }
 
     #[test]
@@ -3943,6 +5272,223 @@ type = "symlink"
             .collect();
         assert_eq!(entry.len(), 1);
         assert_eq!(entry[0].path.to_str().unwrap(), ".gemini/skills");
+    }
+
+    #[test]
+    fn test_scan_agent_files_finds_gemini_agents() {
+        let temp_dir = TempDir::new().unwrap();
+        let agent_path = temp_dir.path().join(".gemini/agents/security-auditor.md");
+        fs::create_dir_all(agent_path.parent().unwrap()).unwrap();
+        fs::write(
+            &agent_path,
+            "---\nname: security-auditor\ndescription: Audit code.\n---\nReview safely.",
+        )
+        .unwrap();
+
+        let discovered = scan_agent_files(temp_dir.path()).unwrap();
+
+        assert!(discovered.iter().any(|file| {
+            file.file_type == AgentFileType::GeminiAgents
+                && file.path == Path::new(".gemini/agents")
+        }));
+    }
+
+    #[test]
+    fn test_migrate_gemini_agents_to_canonical_agents() {
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = temp_dir.path();
+        let agents_dir = project_root.join(".agents");
+        let gemini_agents = project_root.join(".gemini/agents");
+        fs::create_dir_all(&gemini_agents).unwrap();
+        fs::create_dir_all(agents_dir.join("agents")).unwrap();
+        fs::write(
+            gemini_agents.join("security-auditor.md"),
+            "---\nname: security-auditor\n---\nReview safely.",
+        )
+        .unwrap();
+        let discovered = DiscoveredFile {
+            path: PathBuf::from(".gemini/agents"),
+            file_type: AgentFileType::GeminiAgents,
+            display_name: "Gemini subagents".to_string(),
+        };
+
+        let result = migrate_file(
+            &discovered,
+            project_root,
+            &agents_dir,
+            &agents_dir.join("skills"),
+            &agents_dir.join("commands"),
+        )
+        .unwrap();
+
+        assert_eq!(result, (1, 0));
+        assert_eq!(
+            fs::read_to_string(agents_dir.join("agents/security-auditor.md")).unwrap(),
+            "---\nname: security-auditor\n---\nReview safely."
+        );
+    }
+
+    #[test]
+    fn test_migrate_kiro_steering_to_canonical_rules() {
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = temp_dir.path();
+        init(project_root, false, DEFAULT_CONFIG).unwrap();
+        let agents_dir = project_root.join(".agents");
+        let steering_dir = project_root.join(".kiro/steering");
+        fs::create_dir_all(&steering_dir).unwrap();
+        fs::create_dir_all(agents_dir.join("rules")).unwrap();
+        fs::write(
+            steering_dir.join("coding-standards.md"),
+            "Use project conventions.",
+        )
+        .unwrap();
+        let discovered = DiscoveredFile {
+            path: PathBuf::from(".kiro/steering"),
+            file_type: AgentFileType::KiroSteering,
+            display_name: "Kiro steering documents".to_string(),
+        };
+
+        let result = migrate_file(
+            &discovered,
+            project_root,
+            &agents_dir,
+            &agents_dir.join("skills"),
+            &agents_dir.join("commands"),
+        )
+        .unwrap();
+
+        assert_eq!(result, (1, 0));
+        assert_eq!(
+            fs::read_to_string(agents_dir.join("rules/coding-standards.md")).unwrap(),
+            "Use project conventions."
+        );
+        assert!(
+            !agents_dir
+                .join(".kiro/steering/coding-standards.md")
+                .exists()
+        );
+
+        let config_path = agents_dir.join("agentsync.toml");
+        let mut config = Config::load(&config_path).unwrap();
+        config
+            .agents
+            .retain(|name, _| name == "kiro" || name == "root");
+        let linker = Linker::new(config, config_path);
+        let sync = linker.sync(&SyncOptions::default()).unwrap();
+        assert_eq!(sync.errors, 0);
+        assert!(
+            project_root
+                .join(".kiro/steering/coding-standards.md")
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn test_migrate_kiro_skills_and_agents_to_canonical_directories() {
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = temp_dir.path();
+        let agents_dir = project_root.join(".agents");
+        let kiro_skills = project_root.join(".kiro/skills/review");
+        let kiro_agents = project_root.join(".kiro/agents");
+        fs::create_dir_all(&kiro_skills).unwrap();
+        fs::create_dir_all(&kiro_agents).unwrap();
+        fs::create_dir_all(agents_dir.join("skills")).unwrap();
+        fs::create_dir_all(agents_dir.join("agents")).unwrap();
+        fs::write(kiro_skills.join("SKILL.md"), "# Review").unwrap();
+        fs::write(
+            kiro_agents.join("reviewer.md"),
+            "---\nname: reviewer\n---\nReview safely.",
+        )
+        .unwrap();
+        fs::write(kiro_agents.join("security.json"), "{\"name\":\"security\"}").unwrap();
+        fs::write(kiro_agents.join("codex-only.toml"), "name = 'ignored'").unwrap();
+
+        let skills = DiscoveredFile {
+            path: PathBuf::from(".kiro/skills"),
+            file_type: AgentFileType::KiroSkills,
+            display_name: "Kiro skills".to_string(),
+        };
+        let agents = DiscoveredFile {
+            path: PathBuf::from(".kiro/agents"),
+            file_type: AgentFileType::KiroAgents,
+            display_name: "Kiro custom agents".to_string(),
+        };
+
+        assert_eq!(
+            migrate_file(
+                &skills,
+                project_root,
+                &agents_dir,
+                &agents_dir.join("skills"),
+                &agents_dir.join("commands"),
+            )
+            .unwrap(),
+            (1, 0)
+        );
+        assert_eq!(
+            migrate_file(
+                &agents,
+                project_root,
+                &agents_dir,
+                &agents_dir.join("skills"),
+                &agents_dir.join("commands"),
+            )
+            .unwrap(),
+            (2, 0)
+        );
+        assert_eq!(
+            fs::read_to_string(agents_dir.join("skills/review/SKILL.md")).unwrap(),
+            "# Review"
+        );
+        assert_eq!(
+            fs::read_to_string(agents_dir.join("agents/reviewer.md")).unwrap(),
+            "---\nname: reviewer\n---\nReview safely."
+        );
+        assert_eq!(
+            fs::read_to_string(agents_dir.join("agents/security.json")).unwrap(),
+            "{\"name\":\"security\"}"
+        );
+        assert!(!agents_dir.join("agents/codex-only.toml").exists());
+    }
+
+    #[test]
+    fn test_migrate_codex_agents_to_canonical_agents() {
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = temp_dir.path();
+        let agents_dir = project_root.join(".agents");
+        let codex_agents = project_root.join(".codex/agents");
+        fs::create_dir_all(&codex_agents).unwrap();
+        fs::create_dir_all(agents_dir.join("agents")).unwrap();
+        fs::write(
+            codex_agents.join("reviewer.toml"),
+            "name = \"reviewer\"\ndescription = \"Review changes.\"\ndeveloper_instructions = \"Review safely.\"\n",
+        )
+        .unwrap();
+        fs::write(codex_agents.join("README.md"), "Not an agent.").unwrap();
+        let discovered = DiscoveredFile {
+            path: PathBuf::from(".codex/agents"),
+            file_type: AgentFileType::CodexAgents,
+            display_name: "Codex subagents".to_string(),
+        };
+
+        let result = migrate_file(
+            &discovered,
+            project_root,
+            &agents_dir,
+            &agents_dir.join("skills"),
+            &agents_dir.join("commands"),
+        )
+        .unwrap();
+
+        assert_eq!(result, (1, 0));
+        assert_eq!(
+            fs::read_to_string(agents_dir.join("agents/reviewer.toml")).unwrap(),
+            "name = \"reviewer\"\ndescription = \"Review changes.\"\ndeveloper_instructions = \"Review safely.\"\n"
+        );
+        assert!(!agents_dir.join("agents/README.md").exists());
     }
 
     #[test]
@@ -4148,6 +5694,136 @@ type = "symlink"
     }
 
     #[test]
+    fn test_scan_agent_files_finds_claude_agents_and_rules() {
+        let temp_dir = TempDir::new().unwrap();
+        fs::create_dir_all(temp_dir.path().join(".claude/agents")).unwrap();
+        fs::write(
+            temp_dir.path().join(".claude/agents/reviewer.md"),
+            "---\nname: reviewer\n---\nReview changes.",
+        )
+        .unwrap();
+        fs::create_dir_all(temp_dir.path().join(".claude/rules/backend")).unwrap();
+        fs::write(
+            temp_dir.path().join(".claude/rules/backend/style.md"),
+            "Use the project style.",
+        )
+        .unwrap();
+
+        let discovered = scan_agent_files(temp_dir.path()).unwrap();
+
+        assert!(discovered.iter().any(|file| {
+            file.file_type == AgentFileType::ClaudeAgents
+                && file.path == Path::new(".claude/agents")
+        }));
+        assert!(discovered.iter().any(|file| {
+            file.file_type == AgentFileType::ClaudeRules && file.path == Path::new(".claude/rules")
+        }));
+    }
+
+    #[test]
+    fn test_migrate_claude_agents_and_nested_rules_to_canonical_sources() {
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = temp_dir.path();
+        let agents_dir = project_root.join(".agents");
+        let claude_agents = project_root.join(".claude/agents");
+        let claude_rules = project_root.join(".claude/rules");
+        fs::create_dir_all(&claude_agents).unwrap();
+        fs::create_dir_all(claude_rules.join("backend")).unwrap();
+        fs::create_dir_all(agents_dir.join("agents")).unwrap();
+        fs::create_dir_all(agents_dir.join("rules")).unwrap();
+        fs::write(
+            claude_agents.join("reviewer.md"),
+            "---\nname: reviewer\n---\nReview changes.",
+        )
+        .unwrap();
+        fs::write(
+            claude_rules.join("backend/style.md"),
+            "Use the project style.",
+        )
+        .unwrap();
+        let discovered = [
+            DiscoveredFile {
+                path: PathBuf::from(".claude/agents"),
+                file_type: AgentFileType::ClaudeAgents,
+                display_name: "Claude Code subagents".to_string(),
+            },
+            DiscoveredFile {
+                path: PathBuf::from(".claude/rules"),
+                file_type: AgentFileType::ClaudeRules,
+                display_name: "Claude Code rules".to_string(),
+            },
+        ];
+
+        for file in &discovered {
+            migrate_file(
+                file,
+                project_root,
+                &agents_dir,
+                &agents_dir.join("skills"),
+                &agents_dir.join("commands"),
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            fs::read_to_string(agents_dir.join("agents/reviewer.md")).unwrap(),
+            "---\nname: reviewer\n---\nReview changes."
+        );
+        assert_eq!(
+            fs::read_to_string(agents_dir.join("rules/backend/style.md")).unwrap(),
+            "Use the project style."
+        );
+    }
+
+    #[test]
+    fn test_pi_project_system_prompts_are_discovered_and_migrated() {
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = temp_dir.path();
+        let pi_dir = project_root.join(".pi");
+        let agents_dir = project_root.join(".agents");
+        fs::create_dir_all(&pi_dir).unwrap();
+        fs::create_dir_all(agents_dir.join("pi")).unwrap();
+        fs::write(pi_dir.join("SYSTEM.md"), "Replace the default prompt.").unwrap();
+        fs::write(
+            pi_dir.join("APPEND_SYSTEM.md"),
+            "Append project instructions.",
+        )
+        .unwrap();
+
+        let discovered = scan_agent_files(project_root).unwrap();
+        let pi_prompts: Vec<_> = discovered
+            .iter()
+            .filter(|file| {
+                matches!(
+                    file.file_type,
+                    AgentFileType::PiSystemPrompt | AgentFileType::PiAppendSystemPrompt
+                )
+            })
+            .collect();
+        assert_eq!(pi_prompts.len(), 2);
+
+        for file in pi_prompts {
+            migrate_file(
+                file,
+                project_root,
+                &agents_dir,
+                &agents_dir.join("skills"),
+                &agents_dir.join("commands"),
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            fs::read_to_string(agents_dir.join("pi/SYSTEM.md")).unwrap(),
+            "Replace the default prompt."
+        );
+        assert_eq!(
+            fs::read_to_string(agents_dir.join("pi/APPEND_SYSTEM.md")).unwrap(),
+            "Append project instructions."
+        );
+    }
+
+    #[test]
     fn test_migrate_opencode_agents_preserves_existing_entries() {
         let temp_dir = TempDir::new().unwrap();
         let project_root = temp_dir.path();
@@ -4203,7 +5879,8 @@ type = "symlink"
     #[test]
     fn test_wizard_backs_up_opencode_agents_only_with_effective_target() {
         const LEGACY_CONFIG: &str = "[agents.opencode]\nenabled = true\n";
-        let filtered_config = DEFAULT_CONFIG.replace("pattern = \"*\"", "pattern = \"other-*.md\"");
+        let filtered_config =
+            DEFAULT_CONFIG.replace("pattern = \"**/*.md\"", "pattern = \"**/other-*.md\"");
         for (effective_config, should_move) in [
             (LEGACY_CONFIG, false),
             (&filtered_config, false),
@@ -4213,7 +5890,7 @@ type = "symlink"
             let root = temp_dir.path();
             let agents_dir = root.join(".agents");
             let config_path = agents_dir.join("agentsync.toml");
-            let original = root.join(".opencode/agents/review.md");
+            let original = root.join(".opencode/agents/team/review.md");
             fs::create_dir_all(original.parent().unwrap()).unwrap();
             fs::write(&original, "# Review agent").unwrap();
             fs::create_dir_all(agents_dir.join("agents")).unwrap();
@@ -4251,11 +5928,113 @@ type = "symlink"
             assert_eq!(original.exists(), !should_move);
             assert_eq!(
                 agents_dir
-                    .join("backup/.opencode/agents/review.md")
+                    .join("backup/.opencode/agents/team/review.md")
                     .exists(),
                 should_move
             );
             assert_eq!(fs::read_to_string(config_path).unwrap(), effective_config);
+        }
+    }
+
+    #[test]
+    fn wizard_merges_qwen_and_keeps_command_code_fallback() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        let agents_dir = root.join(".agents");
+        let fallback = root.join(".commandcode/AGENTS.md");
+        fs::create_dir_all(fallback.parent().unwrap()).unwrap();
+        fs::write(&fallback, "Manual instructions").unwrap();
+        fs::write(root.join("QWEN.md"), "Qwen instructions").unwrap();
+
+        let files = scan_agent_files(root).unwrap();
+        let (merged, count) = merge_selected_instructions(root, &files).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(merged.as_deref(), Some("Qwen instructions"));
+        let mut renderer = ScriptedWizardRenderer {
+            migrate: true,
+            selected_files: vec![],
+            skills_modes: vec![],
+            backup: true,
+        };
+        perform_wizard_backup(
+            &mut renderer,
+            root,
+            &agents_dir,
+            &files,
+            &[],
+            &BTreeMap::new(),
+            &ManagedFileOutcome::Written,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&fallback).unwrap(),
+            "Manual instructions"
+        );
+        assert!(agents_dir.join("backup/QWEN.md").is_file());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn filtered_migration_copies_local_symlink_content_only_under_matching_name() {
+        let temp_dir = TempDir::new().unwrap();
+        let source = temp_dir.path().join("source");
+        let destination = temp_dir.path().join("destination");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&destination).unwrap();
+        fs::write(source.join("definition.txt"), "Custom agent").unwrap();
+        fs::write(source.join("unrelated.txt"), "Unrelated").unwrap();
+        std::os::unix::fs::symlink(source.join("definition.txt"), source.join("agent.md")).unwrap();
+        let external = temp_dir.path().join("external.txt");
+        fs::write(&external, "External agent").unwrap();
+        std::os::unix::fs::symlink(&external, source.join("intermediate.txt")).unwrap();
+        std::os::unix::fs::symlink(source.join("intermediate.txt"), source.join("external.md"))
+            .unwrap();
+        assert_eq!(
+            copy_entries_to_dest_matching(&source, &destination, "agent", |path| {
+                path.extension().is_some_and(|extension| extension == "md")
+            })
+            .unwrap(),
+            (2, 0)
+        );
+        fs::rename(&source, temp_dir.path().join("backup")).unwrap();
+        assert_eq!(
+            fs::read_to_string(destination.join("agent.md")).unwrap(),
+            "Custom agent"
+        );
+        assert_eq!(
+            fs::read_link(destination.join("external.md")).unwrap(),
+            external.canonicalize().unwrap()
+        );
+        assert_eq!(fs::read_dir(&destination).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn opencode_configs_sync_nested_markdown_leaves() {
+        for config_content in [DEFAULT_CONFIG, include_str!("../.agents/agentsync.toml")] {
+            let temp_dir = TempDir::new().unwrap();
+            let root = temp_dir.path();
+            let source = root.join(".agents/agents");
+            fs::create_dir_all(source.join("team")).unwrap();
+            fs::write(source.join("flat.md"), "Flat agent").unwrap();
+            fs::write(source.join("team/nested.md"), "Nested agent").unwrap();
+            fs::write(source.join("team/ignored.txt"), "Not an agent").unwrap();
+            let config_path = root.join(".agents/agentsync.toml");
+            fs::write(&config_path, config_content).unwrap();
+            let mut config = Config::load(&config_path).unwrap();
+            config.agents.retain(|name, _| name == "opencode");
+            let linker = Linker::new(config, config_path);
+            linker.sync(&SyncOptions::default()).unwrap();
+
+            let dest = root.join(".opencode/agents");
+            assert_eq!(
+                fs::read_to_string(dest.join("flat.md")).unwrap(),
+                "Flat agent"
+            );
+            assert_eq!(
+                fs::read_to_string(dest.join("team/nested.md")).unwrap(),
+                "Nested agent"
+            );
+            assert!(!dest.join("team/ignored.txt").exists());
         }
     }
 
@@ -4292,6 +6071,55 @@ type = "symlink"
             .collect();
         assert_eq!(entry.len(), 1);
         assert_eq!(entry[0].path.to_str().unwrap(), ".cursor/mcp.json");
+    }
+
+    #[test]
+    fn test_scan_agent_files_finds_antigravity_workspace_mcp_config() {
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join(".agents/mcp_config.json");
+        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        fs::write(&config_path, "{}").unwrap();
+
+        let discovered = scan_agent_files(temp_dir.path()).unwrap();
+
+        assert!(discovered.iter().any(|file| {
+            file.file_type == AgentFileType::McpConfig
+                && file.path == Path::new(".agents/mcp_config.json")
+                && file.display_name.contains("Antigravity")
+        }));
+    }
+
+    #[test]
+    fn test_scan_agent_files_finds_qwen_project_resources() {
+        let temp_dir = TempDir::new().unwrap();
+        fs::write(temp_dir.path().join("QWEN.md"), "Instructions").unwrap();
+        for path in [
+            ".qwen/skills/review",
+            ".qwen/commands/review",
+            ".qwen/agents",
+        ] {
+            fs::create_dir_all(temp_dir.path().join(path)).unwrap();
+            fs::write(temp_dir.path().join(path).join("resource.md"), "Resource").unwrap();
+        }
+        let settings_path = temp_dir.path().join(".qwen/settings.json");
+        fs::write(&settings_path, "{}").unwrap();
+
+        let discovered = scan_agent_files(temp_dir.path()).unwrap();
+
+        for (path, file_type) in [
+            ("QWEN.md", AgentFileType::QwenInstructions),
+            (".qwen/skills", AgentFileType::QwenSkills),
+            (".qwen/commands", AgentFileType::QwenCommands),
+            (".qwen/agents", AgentFileType::QwenAgents),
+            (".qwen/settings.json", AgentFileType::McpConfig),
+        ] {
+            assert!(
+                discovered
+                    .iter()
+                    .any(|file| file.path == Path::new(path) && file.file_type == file_type),
+                "expected {path} to be discovered"
+            );
+        }
     }
 
     #[test]
@@ -4445,6 +6273,23 @@ type = "symlink"
         assert_eq!(entry[0].path.to_str().unwrap(), "opencode.json");
     }
 
+    #[test]
+    fn test_scan_agent_files_finds_pi_mcp_config() {
+        let temp_dir = TempDir::new().unwrap();
+        let pi_dir = temp_dir.path().join(".pi");
+        fs::create_dir_all(&pi_dir).unwrap();
+        fs::write(pi_dir.join("mcp.json"), "{}").unwrap();
+
+        let discovered = scan_agent_files(temp_dir.path()).unwrap();
+
+        let entry: Vec<_> = discovered
+            .iter()
+            .filter(|file| file.file_type == AgentFileType::PiMcpConfig)
+            .collect();
+        assert_eq!(entry.len(), 1);
+        assert_eq!(entry[0].path.to_str().unwrap(), ".pi/mcp.json");
+    }
+
     // ==========================================================================
     // UNIVERSAL AGENT ADOPTION — DEFAULT_CONFIG TESTS
     // ==========================================================================
@@ -4457,18 +6302,15 @@ type = "symlink"
         let gemini = &config.agents["gemini"];
         assert!(gemini.enabled);
         assert!(gemini.targets.contains_key("instructions"));
-        assert!(gemini.targets.contains_key("skills"));
         assert!(gemini.targets.contains_key("commands"));
+        assert!(gemini.targets.contains_key("agents"));
         assert!(
             gemini.targets["instructions"]
                 .destination
                 .contains("GEMINI.md")
         );
-        assert!(
-            gemini.targets["skills"]
-                .destination
-                .contains(".gemini/skills")
-        );
+        assert_eq!(gemini.targets["commands"].source, ".agents/commands");
+        assert_eq!(gemini.targets["agents"].destination, ".gemini/agents");
     }
 
     #[test]
@@ -4487,6 +6329,29 @@ type = "symlink"
                 .destination
                 .contains(".opencode/skills")
         );
+    }
+
+    #[test]
+    fn test_default_config_contains_pi_native_targets() {
+        let config: crate::config::Config = toml::from_str(DEFAULT_CONFIG).unwrap();
+
+        let pi = &config.agents["pi"];
+        assert!(pi.enabled);
+        assert_eq!(pi.targets["prompts"].source, "commands");
+        assert_eq!(pi.targets["prompts"].destination, ".pi/prompts");
+        assert_eq!(
+            pi.targets["prompts"].sync_type,
+            crate::config::SyncType::SymlinkContents
+        );
+        assert_eq!(pi.targets["prompts"].pattern.as_deref(), Some("*.md"));
+        assert_eq!(pi.targets["extensions"].source, "extensions");
+        assert_eq!(pi.targets["extensions"].destination, ".pi/extensions");
+        assert_eq!(
+            pi.targets["extensions"].sync_type,
+            crate::config::SyncType::SymlinkContents
+        );
+        assert!(!pi.targets.contains_key("skills"));
+        assert!(!pi.targets.contains_key("agents"));
     }
 
     #[test]
@@ -4686,10 +6551,8 @@ type = "symlink"
             config.agents["claude"].targets["skills"].sync_type,
             SyncType::SymlinkContents
         );
-        assert_eq!(
-            config.agents["codex"].targets["skills"].sync_type,
-            SyncType::Symlink
-        );
+        assert!(!config.agents["codex"].targets.contains_key("skills"));
+        assert!(config.agents["codex"].targets.contains_key("agents"));
         assert_eq!(
             config.agents["claude"].targets["commands"].sync_type,
             SyncType::SymlinkContents
@@ -4736,15 +6599,21 @@ type = "symlink"
                 .any(|target| target.destination == "AGENTS.md")
         );
 
-        assert_eq!(facts.skills.len(), 4);
-        assert!(facts.skills.iter().any(|target| {
-            target.destination == ".gemini/skills" && target.sync_type == SyncType::SymlinkContents
-        }));
+        assert_eq!(facts.skills.len(), 3);
+        assert!(
+            !facts
+                .skills
+                .iter()
+                .any(|target| target.destination == ".gemini/skills")
+        );
         assert!(facts.skills.iter().any(|target| {
             target.destination == ".claude/skills" && target.sync_type == SyncType::Symlink
         }));
+        assert!(facts.skills.iter().any(|target| {
+            target.destination == ".kiro/skills" && target.sync_type == SyncType::Symlink
+        }));
 
-        assert_eq!(facts.commands.len(), 4);
+        assert_eq!(facts.commands.len(), 9);
         assert!(
             facts
                 .commands
@@ -4762,6 +6631,36 @@ type = "symlink"
                 .commands
                 .iter()
                 .any(|target| target.destination == ".opencode/commands")
+        );
+        assert!(
+            facts
+                .commands
+                .iter()
+                .any(|target| target.destination == ".qwen/commands")
+        );
+        assert!(
+            facts
+                .commands
+                .iter()
+                .any(|target| target.destination == ".cursor/commands")
+        );
+        assert!(
+            facts
+                .commands
+                .iter()
+                .any(|target| target.destination == ".github/prompts")
+        );
+        assert!(
+            facts
+                .commands
+                .iter()
+                .any(|target| target.destination == ".kilo/commands")
+        );
+        assert!(
+            facts
+                .commands
+                .iter()
+                .any(|target| { target.destination == ".commandcode/commands" })
         );
     }
 

@@ -18,8 +18,7 @@ marker = "AI Agent Symlinks"
 # MCP (Model Context Protocol) Configuration
 # =============================================================================
 # Define MCP servers once here, and AgentSync will generate the appropriate
-# config files for each AI agent (Claude, Copilot, Codex, Cursor, Gemini, MiniMax Code, VS Code,
-# OpenCode, and Z-Code).
+# config files for each configured native MCP agent.
 #
 # [mcp]
 # enabled = true
@@ -71,6 +70,16 @@ destination = ".claude/commands"
 type = "symlink-contents"
 pattern = "*"
 
+[agents.claude.targets.agents]
+source = "agents"
+destination = ".claude/agents"
+type = "symlink"
+
+[agents.claude.targets.rules]
+source = "rules"
+destination = ".claude/rules"
+type = "symlink"
+
 # -----------------------------------------------------------------------------
 # GitHub Copilot
 # -----------------------------------------------------------------------------
@@ -83,39 +92,71 @@ source = "AGENTS.md"
 destination = ".github/copilot-instructions.md"
 type = "symlink"
 
+[agents.copilot.targets.rules]
+source = "rules"
+destination = ".github/instructions"
+type = "symlink-contents"
+pattern = "*.instructions.md"
+
 [agents.copilot.targets.agents]
-source = "command"
+source = "agents"
 destination = ".github/agents"
 type = "symlink-contents"
-pattern = "*"
+pattern = "*.agent.md"
+
+[agents.copilot.targets.commands]
+source = "commands"
+destination = ".github/prompts"
+type = "symlink-contents"
+pattern = "*.prompt.md"
+
+# -----------------------------------------------------------------------------
+# Cursor
+# -----------------------------------------------------------------------------
+# Cursor reads AGENTS.md and .agents/skills/ natively. Workspace rules, agents,
+# and slash commands use Cursor's project-specific directories.
+[agents.cursor]
+enabled = true
+description = "Cursor - AI code editor and CLI"
+
+[agents.cursor.targets.rules]
+source = "rules"
+destination = ".cursor/rules"
+type = "symlink-contents"
+pattern = "*.mdc"
+
+[agents.cursor.targets.agents]
+source = "agents"
+destination = ".cursor/agents"
+type = "symlink-contents"
+pattern = "*.md"
+
+[agents.cursor.targets.commands]
+source = "command"
+destination = ".cursor/commands"
+type = "symlink-contents"
+pattern = "*.md"
 
 # -----------------------------------------------------------------------------
 # OpenAI Codex CLI
 # -----------------------------------------------------------------------------
+# Codex reads AGENTS.md and .agents/skills/ natively. Project subagents use
+# standalone TOML files in .codex/agents/; MCP servers are registered in config.
 [agents.codex]
 enabled = true
 description = "OpenAI Codex CLI - OpenAI's AI coding agent"
 
-[agents.codex.targets.instructions]
-source = "AGENTS.md"
-destination = ".codex/AGENTS.md"
-type = "symlink"
-
-[agents.codex.targets.skills]
-source = "skills"
-destination = ".codex/skills"
+[agents.codex.targets.agents]
+source = "agents"
+destination = ".codex/agents"
 type = "symlink-contents"
-pattern = "*"
-
-[agents.codex.targets.commands]
-source = "command"
-destination = ".codex/commands"
-type = "symlink-contents"
-pattern = "*"
+pattern = "*.toml"
 
 # -----------------------------------------------------------------------------
 # Google Gemini
 # -----------------------------------------------------------------------------
+# Gemini CLI discovers `.agents/skills/` natively; commands and subagents use
+# project-specific destinations, while MCP servers are registered in settings.
 [agents.gemini]
 enabled = true
 description = "Google Gemini - AI coding assistant"
@@ -125,17 +166,17 @@ source = "AGENTS.md"
 destination = "GEMINI.md"
 type = "symlink"
 
-[agents.gemini.targets.skills]
-source = "skills"
-destination = ".gemini/skills"
-type = "symlink-contents"
-pattern = "*"
-
 [agents.gemini.targets.commands]
-source = "command"
-destination = ".gemini/commands"
+source = ".agents/commands"
+destination = ".gemini/commands/{relative_path}/{file_name}"
+type = "nested-glob"
+pattern = "**/*.toml"
+
+[agents.gemini.targets.agents]
+source = "agents"
+destination = ".gemini/agents"
 type = "symlink-contents"
-pattern = "*"
+pattern = "*.md"
 
 # -----------------------------------------------------------------------------
 # MiniMax Code
@@ -182,33 +223,152 @@ type = "symlink-contents"
 pattern = "*"
 
 [agents.opencode.targets.agents]
-source = "agents"
-destination = ".opencode/agents"
+source = ".agents/agents"
+destination = ".opencode/agents/{relative_path}/{file_name}"
+type = "nested-glob"
+pattern = "**/*.md"
+
+# -----------------------------------------------------------------------------
+# Pi Coding Agent
+# -----------------------------------------------------------------------------
+# Pi reads root AGENTS.md and canonical .agents/skills directly; it has no
+# built-in custom-agent format. Project prompts, system prompts, and extensions
+# use .pi/ paths; system prompt sources are optional under .agents/pi/.
+[agents.pi]
+enabled = true
+description = "Pi Coding Agent - Minimal extensible coding agent"
+
+[agents.pi.targets.prompts]
+source = "command"
+destination = ".pi/prompts"
+type = "symlink-contents"
+pattern = "*.md"
+
+[agents.pi.targets.extensions]
+source = "extensions"
+destination = ".pi/extensions"
 type = "symlink-contents"
 pattern = "*"
 
+[agents.pi.targets.system_prompt]
+source = "pi/SYSTEM.md"
+destination = ".pi/SYSTEM.md"
+type = "symlink"
+
+[agents.pi.targets.append_system_prompt]
+source = "pi/APPEND_SYSTEM.md"
+destination = ".pi/APPEND_SYSTEM.md"
+type = "symlink"
+
 # -----------------------------------------------------------------------------
-# Antigravity - High-performance AI coding CLI
+# Antigravity CLI
 # -----------------------------------------------------------------------------
-# NOTE: Antigravity does not use a project-level AGENTS.md like Codex or Claude.
-# It works primarily with skills (SKILL.md playbooks) in .agent/skills/.
-# No instructions target is configured for Antigravity.
+# Antigravity reads AGENTS.md, .agents/skills/, .agents/rules/, and
+# .agents/agents/ natively. MCP servers use .agents/mcp_config.json.
 # -----------------------------------------------------------------------------
 [agents.antigravity]
 enabled = true
-description = "Antigravity - High-performance AI coding CLI"
+description = "Antigravity CLI - Google's agentic coding assistant"
 
-[agents.antigravity.targets.skills]
+# -----------------------------------------------------------------------------
+# Qwen Code
+# -----------------------------------------------------------------------------
+# Qwen Code reads AGENTS.md and .agents/skills/ natively; commands and subagents use .qwen/ paths.
+# MCP servers are registered in .qwen/settings.json.
+[agents.qwen]
+enabled = true
+description = "Qwen Code - Alibaba's AI coding assistant"
+
+[agents.qwen.targets.commands]
+source = ".agents/command"
+destination = ".qwen/commands/{relative_path}/{file_name}"
+type = "nested-glob"
+pattern = "**/*.md"
+
+[agents.qwen.targets.agents]
+source = "agents"
+destination = ".qwen/agents"
+type = "symlink-contents"
+pattern = "*.md"
+
+# -----------------------------------------------------------------------------
+# Kiro IDE
+# -----------------------------------------------------------------------------
+# Kiro reads AGENTS.md natively and uses .kiro/ paths for workspace resources.
+[agents.kiro]
+enabled = true
+description = "Kiro IDE - AWS's AI-powered development environment"
+
+[agents.kiro.targets.steering]
+source = "rules"
+destination = ".kiro/steering"
+type = "symlink-contents"
+pattern = "*.md"
+
+[agents.kiro.targets.skills]
 source = "skills"
-destination = ".agent/skills"
-type = "symlink-contents"
-pattern = "*"
+destination = ".kiro/skills"
+type = "symlink"
 
-[agents.antigravity.targets.commands]
-source = "command"
-destination = ".agent/commands"
+[agents.kiro.targets.agents]
+source = "agents"
+destination = ".kiro/agents"
 type = "symlink-contents"
-pattern = "*"
+pattern = "*.md"
+
+[agents.kiro.targets.agents_json]
+source = "agents"
+destination = ".kiro/agents"
+type = "symlink-contents"
+pattern = "*.json"
+
+# -----------------------------------------------------------------------------
+# Kilo Code
+# -----------------------------------------------------------------------------
+# Kilo Code reads AGENTS.md and .agents/skills/ natively. The current project
+# config uses .kilo/kilo.json for MCP; legacy .kilocode/rules/ stays auto-loaded.
+[agents.kilocode]
+enabled = true
+description = "Kilo Code - AI coding agent"
+
+[agents.kilocode.targets.rules]
+source = "rules"
+destination = ".kilocode/rules"
+type = "symlink-contents"
+pattern = "*.md"
+
+[agents.kilocode.targets.agents]
+source = "agents"
+destination = ".kilo/agents"
+type = "symlink-contents"
+pattern = "*.md"
+
+[agents.kilocode.targets.commands]
+source = "command"
+destination = ".kilo/commands"
+type = "symlink-contents"
+pattern = "*.md"
+
+# -----------------------------------------------------------------------------
+# Command Code
+# -----------------------------------------------------------------------------
+# Command Code reads AGENTS.md and .agents/skills/ natively. Project agents and
+# slash commands are stored under .commandcode/; project MCP is shared in .mcp.json.
+[agents.commandcode]
+enabled = true
+description = "Command Code - AI coding agent"
+
+[agents.commandcode.targets.agents]
+source = "agents"
+destination = ".commandcode/agents"
+type = "symlink-contents"
+pattern = "*.md"
+
+[agents.commandcode.targets.commands]
+source = ".agents/command"
+destination = ".commandcode/commands/{relative_path}/{file_name}"
+type = "nested-glob"
+pattern = "**/*.md"
 
 # -----------------------------------------------------------------------------
 # Root AGENTS.md

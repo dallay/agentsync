@@ -426,6 +426,36 @@ impl Linker {
         })
     }
 
+    /// Check whether moving the destination directory to backup leaves every
+    /// original leaf reproducible from the corresponding canonical source path.
+    pub(crate) fn nested_glob_covers_directory(
+        &self,
+        target: &TargetConfig,
+        source_dir: &Path,
+        destination: &Path,
+    ) -> Result<bool> {
+        let enumeration = self.enumerate_nested_glob(target, &SyncOptions::default())?;
+        if !matches!(enumeration.discovery, NestedGlobDiscoveryStatus::Complete) {
+            return Ok(false);
+        }
+        let covered: std::collections::BTreeSet<_> = enumeration
+            .entries
+            .into_iter()
+            .filter_map(|entry| {
+                let relative = entry.source.strip_prefix(source_dir).ok()?;
+                let expected = destination.join(relative);
+                (entry.dest.ok()? == expected).then_some(expected)
+            })
+            .collect();
+        for entry in walkdir::WalkDir::new(destination).min_depth(1) {
+            let entry = entry?;
+            if !entry.file_type().is_dir() && !covered.contains(entry.path()) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Resolve every module-map mapping destination, preserving mapping order.
     pub(super) fn enumerate_module_map(
         &self,

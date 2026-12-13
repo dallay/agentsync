@@ -117,12 +117,12 @@ See <BaseLink href="/reference/cli/">CLI Reference</BaseLink> for details.
 
 #### Existing Projects with Agent Files
 
-If you already have agent configuration files (like `CLAUDE.md`, `.cursor/`, or `.github/copilot-instructions.md`), use the interactive wizard:
+If you already have agent configuration files (like `CLAUDE.md`, `.cursor/rules/`, `.cursor/agents/`, `.cursor/commands/`, or `.github/copilot-instructions.md`), use the interactive wizard:
 
 <CommandTabs command="init --wizard" />
 
 The wizard will:
-1. **Scan** your project for existing agent-related files — instruction files (CLAUDE.md, AGENTS.md, GEMINI.md, .windsurfrules, AMPCODE.md, etc.), skill directories (.claude/skills/, .cursor/skills/, .codex/skills/, and more), command directories (.claude/commands/, .gemini/commands/, .opencode/command/), and MCP configurations
+1. **Scan** your project for existing agent-related files — instruction files (CLAUDE.md, AGENTS.md, GEMINI.md, `.commandcode/AGENTS.md`, .windsurfrules, AMPCODE.md, etc.), agent-specific skill directories (`.claude/skills/`, `.cursor/skills/`, `.commandcode/skills/`, and more), Cursor `.mdc` rules, Markdown agents and legacy commands, other command directories (`.claude/commands/`, `.gemini/commands/*.toml`, `.opencode/command/`, `.commandcode/commands/`), Codex TOML agents (`.codex/agents/*.toml`), Gemini subagents (`.gemini/agents/*.md`), Command Code agents (`.commandcode/agents/*.md`), and MCP configurations including `.agents/mcp_config.json` and `.mcp.json`
 2. **Let you select** which files to migrate to `.agents/`
 3. **Migrate skills** from any detected agent into `.agents/skills/` (with collision detection — duplicates are skipped with a warning)
 4. **Migrate commands** into `.agents/commands/` as the canonical location
@@ -132,9 +132,21 @@ The wizard will:
 
 This makes it easy to transition from manual file management to AgentSync — even if you already have skills, commands, or configs spread across multiple agent directories!
 
+Codex discovers `AGENTS.md` and `.agents/skills/` directly. AgentSync syncs custom agent TOML files from `.agents/agents/` to `.codex/agents/`; see the <BaseLink href="/reference/configuration/">Codex configuration reference</BaseLink> for formats and MCP scope.
+
+Antigravity CLI reads project `AGENTS.md`, `.agents/skills/`, `.agents/rules/`, and `.agents/agents/` natively. AgentSync generates workspace MCP servers in `.agents/mcp_config.json` and leaves the global Gemini MCP config untouched; see the <BaseLink href="/reference/configuration/">Antigravity configuration reference</BaseLink> for discovery details.
+
+Cursor reads `AGENTS.md` and `.agents/skills/` natively. AgentSync syncs `.agents/rules/*.mdc` and Markdown agents to `.cursor/rules/` and `.cursor/agents/`; existing `.cursor/commands/*.md` files are supported as a legacy workflow, while Cursor recommends skills for reusable prompts. Project MCP servers use `.cursor/mcp.json`. See the <BaseLink href="/reference/configuration/">Cursor configuration reference</BaseLink> for official paths and formats.
+
+GitHub Copilot in VS Code reads `AGENTS.md` and `.agents/skills/` natively. AgentSync syncs targeted instructions, custom agents, and prompt files to `.github/instructions/*.instructions.md`, `.github/agents/*.agent.md`, and `.github/prompts/*.prompt.md`. See the <BaseLink href="/reference/configuration/">VS Code and Copilot configuration reference</BaseLink> for required suffixes and formats.
+
+Kilo Code reads `AGENTS.md` and `.agents/skills/` natively. AgentSync syncs Markdown agents and commands to `.kilo/agents/` and `.kilo/commands/`, legacy-compatible rules to `.kilocode/rules/`, and project MCP to an existing `kilo.json`/`kilo.jsonc` or `.kilo/kilo.json`; see the <BaseLink href="/reference/configuration/">Kilo Code configuration reference</BaseLink> for official paths and formats.
+
+Command Code reads project `AGENTS.md` and discovers `.agents/skills/` natively. AgentSync maps Markdown subagents to `.commandcode/agents/` and nested slash commands to `.commandcode/commands/`, and uses the project `.mcp.json` shared with Claude Code; see the <BaseLink href="/reference/configuration/">Command Code configuration reference</BaseLink> for official paths and scope.
+
 ### 2. Configure your Agents
 
-Edit `.agents/agentsync.toml` to define which assistants you use. By default, it includes configurations for Claude Code, GitHub Copilot, Cursor, Codex CLI, Gemini CLI, OpenCode, and a root AGENTS.md target.
+Edit `.agents/agentsync.toml` to define which assistants you use. By default, it includes configurations for Claude Code, GitHub Copilot, Cursor, Codex CLI, Gemini CLI, Antigravity CLI, OpenCode, Pi, and a root AGENTS.md target.
 
 ```toml
 [agents.claude]

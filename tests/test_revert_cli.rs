@@ -1679,3 +1679,38 @@ fn test_revert_restores_claude_desktop_global_config_exactly() {
     );
     assert_eq!(fs::read_to_string(&global_path).unwrap(), original);
 }
+
+#[test]
+#[cfg(unix)]
+fn test_revert_removes_recorded_kilo_config_after_root_config_appears() {
+    let temp_dir = TempDir::new().unwrap();
+    let project = temp_dir.path().join("project");
+    fs::create_dir_all(project.join(".agents")).unwrap();
+    fs::write(
+        project.join(".agents/agentsync.toml"),
+        "[mcp]\nenabled = true\n[mcp_servers.managed]\ncommand = 'managed-server'\n[agents.kilocode]\n",
+    )
+    .unwrap();
+
+    let apply = run_agentsync(&project, &["apply"]);
+    assert!(
+        apply.status.success(),
+        "{}",
+        String::from_utf8_lossy(&apply.stderr)
+    );
+    let generated = project.join(".kilo/kilo.json");
+    assert!(generated.is_file());
+    let root_config = project.join("kilo.json");
+    let original = r#"{"theme":"dark"}"#;
+    fs::write(&root_config, original).unwrap();
+
+    let revert = run_agentsync(&project, &["revert"]);
+    assert!(
+        revert.status.success(),
+        "{}",
+        String::from_utf8_lossy(&revert.stderr)
+    );
+    assert!(!generated.exists());
+    assert!(!ownership_manifest(&project).exists());
+    assert_eq!(fs::read_to_string(root_config).unwrap(), original);
+}

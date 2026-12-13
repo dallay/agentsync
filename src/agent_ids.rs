@@ -36,13 +36,19 @@ where
 pub fn canonical_mcp_agent_id(id: &str) -> Option<&'static str> {
     with_lowercase(id, |lower| match lower {
         "claude" | "claude-code" | "claude_code" => Some("claude"),
+        "commandcode" | "command-code" | "command_code" => Some("commandcode"),
         "claude-desktop" | "claude_desktop" | "claudedesktop" => Some("claude-desktop"),
         "copilot" | "github-copilot" | "github_copilot" => Some("copilot"),
         "codex" | "codex-cli" | "codex_cli" => Some("codex"),
         "gemini" | "gemini-cli" | "gemini_cli" => Some("gemini"),
+        "antigravity" | "antigravity-cli" | "antigravity_cli" | "agy" => Some("antigravity"),
+        "qwen" | "qwen-code" | "qwen_code" => Some("qwen"),
+        "kiro" | "kiro-ide" | "kiro_ide" => Some("kiro"),
+        "kilocode" | "kilo-code" | "kilo_code" | "kilo" => Some("kilocode"),
         "vscode" | "vs-code" | "vs_code" => Some("vscode"),
         "cursor" => Some("cursor"),
         "opencode" | "open-code" | "open_code" => Some("opencode"),
+        "pi" | "pi-coding" | "pi_coding" | "pi-coding-agent" | "pi_coding_agent" => Some("pi"),
         "junie" => Some("junie"),
         "zcode" | "z-code" | "z_code" => Some("zcode"),
         "minimax" | "minimax-code" | "minimax_code" | "minimaxcode" => Some("minimax"),
@@ -71,6 +77,7 @@ pub fn canonical_configurable_agent_id(id: &str) -> Option<&'static str> {
         "junie" => Some("junie"),
         "augment" | "augmentcode" | "augment-code" | "augment_code" => Some("augment"),
         "kilocode" | "kilo-code" | "kilo_code" | "kilo" => Some("kilocode"),
+        "commandcode" | "command-code" | "command_code" => Some("commandcode"),
         "goose" => Some("goose"),
         "qwen" | "qwen-code" | "qwen_code" => Some("qwen"),
         "roo" | "roocode" | "roo-code" | "roo_code" => Some("roo"),
@@ -107,9 +114,12 @@ pub fn agent_convention_filename(agent_name: &str) -> Option<&'static str> {
         "copilot" => Some(".github/copilot-instructions.md"),
         "codex" => Some("AGENTS.md"),
         "gemini" => Some("GEMINI.md"),
+        "qwen" => Some("QWEN.md"),
+        "kilocode" => Some("AGENTS.md"),
+        "commandcode" => Some("AGENTS.md"),
         "cursor" => Some(".cursor/rules/agentsync.mdc"),
         "windsurf" => Some(".windsurfrules"),
-        "opencode" | "zcode" | "minimax" => Some("AGENTS.md"),
+        "opencode" | "zcode" | "minimax" | "pi" => Some("AGENTS.md"),
         "crush" => Some("CRUSH.md"),
         "warp" => Some("WARP.md"),
         "amp" => Some("AMPCODE.md"),
@@ -124,20 +134,55 @@ pub fn agent_convention_filename(agent_name: &str) -> Option<&'static str> {
 pub fn known_ignore_patterns(agent_name: &str) -> &'static [&'static str] {
     // Check native MCP agents first
     //
-    // Skills paths omit the trailing slash: agent targets symlink the whole
-    // skills directory, and git only applies a trailing-slash pattern to real
-    // directories, never to symlinks.
+    // Full-directory symlinks omit the trailing slash; Git applies trailing-
+    // slash patterns only to real directories, never to symlinks.
     if let Some(canonical) = canonical_mcp_agent_id(agent_name) {
         return match canonical {
-            "claude" => &[".mcp.json", ".claude/commands/", ".claude/skills"],
+            "claude" => &[
+                ".mcp.json",
+                ".claude/agents",
+                ".claude/commands/",
+                ".claude/rules",
+                ".claude/skills",
+            ],
             "claude-desktop" => &[],
-            "copilot" => &[".vscode/mcp.json"],
-            "codex" => &[".codex/config.toml"],
+            "copilot" => &[
+                ".github/agents/",
+                ".github/copilot-instructions.md",
+                ".github/instructions/",
+                ".github/prompts/",
+                ".vscode/mcp.json",
+            ],
+            "codex" => &[".codex/agents/", ".codex/config.toml"],
+            "antigravity" => &[".agents/mcp_config.json", ".agent/rules/", ".agent/skills"],
+            "qwen" => &[".qwen/agents/", ".qwen/commands/", ".qwen/settings.json"],
+            "kiro" => &[
+                ".kiro/agents/",
+                ".kiro/settings/mcp.json",
+                ".kiro/skills",
+                ".kiro/steering/",
+            ],
+            "kilocode" => &[
+                ".kilo/agents/",
+                ".kilo/commands/",
+                ".kilo/kilo.json",
+                ".kilo/kilo.jsonc",
+                ".kilocode/agents/",
+                ".kilocode/mcp.json",
+                ".kilocode/rules/",
+                "/kilo.json",
+                "/kilo.jsonc",
+            ],
+            "commandcode" => &[
+                ".commandcode/agents/",
+                ".commandcode/commands/",
+                ".mcp.json",
+            ],
             "gemini" => &[
                 "GEMINI.md",
+                ".gemini/agents/",
                 ".gemini/settings.json",
                 ".gemini/commands/",
-                ".gemini/skills",
             ],
             "opencode" => &[
                 "opencode.json",
@@ -146,10 +191,23 @@ pub fn known_ignore_patterns(agent_name: &str) -> &'static [&'static str] {
                 ".opencode/skills",
                 ".opencode/agents",
             ],
+            "pi" => &[
+                ".pi/APPEND_SYSTEM.md",
+                ".pi/SYSTEM.md",
+                ".pi/extensions",
+                ".pi/mcp.json",
+                ".pi/prompts",
+            ],
             "junie" => &[".junie/"],
             "zcode" => &[".zcode/config.json", ".zcode/commands/"],
             "minimax" => &[".mcp.json"],
-            "cursor" => &[".cursor/mcp.json", ".cursor/skills"],
+            "cursor" => &[
+                ".cursor/agents/",
+                ".cursor/commands/",
+                ".cursor/mcp.json",
+                ".cursor/rules/",
+                ".cursor/skills",
+            ],
             "vscode" => &[".vscode/mcp.json"],
             _ => &[],
         };
@@ -171,12 +229,10 @@ pub fn known_ignore_patterns(agent_name: &str) -> &'static [&'static str] {
         Some("augment") => &[".augment/rules/"],
         Some("kilocode") => &[".kilocode/mcp.json"],
         Some("goose") => &[".goosehints"],
-        Some("qwen") => &[".qwen/settings.json"],
         Some("roo") => &[".roo/mcp.json", ".roo/rules/", ".roo/skills"],
         Some("zed") => &[".zed/settings.json"],
         Some("trae") => &[".trae/rules/"],
         Some("warp") => &["WARP.md"],
-        Some("kiro") => &[".kiro/steering/", ".kiro/settings/mcp.json"],
         Some("firebender") => &["firebender.json"],
         Some("factory") => &[".factory/mcp.json", ".factory/skills"],
         Some("vibe") => &[".vibe/config.toml", ".vibe/skills"],
@@ -275,6 +331,57 @@ mod tests {
             known_ignore_patterns("vs-code")
         );
         assert!(known_ignore_patterns("junie").contains(&".junie/"));
+        assert!(known_ignore_patterns("claude").contains(&".claude/agents"));
+        assert!(known_ignore_patterns("claude").contains(&".claude/rules"));
+    }
+
+    #[test]
+    fn test_cursor_known_ignore_patterns_cover_project_resources() {
+        let patterns = known_ignore_patterns("cursor");
+        assert!(patterns.contains(&".cursor/agents/"));
+        assert!(patterns.contains(&".cursor/commands/"));
+        assert!(patterns.contains(&".cursor/mcp.json"));
+        assert!(patterns.contains(&".cursor/rules/"));
+    }
+
+    #[test]
+    fn test_copilot_known_ignore_patterns_cover_project_resources() {
+        let patterns = known_ignore_patterns("copilot");
+        assert!(patterns.contains(&".github/agents/"));
+        assert!(patterns.contains(&".github/copilot-instructions.md"));
+        assert!(patterns.contains(&".github/instructions/"));
+        assert!(patterns.contains(&".github/prompts/"));
+        assert!(patterns.contains(&".vscode/mcp.json"));
+    }
+
+    #[test]
+    fn test_kilocode_is_a_native_mcp_agent_with_project_ignore_patterns() {
+        assert_eq!(canonical_mcp_agent_id("kilo-code"), Some("kilocode"));
+        assert_eq!(agent_convention_filename("kilocode"), Some("AGENTS.md"));
+        let patterns = known_ignore_patterns("kilocode");
+        assert!(patterns.contains(&".kilo/agents/"));
+        assert!(patterns.contains(&".kilo/commands/"));
+        assert!(patterns.contains(&".kilo/kilo.json"));
+        assert!(patterns.contains(&".kilo/kilo.jsonc"));
+        assert!(patterns.contains(&".kilocode/rules/"));
+        assert!(patterns.contains(&"/kilo.json"));
+        assert!(patterns.contains(&"/kilo.jsonc"));
+        assert_eq!(known_ignore_patterns("kilo-code"), patterns);
+    }
+
+    #[test]
+    fn test_commandcode_is_a_native_mcp_agent_with_project_ignore_patterns() {
+        assert_eq!(canonical_mcp_agent_id("command-code"), Some("commandcode"));
+        assert_eq!(
+            canonical_configurable_agent_id("command-code"),
+            Some("commandcode")
+        );
+        assert_eq!(agent_convention_filename("commandcode"), Some("AGENTS.md"));
+        let patterns = known_ignore_patterns("commandcode");
+        assert!(patterns.contains(&".commandcode/agents/"));
+        assert!(patterns.contains(&".commandcode/commands/"));
+        assert!(patterns.contains(&".mcp.json"));
+        assert_eq!(known_ignore_patterns("command-code"), patterns);
     }
 
     #[test]
@@ -362,6 +469,23 @@ mod tests {
         assert_eq!(canonical_configurable_agent_id("grok"), Some("grok"));
         assert_eq!(canonical_configurable_agent_id("junie"), Some("junie"));
         assert_eq!(canonical_configurable_agent_id("unknown-xyz"), None);
+    }
+
+    #[test]
+    fn test_pi_is_a_native_mcp_agent_with_project_ignore_patterns() {
+        assert_eq!(canonical_mcp_agent_id("pi"), Some("pi"));
+        assert_eq!(canonical_mcp_agent_id("pi-coding-agent"), Some("pi"));
+        assert_eq!(agent_convention_filename("pi"), Some("AGENTS.md"));
+        assert_eq!(
+            known_ignore_patterns("pi"),
+            &[
+                ".pi/APPEND_SYSTEM.md",
+                ".pi/SYSTEM.md",
+                ".pi/extensions",
+                ".pi/mcp.json",
+                ".pi/prompts",
+            ]
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -475,6 +599,9 @@ mod tests {
         let patterns = known_ignore_patterns("kiro");
         assert!(patterns.contains(&".kiro/steering/"));
         assert!(patterns.contains(&".kiro/settings/mcp.json"));
+        assert!(patterns.contains(&".kiro/agents/"));
+        assert!(patterns.contains(&".kiro/skills"));
+        assert_eq!(known_ignore_patterns("kiro-ide"), patterns);
     }
 
     #[test]
