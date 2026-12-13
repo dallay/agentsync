@@ -2401,7 +2401,7 @@ fn copy_entries_to_dest(
     dest_dir: &Path,
     entry_kind: &str,
 ) -> Result<(usize, usize)> {
-    copy_entries_to_dest_impl(src_path, dest_dir, entry_kind, None)
+    copy_entries_to_dest_impl(src_path, dest_dir, entry_kind, None, false)
 }
 
 fn copy_toml_entries_to_dest(
@@ -2421,7 +2421,16 @@ fn copy_entries_to_dest_matching(
     entry_kind: &str,
     matches: impl Fn(&Path) -> bool,
 ) -> Result<(usize, usize)> {
-    copy_entries_to_dest_impl(src_path, dest_dir, entry_kind, Some(&matches))
+    copy_entries_to_dest_impl(src_path, dest_dir, entry_kind, Some(&matches), false)
+}
+
+fn copy_entries_to_dest_matching_with_referents(
+    src_path: &Path,
+    dest_dir: &Path,
+    entry_kind: &str,
+    matches: impl Fn(&Path) -> bool,
+) -> Result<(usize, usize)> {
+    copy_entries_to_dest_impl(src_path, dest_dir, entry_kind, Some(&matches), true)
 }
 
 fn copy_entries_to_dest_impl(
@@ -2429,6 +2438,7 @@ fn copy_entries_to_dest_impl(
     dest_dir: &Path,
     entry_kind: &str,
     filter: Option<&dyn Fn(&Path) -> bool>,
+    copy_filtered_referents: bool,
 ) -> Result<(usize, usize)> {
     use colored::Colorize;
     let mut migrated = 0;
@@ -2484,7 +2494,7 @@ fn copy_entries_to_dest_impl(
             skipped += 1;
         } else {
             if let Some(referent) = filtered_referent {
-                if referent.starts_with(&source_root) {
+                if copy_filtered_referents || referent.starts_with(&source_root) {
                     // Copy under the matching name so filtering and backup cannot break it.
                     fs::copy(referent, &dest)?;
                 } else {
@@ -2646,7 +2656,7 @@ fn migrate_file(
             },
         ),
 
-        AgentFileType::KiroWorkflows => copy_entries_to_dest_matching(
+        AgentFileType::KiroWorkflows => copy_entries_to_dest_matching_with_referents(
             &src_path,
             &agents_dir.join("workflows"),
             "Kiro workflow",
@@ -3238,6 +3248,18 @@ pub fn init_wizard(project_root: &Path, force: bool, template_path: Option<&Path
         }
     }
 
+    let mut renderer = DialoguerInitWizardRenderer;
+    init_wizard_with_renderer(project_root, force, template_path, &mut renderer)
+}
+
+fn init_wizard_with_renderer(
+    project_root: &Path,
+    force: bool,
+    template_path: Option<&Path>,
+    renderer: &mut impl InitWizardRenderer,
+) -> Result<()> {
+    use colored::Colorize;
+
     // Resolve template content once for all code paths
     let (resolved_content, resolved_source) = resolve_config_template(template_path)?;
     if let Some(notice) = resolved_source.notice() {
@@ -3267,8 +3289,7 @@ pub fn init_wizard(project_root: &Path, force: bool, template_path: Option<&Path
 
     println!();
 
-    let mut renderer = DialoguerInitWizardRenderer;
-    let Some(files_to_migrate) = select_wizard_files(&mut renderer, &discovered_files)? else {
+    let Some(files_to_migrate) = select_wizard_files(renderer, &discovered_files)? else {
         println!(
             "{}",
             "  Skipping migration. Creating standard configuration...".dimmed()
@@ -3298,14 +3319,14 @@ pub fn init_wizard(project_root: &Path, force: bool, template_path: Option<&Path
 
     create_directory_if_missing(&agents_dir.join("agents"))?;
     create_directory_if_missing(&agents_dir.join("rules"))?;
+    create_directory_if_missing(&agents_dir.join("workflows"))?;
     create_directory_if_missing(&agents_dir.join("pi"))?;
     create_directory_if_missing(&agents_dir.join("extensions"))?;
 
     let config_path = agents_dir.join("agentsync.toml");
     let can_write_config = force || !config_path.exists();
     let skills_choices = build_skills_wizard_choices(project_root, &skills_dir, &files_to_migrate);
-    let skills_modes =
-        select_wizard_skills_modes(&mut renderer, &skills_choices, can_write_config)?;
+    let skills_modes = select_wizard_skills_modes(renderer, &skills_choices, can_write_config)?;
 
     let rendered_config = build_default_config_with_skills_modes(&resolved_content, &skills_modes);
     let layout_facts = build_wizard_layout_facts(&rendered_config)?;
@@ -3348,7 +3369,7 @@ pub fn init_wizard(project_root: &Path, force: bool, template_path: Option<&Path
     )?;
     // Back up original files
     let backup_outcome = perform_wizard_backup(
-        &mut renderer,
+        renderer,
         project_root,
         &agents_dir,
         &files_to_migrate,
@@ -3450,6 +3471,32 @@ mod tests {
         let agents_dir = temp_dir.path().join(".agents");
         assert!(agents_dir.exists());
         assert!(agents_dir.is_dir());
+    }
+
+    #[test]
+    fn test_wizard_migrates_workflow_without_plain_init() {
+        let temp_dir = TempDir::new().unwrap();
+        let source = temp_dir.path().join(".kiro/workflows");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("review.workflow.json"), "{\"name\":\"review\"}").unwrap();
+        let mut renderer = ScriptedWizardRenderer {
+            migrate: true,
+            selected_files: vec![0],
+            skills_modes: vec![],
+            backup: false,
+        };
+
+        init_wizard_with_renderer(temp_dir.path(), false, None, &mut renderer).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(
+                temp_dir
+                    .path()
+                    .join(".agents/workflows/review.workflow.json")
+            )
+            .unwrap(),
+            "{\"name\":\"review\"}"
+        );
     }
 
     #[test]
@@ -5601,6 +5648,74 @@ type = "symlink"
             );
         }
         assert!(!agents_dir.join("workflows/unrelated.json").exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_kiro_workflow_referent_survives_backup_of_steering_directory() {
+        use std::os::unix::fs as unix_fs;
+
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = temp_dir.path();
+        let agents_dir = project_root.join(".agents");
+        fs::create_dir_all(agents_dir.join("rules")).unwrap();
+        fs::create_dir_all(agents_dir.join("workflows")).unwrap();
+
+        let steering_dir = project_root.join(".kiro/steering");
+        let workflows_dir = project_root.join(".kiro/workflows");
+        fs::create_dir_all(&steering_dir).unwrap();
+        fs::create_dir_all(&workflows_dir).unwrap();
+        fs::write(steering_dir.join("review.workflow.yaml"), "name: review").unwrap();
+        unix_fs::symlink(
+            "../steering/review.workflow.yaml",
+            workflows_dir.join("review.workflow.yaml"),
+        )
+        .unwrap();
+
+        let files = [
+            DiscoveredFile {
+                path: ".kiro/steering".into(),
+                file_type: AgentFileType::KiroSteering,
+                display_name: "Kiro steering".into(),
+            },
+            DiscoveredFile {
+                path: ".kiro/workflows".into(),
+                file_type: AgentFileType::KiroWorkflows,
+                display_name: "Kiro workflows".into(),
+            },
+        ];
+        for file in &files {
+            migrate_file(
+                file,
+                project_root,
+                &agents_dir,
+                &agents_dir.join("skills"),
+                &agents_dir.join("commands"),
+            )
+            .unwrap();
+        }
+
+        let mut renderer = ScriptedWizardRenderer {
+            migrate: true,
+            selected_files: vec![],
+            skills_modes: vec![],
+            backup: true,
+        };
+        perform_wizard_backup(
+            &mut renderer,
+            project_root,
+            &agents_dir,
+            &files,
+            &[],
+            &BTreeMap::new(),
+            &ManagedFileOutcome::Written,
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(agents_dir.join("workflows/review.workflow.yaml")).unwrap(),
+            "name: review"
+        );
     }
 
     #[test]

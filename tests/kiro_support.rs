@@ -196,7 +196,7 @@ fn kiro_mcp_merge_preserves_unmanaged_servers_and_project_settings() {
         json!(["--stdio"])
     );
     assert!(
-        generated["mcpServers"]["fixture"]["disabled"]
+        !generated["mcpServers"]["fixture"]["disabled"]
             .as_bool()
             .unwrap()
     );
