@@ -16,9 +16,53 @@ context files are not. Pi also supports `.pi/skills/`, but its official discover
 [official skills](https://docs.pi.dev/latest/skills) and
 [project-trust](https://docs.pi.dev/latest/security) documentation.
 
+Gemini CLI also discovers `.agents/skills/` natively (as well as `.gemini/skills/`), with the
+`.agents/skills/` alias taking precedence within the same scope. AgentSync relies on that native
+alias instead of creating a duplicate Gemini skills target. See Gemini CLI's official
+[skills documentation](https://geminicli.com/docs/cli/skills).
+
+Codex CLI also discovers project skills directly from `.agents/skills/`; AgentSync does not create
+a separate `.codex/skills/` target. See OpenAI's official
+[skills documentation](https://developers.openai.com/codex/build-skills).
+
+Antigravity CLI also reads project skills directly from `.agents/skills/`, with legacy
+`.agent/skills/` support retained by Antigravity. It automatically converts skills into TUI slash
+commands; AgentSync does not create a separate skills or commands target. Antigravity additionally
+loads user skills from `~/.gemini/antigravity-cli/skills/` and `~/.gemini/skills/`, which this
+project-level configuration does not modify. See Google's official
+[Antigravity skills documentation](https://antigravity.google/docs/skills).
+
+Qwen Code also discovers project skills directly from `.agents/skills/`, so AgentSync does not
+create a duplicate skills target. Qwen additionally supports `.qwen/skills/`; a same-named skill
+there takes precedence over the one in `.agents/skills/`. See Qwen Code's official
+[skills documentation](https://github.com/QwenLM/qwen-code/blob/main/docs/users/features/skills.md).
+
+Cursor discovers project skills from both `.agents/skills/` and `.cursor/skills/`. AgentSync keeps
+`.agents/skills/` as the canonical location and does not create a duplicate Cursor skills target.
+See Cursor's official [Agent Skills documentation](https://cursor.com/docs/skills).
+
+VS Code's Copilot harness also discovers project skills from `.agents/skills/`, so AgentSync does
+not create a second `.github/skills/` target. See Microsoft's official
+[Agent Skills documentation](https://code.visualstudio.com/docs/agent-customization/agent-skills).
+
+Kilo Code loads `.agents/skills/` as an Agent Skills compatibility directory, so AgentSync keeps
+that canonical source and does not create a duplicate `.kilo/skills/` target. See Kilo Code's
+official [skills documentation](https://kilo.ai/docs/customize/skills).
+
+Command Code discovers project skills from both `.agents/skills/` and `.commandcode/skills/`.
+AgentSync keeps `.agents/skills/` canonical and creates no duplicate target; when names collide,
+`.commandcode/skills/` takes precedence. See Command Code's official
+[skills documentation](https://commandcode.ai/docs/skills).
+
+Kiro IDE uses `.kiro/skills/<name>/SKILL.md` for workspace skills and `~/.kiro/skills/` for global
+skills; workspace skills take precedence. AgentSync links `.agents/skills/` to `.kiro/skills/` so
+the IDE can use the canonical skill source. Kiro CLI 3.7.1+ also discovers `.agents/skills/` and
+prefers `.kiro/skills/` for same-named skills within the workspace. Kiro skills also appear as slash
+commands. See Kiro's official [skills documentation](https://kiro.dev/docs/skills).
+
 ## Adopting existing skills (wizard migration)
 
-If you already have skills in agent-specific directories (`.claude/skills/`, `.cursor/skills/`, `.codex/skills/`, `.gemini/skills/`, `.opencode/skills/`, `.roo/skills/`, `.factory/skills/`, `.vibe/skills/`, or `.agent/skills/`), the init wizard will detect and offer to migrate them:
+If you already have skills in agent-specific directories (`.claude/skills/`, `.cursor/skills/`, `.gemini/skills/`, `.opencode/skills/`, `.roo/skills/`, `.factory/skills/`, `.vibe/skills/`, `.agent/skills/`, `.kiro/skills/`, `.kilo/skills/`, or `.commandcode/skills/`), the init wizard will detect and offer to migrate them:
 
 <CommandTabs command="init --wizard" />
 
@@ -28,7 +72,7 @@ The wizard:
 - **Handles collisions** — if a skill with the same name already exists, it's skipped with a warning
 - **Preserves originals** — optionally backs up source directories
 
-After migration, configure a skills target in `agentsync.toml` so `apply` syncs skills back to each agent:
+After migration, configure a skills target in `agentsync.toml` for agents that need an agent-specific path. Gemini CLI, Codex CLI, Antigravity CLI, Qwen Code, Kilo Code, and Command Code discover `.agents/skills/` directly; Kiro IDE uses the configured `.kiro/skills/` link, while Kiro CLI 3.7.1+ also discovers `.agents/skills/`:
 
 ```toml
 [agents.claude.targets.skills]

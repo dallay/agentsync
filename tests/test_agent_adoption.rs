@@ -179,7 +179,11 @@ fn test_adoption_gemini_with_skills_and_commands() -> Result<()> {
         ".gemini/skills/code-review/SKILL.md",
         "---\nname: code-review\nversion: 1.0.0\n---\n# Code review skill",
     );
-    create_file(root, ".gemini/commands/analyze.md", "# Analyze command");
+    create_file(
+        root,
+        ".gemini/commands/analyze.toml",
+        "description = \"Analyze code\"\nprompt = \"Analyze the code.\"\n",
+    );
 
     // 2. Init
     agentsync::init::init(root, false, agentsync::init::DEFAULT_CONFIG)?;
@@ -195,8 +199,8 @@ fn test_adoption_gemini_with_skills_and_commands() -> Result<()> {
     fs::copy(src_skill.join("SKILL.md"), dst_skill.join("SKILL.md"))?;
 
     fs::copy(
-        root.join(".gemini/commands/analyze.md"),
-        agents_commands.join("analyze.md"),
+        root.join(".gemini/commands/analyze.toml"),
+        agents_commands.join("analyze.toml"),
     )?;
 
     let gemini_content = fs::read_to_string(root.join("GEMINI.md"))?;
@@ -209,7 +213,6 @@ fn test_adoption_gemini_with_skills_and_commands() -> Result<()> {
             "gemini",
             vec![
                 ("instructions", "AGENTS.md", "GEMINI.md", "symlink"),
-                ("skills", "skills", ".gemini/skills", "symlink"),
                 (
                     "commands",
                     "commands",
@@ -233,18 +236,18 @@ fn test_adoption_gemini_with_skills_and_commands() -> Result<()> {
     // 7. Verify
     assert!(result.errors == 0);
     assert_symlink_points_to(root, "GEMINI.md", "AGENTS.md");
-    assert_symlink_points_to(root, ".gemini/skills", "skills");
-    assert!(root.join(".gemini/skills/code-review/SKILL.md").exists());
-    assert_symlink_points_to(root, ".gemini/commands/analyze.md", "analyze.md");
+    assert!(root.join(".agents/skills/code-review/SKILL.md").exists());
+    assert!(!root.join(".gemini/skills").exists());
+    assert_symlink_points_to(root, ".gemini/commands/analyze.toml", "analyze.toml");
 
     Ok(())
 }
 
 // ---------------------------------------------------------------------------
-// Test: Existing Codex repo with .codex/skills/ → adopt → apply
+// Test: Existing Codex repo with .codex/agents/ → adopt → apply
 // ---------------------------------------------------------------------------
 #[test]
-fn test_adoption_codex_with_skills() -> Result<()> {
+fn test_adoption_codex_with_agents() -> Result<()> {
     let tmp = TempDir::new()?;
     let root = tmp.path();
 
@@ -252,30 +255,26 @@ fn test_adoption_codex_with_skills() -> Result<()> {
     create_file(root, "AGENTS.md", "# Codex Instructions");
     create_file(
         root,
-        ".codex/skills/linting/SKILL.md",
-        "---\nname: linting\nversion: 1.0.0\n---\n# Linting skill",
+        ".codex/agents/reviewer.toml",
+        "name = \"reviewer\"\ndescription = \"Review changes.\"\ndeveloper_instructions = \"Review safely.\"\n",
     );
 
     // 2. Init
     agentsync::init::init(root, false, agentsync::init::DEFAULT_CONFIG)?;
 
     // 3. Simulate wizard migration
-    let agents_skills = root.join(".agents/skills");
-    let dst_skill = agents_skills.join("linting");
-    fs::create_dir_all(&dst_skill)?;
+    let agents_path = root.join(".agents/agents");
     fs::copy(
-        root.join(".codex/skills/linting/SKILL.md"),
-        dst_skill.join("SKILL.md"),
+        root.join(".codex/agents/reviewer.toml"),
+        agents_path.join("reviewer.toml"),
     )?;
-
-    fs::write(root.join(".agents/AGENTS.md"), "# Codex Instructions")?;
 
     // 4. Config
     write_adoption_config(
         &root.join(".agents"),
         &[(
             "codex",
-            vec![("skills", "skills", ".codex/skills", "symlink")],
+            vec![("agents", "agents", ".codex/agents", "symlink-contents")],
         )],
     );
 
@@ -290,8 +289,11 @@ fn test_adoption_codex_with_skills() -> Result<()> {
 
     // 7. Verify
     assert!(result.errors == 0);
-    assert_symlink_points_to(root, ".codex/skills", "skills");
-    assert!(root.join(".codex/skills/linting/SKILL.md").exists());
+    assert_symlink_points_to(root, ".codex/agents/reviewer.toml", "reviewer.toml");
+    assert_eq!(
+        fs::read_to_string(root.join(".codex/agents/reviewer.toml"))?,
+        "name = \"reviewer\"\ndescription = \"Review changes.\"\ndeveloper_instructions = \"Review safely.\"\n"
+    );
 
     Ok(())
 }
@@ -320,22 +322,26 @@ fn test_adoption_multi_agent_claude_gemini_codex() -> Result<()> {
     );
     create_file(
         root,
-        ".codex/skills/format/SKILL.md",
-        "---\nname: format\nversion: 1.0.0\n---\n# Format",
+        ".codex/agents/reviewer.toml",
+        "name = \"reviewer\"\ndescription = \"Review changes.\"\ndeveloper_instructions = \"Review safely.\"\n",
     );
 
     // 2. Init
     agentsync::init::init(root, false, agentsync::init::DEFAULT_CONFIG)?;
 
-    // 3. Simulate wizard migration — merge all skills into .agents/skills/
+    // 3. Simulate wizard migration — merge skills and agent definitions into .agents/
     let agents_skills = root.join(".agents/skills");
     let agents_commands = root.join(".agents/commands");
     fs::create_dir_all(&agents_commands)?;
+    let agents_dir = root.join(".agents/agents");
+    fs::copy(
+        root.join(".codex/agents/reviewer.toml"),
+        agents_dir.join("reviewer.toml"),
+    )?;
 
     for (agent_dir, skill_name) in &[
         (".claude/skills/debugging", "debugging"),
         (".gemini/skills/review", "review"),
-        (".codex/skills/format", "format"),
     ] {
         let dst = agents_skills.join(skill_name);
         fs::create_dir_all(&dst)?;
@@ -374,14 +380,11 @@ fn test_adoption_multi_agent_claude_gemini_codex() -> Result<()> {
             ),
             (
                 "gemini",
-                vec![
-                    ("instructions", "AGENTS.md", "GEMINI.md", "symlink"),
-                    ("skills", "skills", ".gemini/skills", "symlink"),
-                ],
+                vec![("instructions", "AGENTS.md", "GEMINI.md", "symlink")],
             ),
             (
                 "codex",
-                vec![("skills", "skills", ".codex/skills", "symlink")],
+                vec![("agents", "agents", ".codex/agents", "symlink-contents")],
             ),
             (
                 "opencode",
@@ -419,21 +422,15 @@ fn test_adoption_multi_agent_claude_gemini_codex() -> Result<()> {
     assert_symlink_points_to(root, ".claude/skills", "skills");
     assert!(root.join(".claude/skills/debugging").exists());
     assert!(root.join(".claude/skills/review").exists());
-    assert!(root.join(".claude/skills/format").exists());
     assert_symlink_points_to(root, ".claude/commands/fix.md", "fix.md");
 
     // Gemini
     assert_symlink_points_to(root, "GEMINI.md", "AGENTS.md");
-    assert_symlink_points_to(root, ".gemini/skills", "skills");
-    assert!(root.join(".gemini/skills/debugging").exists());
-    assert!(root.join(".gemini/skills/review").exists());
-    assert!(root.join(".gemini/skills/format").exists());
+    assert!(!root.join(".gemini/skills").exists());
 
     // Codex
-    assert_symlink_points_to(root, ".codex/skills", "skills");
-    assert!(root.join(".codex/skills/debugging").exists());
-    assert!(root.join(".codex/skills/review").exists());
-    assert!(root.join(".codex/skills/format").exists());
+    assert_symlink_points_to(root, ".codex/agents/reviewer.toml", "reviewer.toml");
+    assert!(!root.join(".codex/skills").exists());
 
     // OpenCode
     assert_symlink_points_to(root, ".opencode/skills", "skills");

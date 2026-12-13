@@ -2,10 +2,15 @@
 
 <!-- agentsync:mcp:start -->
 - **Claude Code** — `.mcp.json` (agent id: `claude`) — JSON; Standard format
+- **Command Code** — `.mcp.json` (agent id: `commandcode`) — JSON; Project-level standard format; shared with Claude Code
 - **Claude Desktop** — `Global OS-dependent config` (agent id: `claude-desktop`) — JSON; Global; disabled by default
 - **GitHub Copilot** — `.vscode/mcp.json` (agent id: `copilot`) — JSON; Shared with VS Code
 - **OpenAI Codex CLI** — `.codex/config.toml` (agent id: `codex`) — TOML; Maps headers to http_headers
 - **Gemini CLI** — `.gemini/settings.json` (agent id: `gemini`) — JSON; Adds trust: true
+- **Qwen Code** — `.qwen/settings.json` (agent id: `qwen`) — JSON; Standard MCP format; preserves other project settings
+- **Kiro IDE** — `.kiro/settings/mcp.json` (agent id: `kiro`) — JSON; Standard MCP format
+- **Kilo Code** — `.kilo/kilo.json` (agent id: `kilocode`) — JSON; Uses mcp, reuses existing project kilo.json or kilo.jsonc, preserves other settings
+- **Antigravity CLI** — `.agents/mcp_config.json` (agent id: `antigravity`) — JSON; Project-level standard format; uses native .agents/ resources
 - **VS Code** — `.vscode/mcp.json` (agent id: `vscode`) — JSON; Shared with GitHub Copilot
 - **Cursor** — `.cursor/mcp.json` (agent id: `cursor`) — JSON; Standard format
 - **OpenCode** — `opencode.json` (agent id: `opencode`) — JSON; Standard format
@@ -97,16 +102,25 @@ required at the type level.
 
 Supported MCP-compatible agents:
 
-| Variant         | ID           | Human Name       | Config Path                         | Format |
-|-----------------|--------------|------------------|-------------------------------------|--------|
-| `ClaudeCode`    | `"claude"`   | Claude Code      | `../../../../.mcp.json`             | JSON   |
-| `GithubCopilot` | `"copilot"`  | GitHub Copilot   | `../../../../.vscode/mcp.json`      | JSON   |
-| `CodexCli`      | `"codex"`    | OpenAI Codex CLI | `../../../../.codex/config.toml`    | TOML   |
-| `GeminiCli`     | `"gemini"`   | Gemini CLI       | `../../../../.gemini/settings.json` | JSON   |
-| `VsCode`        | `"vscode"`   | VS Code          | `../../../../.vscode/mcp.json`      | JSON   |
-| `Cursor`        | `"cursor"`   | Cursor           | `.cursor/mcp.json`                  | JSON   |
-| `OpenCode`      | `"opencode"` | OpenCode         | `../../../../opencode.json`         | JSON   |
-| `Pi`            | `"pi"`       | Pi Coding Agent  | `.pi/mcp.json`                      | JSON   |
+| Variant             | ID               | Human Name       | Config Path                   | Format |
+|---------------------|------------------|------------------|-------------------------------|--------|
+| `ClaudeCode`        | `"claude"`       | Claude Code      | `.mcp.json`                    | JSON   |
+| `CommandCode`       | `"commandcode"` | Command Code     | `.mcp.json`                    | JSON   |
+| `ClaudeDesktop`     | `"claude-desktop"` | Claude Desktop | OS-specific global config     | JSON   |
+| `GithubCopilot`     | `"copilot"`      | GitHub Copilot   | `.vscode/mcp.json`             | JSON   |
+| `CodexCli`          | `"codex"`        | OpenAI Codex CLI | `.codex/config.toml`           | TOML   |
+| `GeminiCli`         | `"gemini"`       | Gemini CLI       | `.gemini/settings.json`        | JSON   |
+| `QwenCode`          | `"qwen"`         | Qwen Code        | `.qwen/settings.json`          | JSON   |
+| `Kiro`              | `"kiro"`         | Kiro IDE         | `.kiro/settings/mcp.json`      | JSON   |
+| `KiloCode`          | `"kilocode"`     | Kilo Code        | `.kilo/kilo.json`              | JSON   |
+| `AntigravityCli`    | `"antigravity"`  | Antigravity CLI  | `.agents/mcp_config.json`      | JSON   |
+| `VsCode`            | `"vscode"`       | VS Code          | `.vscode/mcp.json`             | JSON   |
+| `Cursor`            | `"cursor"`       | Cursor           | `.cursor/mcp.json`             | JSON   |
+| `OpenCode`          | `"opencode"`     | OpenCode         | `opencode.json`                | JSON   |
+| `Pi`                | `"pi"`           | Pi Coding Agent  | `.pi/mcp.json`                 | JSON   |
+| `ZCode`             | `"zcode"`        | Z-Code           | `.zcode/config.json`           | JSON   |
+| `MiniMax`           | `"minimax"`      | MiniMax Code     | `.mcp.json`                    | JSON   |
+| `Junie`             | `"junie"`        | Junie            | `.junie/mcp/mcp.json`          | JSON   |
 
 Note: `GithubCopilot` and `VsCode` share the same config path (`../../../../.vscode/mcp.json`).
 
@@ -130,13 +144,19 @@ Counters returned from MCP sync operations:
 | Agent         | Root Key      | Server Key    | Extra Fields per Server        | Preserves Other Keys |
 |---------------|---------------|---------------|--------------------------------|----------------------|
 | ClaudeCode    | `mcpServers`  | standard JSON | —                              | No                   |
+| ClaudeDesktop | `mcpServers`  | standard JSON | —                              | Yes                  |
 | GithubCopilot | `mcpServers`  | standard JSON | —                              | No                   |
+| CodexCli      | `mcp_servers` | TOML tables   | `http_headers` (not `headers`) | Yes                  |
+| GeminiCli     | `mcpServers`  | standard JSON | `trust: true` added per server | Yes                  |
+| QwenCode      | `mcpServers`  | standard JSON | —                              | Yes                  |
+| Kiro          | `mcpServers`  | standard JSON | —                              | No                   |
+| AntigravityCli| `mcpServers`  | standard JSON | —                              | No                   |
 | VsCode        | `mcpServers`  | standard JSON | —                              | No                   |
 | Cursor        | `mcpServers`  | standard JSON | —                              | No                   |
-| Pi            | `mcpServers`  | standard JSON | —                              | Yes                  |
-| GeminiCli     | `mcpServers`  | standard JSON | `trust: true` added per server | Yes                  |
-| CodexCli      | `mcp_servers` | TOML tables   | `http_headers` (not `headers`) | Yes                  |
 | OpenCode      | `mcp`         | OpenCode JSON | `type`, `command[]`, `enabled` | Yes                  |
+| Pi            | `mcpServers`  | standard JSON | —                              | Yes                  |
+| ZCode         | `mcp`         | Z-Code JSON   | —                              | Yes                  |
+| MiniMax       | `mcpServers`  | standard JSON | —                              | No                   |
 | Junie         | `mcpServers`  | standard JSON | —                              | Yes                  |
 
 **Code ref**: `src/mcp.rs:302–902`
@@ -843,7 +863,7 @@ default value to produce clean output.
 
 ## Acceptance Criteria
 
-1. All 7 MCP agents produce correctly formatted config files at their documented paths
+1. All 13 native MCP agents produce correctly formatted config files at their documented paths
 2. Merge strategy preserves existing servers and adds/overrides new ones
 3. Overwrite strategy replaces MCP section; agents with `preserve_on_overwrite` keep non-MCP keys
 4. Disabled servers are excluded from all output

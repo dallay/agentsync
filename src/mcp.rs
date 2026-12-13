@@ -5,6 +5,9 @@
 
 use anyhow::{Context, Result};
 use colored::Colorize;
+use jsonc_parser::ParseOptions;
+use jsonc_parser::cst::{CstInputValue, CstObject, CstRootNode};
+use jsonc_parser::parse_to_serde_value;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -57,6 +60,8 @@ impl McpOutput {
 pub enum McpAgent {
     /// Claude Code (.mcp.json)
     ClaudeCode,
+    /// Command Code (.mcp.json, shared with Claude Code)
+    CommandCode,
     /// Claude Desktop (global: ~/Library/Application Support/Claude/claude_desktop_config.json)
     ClaudeDesktop,
     /// GitHub Copilot (.vscode/mcp.json)
@@ -65,6 +70,14 @@ pub enum McpAgent {
     CodexCli,
     /// Gemini CLI (.gemini/settings.json)
     GeminiCli,
+    /// Qwen Code (.qwen/settings.json)
+    QwenCode,
+    /// Kiro IDE (.kiro/settings/mcp.json)
+    Kiro,
+    /// Kilo Code (.kilo/kilo.json)
+    KiloCode,
+    /// Antigravity CLI (.agents/mcp_config.json)
+    AntigravityCli,
     /// VS Code (.vscode/mcp.json)
     VsCode,
     /// Cursor (.cursor/mcp.json)
@@ -102,6 +115,14 @@ impl McpAgent {
                 global: false,
                 notes: "Standard format",
             },
+            Self::CommandCode => McpAgentDocumentation {
+                id: "commandcode",
+                name: "Command Code",
+                destination: ".mcp.json",
+                format: "JSON",
+                global: false,
+                notes: "Project-level standard format; shared with Claude Code",
+            },
             Self::ClaudeDesktop => McpAgentDocumentation {
                 id: "claude-desktop",
                 name: "Claude Desktop",
@@ -133,6 +154,38 @@ impl McpAgent {
                 format: "JSON",
                 global: false,
                 notes: "Adds trust: true",
+            },
+            Self::QwenCode => McpAgentDocumentation {
+                id: "qwen",
+                name: "Qwen Code",
+                destination: ".qwen/settings.json",
+                format: "JSON",
+                global: false,
+                notes: "Standard MCP format; preserves other project settings",
+            },
+            Self::Kiro => McpAgentDocumentation {
+                id: "kiro",
+                name: "Kiro IDE",
+                destination: ".kiro/settings/mcp.json",
+                format: "JSON",
+                global: false,
+                notes: "Standard MCP format",
+            },
+            Self::KiloCode => McpAgentDocumentation {
+                id: "kilocode",
+                name: "Kilo Code",
+                destination: ".kilo/kilo.json",
+                format: "JSON",
+                global: false,
+                notes: "Uses mcp, reuses existing project kilo.json or kilo.jsonc, preserves other settings",
+            },
+            Self::AntigravityCli => McpAgentDocumentation {
+                id: "antigravity",
+                name: "Antigravity CLI",
+                destination: ".agents/mcp_config.json",
+                format: "JSON",
+                global: false,
+                notes: "Project-level standard format; uses native .agents/ resources",
             },
             Self::VsCode => McpAgentDocumentation {
                 id: "vscode",
@@ -196,10 +249,15 @@ impl McpAgent {
     pub fn all() -> &'static [McpAgent] {
         &[
             McpAgent::ClaudeCode,
+            McpAgent::CommandCode,
             McpAgent::ClaudeDesktop,
             McpAgent::GithubCopilot,
             McpAgent::CodexCli,
             McpAgent::GeminiCli,
+            McpAgent::QwenCode,
+            McpAgent::Kiro,
+            McpAgent::KiloCode,
+            McpAgent::AntigravityCli,
             McpAgent::VsCode,
             McpAgent::Cursor,
             McpAgent::OpenCode,
@@ -214,10 +272,15 @@ impl McpAgent {
     pub fn id(&self) -> &'static str {
         match self {
             McpAgent::ClaudeCode => "claude",
+            McpAgent::CommandCode => "commandcode",
             McpAgent::ClaudeDesktop => "claude-desktop",
             McpAgent::GithubCopilot => "copilot",
             McpAgent::CodexCli => "codex",
             McpAgent::GeminiCli => "gemini",
+            McpAgent::QwenCode => "qwen",
+            McpAgent::Kiro => "kiro",
+            McpAgent::KiloCode => "kilocode",
+            McpAgent::AntigravityCli => "antigravity",
             McpAgent::VsCode => "vscode",
             McpAgent::Cursor => "cursor",
             McpAgent::OpenCode => "opencode",
@@ -232,10 +295,15 @@ impl McpAgent {
     pub fn name(&self) -> &'static str {
         match self {
             McpAgent::ClaudeCode => "Claude Code",
+            McpAgent::CommandCode => "Command Code",
             McpAgent::ClaudeDesktop => "Claude Desktop",
             McpAgent::GithubCopilot => "GitHub Copilot",
             McpAgent::CodexCli => "OpenAI Codex CLI",
             McpAgent::GeminiCli => "Gemini CLI",
+            McpAgent::QwenCode => "Qwen Code",
+            McpAgent::Kiro => "Kiro IDE",
+            McpAgent::KiloCode => "Kilo Code",
+            McpAgent::AntigravityCli => "Antigravity CLI",
             McpAgent::VsCode => "VS Code",
             McpAgent::Cursor => "Cursor",
             McpAgent::OpenCode => "OpenCode",
@@ -261,10 +329,15 @@ impl McpAgent {
         );
         match self {
             McpAgent::ClaudeCode => ".mcp.json",
+            McpAgent::CommandCode => ".mcp.json",
             McpAgent::ClaudeDesktop => "<global:claude-desktop>",
             McpAgent::GithubCopilot => ".vscode/mcp.json",
             McpAgent::CodexCli => ".codex/config.toml",
             McpAgent::GeminiCli => ".gemini/settings.json",
+            McpAgent::QwenCode => ".qwen/settings.json",
+            McpAgent::Kiro => ".kiro/settings/mcp.json",
+            McpAgent::KiloCode => ".kilo/kilo.json",
+            McpAgent::AntigravityCli => ".agents/mcp_config.json",
             McpAgent::VsCode => ".vscode/mcp.json",
             McpAgent::Cursor => ".cursor/mcp.json",
             McpAgent::OpenCode => "opencode.json",
@@ -284,6 +357,16 @@ impl McpAgent {
             McpAgent::ClaudeDesktop => {
                 dirs::config_dir().map(|d| d.join("Claude").join("claude_desktop_config.json"))
             }
+            McpAgent::KiloCode => [
+                "kilo.json",
+                "kilo.jsonc",
+                ".kilo/kilo.json",
+                ".kilo/kilo.jsonc",
+            ]
+            .into_iter()
+            .map(|path| project_root.join(path))
+            .find(|path| path.is_file())
+            .or_else(|| Some(project_root.join(self.config_path()))),
             _ => Some(project_root.join(self.config_path())),
         }
     }
@@ -298,10 +381,15 @@ impl McpAgent {
     pub fn formatter(&self) -> Box<dyn McpFormatter> {
         match self {
             McpAgent::ClaudeCode => Box::new(ClaudeCodeFormatter),
+            McpAgent::CommandCode => Box::new(ClaudeCodeFormatter),
             McpAgent::ClaudeDesktop => Box::new(ClaudeDesktopFormatter),
             McpAgent::GithubCopilot => Box::new(GithubCopilotFormatter),
             McpAgent::CodexCli => Box::new(CodexCliFormatter),
             McpAgent::GeminiCli => Box::new(GeminiCliFormatter),
+            McpAgent::QwenCode => Box::new(QwenCodeFormatter),
+            McpAgent::Kiro => Box::new(KiroFormatter),
+            McpAgent::KiloCode => Box::new(KiloCodeFormatter),
+            McpAgent::AntigravityCli => Box::new(AntigravityCliFormatter),
             McpAgent::VsCode => Box::new(VsCodeFormatter),
             McpAgent::Cursor => Box::new(CursorFormatter),
             McpAgent::OpenCode => Box::new(OpenCodeFormatter),
@@ -316,10 +404,15 @@ impl McpAgent {
     pub fn from_id(id: &str) -> Option<McpAgent> {
         match agent_ids::canonical_mcp_agent_id(id)? {
             "claude" => Some(McpAgent::ClaudeCode),
+            "commandcode" => Some(McpAgent::CommandCode),
             "claude-desktop" => Some(McpAgent::ClaudeDesktop),
             "copilot" => Some(McpAgent::GithubCopilot),
             "codex" => Some(McpAgent::CodexCli),
             "gemini" => Some(McpAgent::GeminiCli),
+            "qwen" => Some(McpAgent::QwenCode),
+            "kiro" => Some(McpAgent::Kiro),
+            "kilocode" => Some(McpAgent::KiloCode),
+            "antigravity" => Some(McpAgent::AntigravityCli),
             "vscode" => Some(McpAgent::VsCode),
             "cursor" => Some(McpAgent::Cursor),
             "opencode" => Some(McpAgent::OpenCode),
@@ -380,8 +473,8 @@ pub trait McpFormatter: Send + Sync {
     }
 
     /// Whether the formatter should preserve unrelated top-level settings when
-    /// running in Overwrite mode. Some agents (Gemini, OpenCode, Z-Code) keep other
-    /// settings in their config files and we shouldn't clobber them.
+    /// running in Overwrite mode. Some agents (Gemini, OpenCode, Pi, Qwen Code,
+    /// Z-Code, and Junie) keep other settings in their config files.
     fn preserve_on_overwrite(&self) -> bool {
         false
     }
@@ -967,6 +1060,72 @@ impl McpFormatter for GeminiCliFormatter {
 }
 
 // =============================================================================
+// Antigravity CLI Formatter
+// =============================================================================
+
+fn normalize_antigravity_mcp_config(mut config: Value) -> Value {
+    if let Some(servers) = config.get_mut("mcpServers").and_then(Value::as_object_mut) {
+        for server in servers.values_mut() {
+            if let Some(fields) = server.as_object_mut() {
+                if let Some(url) = fields.remove("url") {
+                    fields.insert("serverUrl".to_string(), url);
+                }
+                fields.remove("type");
+            }
+        }
+    }
+
+    config
+}
+
+fn normalize_antigravity_mcp_config_string(content: &str) -> Result<String> {
+    let config: Value = serde_json::from_str(content)
+        .context("Failed to parse existing Antigravity MCP config as JSON")?;
+    serde_json::to_string_pretty(&normalize_antigravity_mcp_config(config))
+        .context("Failed to serialize Antigravity MCP config")
+}
+
+/// Formatter for Antigravity CLI's workspace MCP config (`.agents/mcp_config.json`).
+/// Remote server URLs use Antigravity's `serverUrl` field; the generic `type` field is omitted.
+#[derive(Debug)]
+pub struct AntigravityCliFormatter;
+
+impl McpFormatter for AntigravityCliFormatter {
+    fn format(&self, servers: &BTreeMap<&str, &McpServerConfig>) -> Value {
+        normalize_antigravity_mcp_config(format_standard_mcp(servers))
+    }
+
+    fn parse_existing(&self, content: &str) -> Result<BTreeMap<String, Value>> {
+        parse_standard_mcp(
+            content,
+            "Failed to parse existing Antigravity MCP config as JSON",
+        )
+    }
+
+    fn merge(
+        &self,
+        existing_content: &str,
+        new_servers: &BTreeMap<&str, &McpServerConfig>,
+    ) -> Result<String> {
+        let merged = merge_standard_mcp(
+            existing_content,
+            new_servers,
+            "Failed to parse existing Antigravity MCP config as JSON",
+        )?;
+        normalize_antigravity_mcp_config_string(&merged)
+    }
+
+    fn cleanup_removed_servers(
+        &self,
+        existing_content: &str,
+        new_servers: &BTreeMap<&str, &McpServerConfig>,
+    ) -> Result<String> {
+        let cleaned = ClaudeCodeFormatter.cleanup_removed_servers(existing_content, new_servers)?;
+        normalize_antigravity_mcp_config_string(&cleaned)
+    }
+}
+
+// =============================================================================
 // VS Code Formatter
 // =============================================================================
 
@@ -1238,6 +1397,259 @@ impl McpFormatter for PiFormatter {
         new_servers: &BTreeMap<&str, &McpServerConfig>,
     ) -> Result<String> {
         merge_standard_mcp_config(existing_content, new_servers, Some(&BTreeSet::new()), "Pi")
+    }
+
+    fn preserve_on_overwrite(&self) -> bool {
+        true
+    }
+
+    fn preserve_unmanaged_on_merge(&self) -> bool {
+        true
+    }
+}
+
+/// Formatter for Qwen Code's project settings (`.qwen/settings.json`), which
+/// stores MCP servers alongside unrelated settings.
+#[derive(Debug)]
+pub struct QwenCodeFormatter;
+
+impl McpFormatter for QwenCodeFormatter {
+    fn format(&self, servers: &BTreeMap<&str, &McpServerConfig>) -> Value {
+        format_standard_mcp(servers)
+    }
+
+    fn parse_existing(&self, content: &str) -> Result<BTreeMap<String, Value>> {
+        parse_standard_mcp(
+            content,
+            "Failed to parse existing Qwen Code MCP config as JSON",
+        )
+    }
+
+    fn merge(
+        &self,
+        existing_content: &str,
+        new_servers: &BTreeMap<&str, &McpServerConfig>,
+    ) -> Result<String> {
+        merge_standard_mcp_config(existing_content, new_servers, None, "Qwen Code")
+    }
+
+    fn merge_with_unmanaged_servers(
+        &self,
+        existing_content: &str,
+        new_servers: &BTreeMap<&str, &McpServerConfig>,
+        unmanaged_server_names: Option<&BTreeSet<String>>,
+    ) -> Result<String> {
+        merge_standard_mcp_config(
+            existing_content,
+            new_servers,
+            unmanaged_server_names,
+            "Qwen Code",
+        )
+    }
+
+    fn cleanup_removed_servers(
+        &self,
+        existing_content: &str,
+        new_servers: &BTreeMap<&str, &McpServerConfig>,
+    ) -> Result<String> {
+        merge_standard_mcp_config(
+            existing_content,
+            new_servers,
+            Some(&BTreeSet::new()),
+            "Qwen Code",
+        )
+    }
+
+    fn preserve_on_overwrite(&self) -> bool {
+        true
+    }
+
+    fn preserve_unmanaged_on_merge(&self) -> bool {
+        true
+    }
+}
+
+/// Formatter for Kiro's workspace MCP configuration (.kiro/settings/mcp.json).
+#[derive(Debug)]
+pub struct KiroFormatter;
+
+impl McpFormatter for KiroFormatter {
+    fn format(&self, servers: &BTreeMap<&str, &McpServerConfig>) -> Value {
+        format_standard_mcp(servers)
+    }
+
+    fn parse_existing(&self, content: &str) -> Result<BTreeMap<String, Value>> {
+        parse_standard_mcp(content, "Failed to parse existing Kiro MCP config as JSON")
+    }
+
+    fn merge(
+        &self,
+        existing_content: &str,
+        new_servers: &BTreeMap<&str, &McpServerConfig>,
+    ) -> Result<String> {
+        merge_standard_mcp_config(existing_content, new_servers, None, "Kiro")
+    }
+
+    fn merge_with_unmanaged_servers(
+        &self,
+        existing_content: &str,
+        new_servers: &BTreeMap<&str, &McpServerConfig>,
+        unmanaged_server_names: Option<&BTreeSet<String>>,
+    ) -> Result<String> {
+        merge_standard_mcp_config(
+            existing_content,
+            new_servers,
+            unmanaged_server_names,
+            "Kiro",
+        )
+    }
+
+    fn cleanup_removed_servers(
+        &self,
+        existing_content: &str,
+        new_servers: &BTreeMap<&str, &McpServerConfig>,
+    ) -> Result<String> {
+        merge_standard_mcp_config(
+            existing_content,
+            new_servers,
+            Some(&BTreeSet::new()),
+            "Kiro",
+        )
+    }
+
+    fn preserve_unmanaged_on_merge(&self) -> bool {
+        true
+    }
+}
+
+/// Formatter for Kilo Code's project config (`.kilo/kilo.json`).
+#[derive(Debug)]
+pub struct KiloCodeFormatter;
+
+fn kilocode_parse_options() -> ParseOptions {
+    ParseOptions {
+        allow_trailing_commas: true,
+        ..ParseOptions::default()
+    }
+}
+
+fn parse_kilocode_config(content: &str) -> Result<Value> {
+    parse_to_serde_value(content, &kilocode_parse_options())
+        .context("Failed to parse existing Kilo Code config as JSONC")
+}
+
+fn kilocode_cst_value(value: &Value) -> CstInputValue {
+    match value {
+        Value::Null => CstInputValue::Null,
+        Value::Bool(value) => CstInputValue::Bool(*value),
+        Value::Number(value) => CstInputValue::Number(value.to_string()),
+        Value::String(value) => CstInputValue::String(value.clone()),
+        Value::Array(values) => {
+            CstInputValue::Array(values.iter().map(kilocode_cst_value).collect())
+        }
+        Value::Object(values) => CstInputValue::Object(
+            values
+                .iter()
+                .map(|(name, value)| (name.clone(), kilocode_cst_value(value)))
+                .collect(),
+        ),
+    }
+}
+
+fn kilocode_mcp_object(root_object: &CstObject) -> Result<CstObject> {
+    if root_object.get("mcp").is_none() {
+        root_object.append("mcp", CstInputValue::Object(Vec::new()));
+    }
+
+    root_object
+        .object_value("mcp")
+        .context("Kilo Code mcp setting must be a JSON object")
+}
+
+fn merge_kilocode_config(
+    existing_content: &str,
+    new_servers: &BTreeMap<&str, &McpServerConfig>,
+    unmanaged_server_names: Option<&BTreeSet<String>>,
+) -> Result<String> {
+    let existing_doc = parse_kilocode_config(existing_content)?;
+    let existing_servers = match existing_doc.get("mcp") {
+        Some(Value::Object(servers)) => servers.clone(),
+        Some(_) => anyhow::bail!("Kilo Code mcp setting must be a JSON object"),
+        None => Map::new(),
+    };
+    let root = CstRootNode::parse(existing_content, &kilocode_parse_options())
+        .context("Failed to parse existing Kilo Code config as JSONC")?;
+    let root_object = root
+        .object_value_or_create()
+        .context("Kilo Code config must contain a JSON object")?;
+    let mcp_object = kilocode_mcp_object(&root_object)?;
+
+    if let Some(unmanaged_server_names) = unmanaged_server_names {
+        for name in existing_servers.keys() {
+            if !unmanaged_server_names.contains(name)
+                && !new_servers.contains_key(name.as_str())
+                && let Some(property) = mcp_object.get(name)
+            {
+                property.remove();
+            }
+        }
+    }
+
+    for (name, config) in new_servers {
+        let server = server_to_opencode_json(config);
+        let cst_server = kilocode_cst_value(&server);
+        if let Some(property) = mcp_object.get(name) {
+            property.set_value(cst_server);
+        } else {
+            mcp_object.append(name, cst_server);
+        }
+    }
+
+    Ok(root.to_string())
+}
+
+impl McpFormatter for KiloCodeFormatter {
+    fn format(&self, servers: &BTreeMap<&str, &McpServerConfig>) -> Value {
+        json!({
+            "mcp": json_map_from_server_refs(servers, server_to_opencode_json)
+        })
+    }
+
+    fn parse_existing(&self, content: &str) -> Result<BTreeMap<String, Value>> {
+        let parsed = parse_kilocode_config(content)?;
+        match parsed.get("mcp") {
+            Some(Value::Object(servers)) => Ok(servers
+                .iter()
+                .map(|(name, config)| (name.clone(), config.clone()))
+                .collect()),
+            Some(_) => anyhow::bail!("Kilo Code mcp setting must be a JSON object"),
+            None => Ok(BTreeMap::new()),
+        }
+    }
+
+    fn merge(
+        &self,
+        existing_content: &str,
+        new_servers: &BTreeMap<&str, &McpServerConfig>,
+    ) -> Result<String> {
+        merge_kilocode_config(existing_content, new_servers, None)
+    }
+
+    fn merge_with_unmanaged_servers(
+        &self,
+        existing_content: &str,
+        new_servers: &BTreeMap<&str, &McpServerConfig>,
+        unmanaged_server_names: Option<&BTreeSet<String>>,
+    ) -> Result<String> {
+        merge_kilocode_config(existing_content, new_servers, unmanaged_server_names)
+    }
+
+    fn cleanup_removed_servers(
+        &self,
+        existing_content: &str,
+        new_servers: &BTreeMap<&str, &McpServerConfig>,
+    ) -> Result<String> {
+        merge_kilocode_config(existing_content, new_servers, Some(&BTreeSet::new()))
     }
 
     fn preserve_on_overwrite(&self) -> bool {
@@ -2159,7 +2571,9 @@ pub(crate) fn validate_mcp_config_path(
             }
         }
     } else {
-        let expected_path = project_root.join(agent.config_path());
+        let expected_path = agent
+            .resolved_config_path(project_root)
+            .context("MCP project config path could not be resolved")?;
         anyhow::ensure!(
             config_path == expected_path,
             "MCP config path does not match the project agent destination"
@@ -2172,7 +2586,10 @@ pub(crate) fn validate_mcp_config_path(
             "Project root is not a directory: {}",
             project_root.display()
         );
-        (canonical_root, PathBuf::from(agent.config_path()))
+        let relative_path = expected_path
+            .strip_prefix(project_root)
+            .context("MCP project config path is outside the project root")?;
+        (canonical_root, relative_path.to_path_buf())
     };
 
     validate_mcp_path_components(&canonical_root, &relative_path)
@@ -3100,12 +3517,17 @@ mod tests {
     #[test]
     fn test_agent_all_returns_all_agents() {
         let agents = McpAgent::all();
-        assert_eq!(agents.len(), 12);
+        assert_eq!(agents.len(), 17);
         assert!(agents.contains(&McpAgent::ClaudeCode));
+        assert!(agents.contains(&McpAgent::CommandCode));
         assert!(agents.contains(&McpAgent::ClaudeDesktop));
         assert!(agents.contains(&McpAgent::GithubCopilot));
         assert!(agents.contains(&McpAgent::CodexCli));
         assert!(agents.contains(&McpAgent::GeminiCli));
+        assert!(agents.contains(&McpAgent::QwenCode));
+        assert!(agents.contains(&McpAgent::Kiro));
+        assert!(agents.contains(&McpAgent::KiloCode));
+        assert!(agents.contains(&McpAgent::AntigravityCli));
         assert!(agents.contains(&McpAgent::VsCode));
         assert!(agents.contains(&McpAgent::Cursor));
         assert!(agents.contains(&McpAgent::OpenCode));
@@ -3120,6 +3542,10 @@ mod tests {
         assert_eq!(McpAgent::from_id("claude"), Some(McpAgent::ClaudeCode));
         assert_eq!(McpAgent::from_id("CLAUDE"), Some(McpAgent::ClaudeCode));
         assert_eq!(McpAgent::from_id("claude-code"), Some(McpAgent::ClaudeCode));
+        assert_eq!(
+            McpAgent::from_id("command-code"),
+            Some(McpAgent::CommandCode)
+        );
         assert_eq!(
             McpAgent::from_id("claude-desktop"),
             Some(McpAgent::ClaudeDesktop)
@@ -3136,6 +3562,14 @@ mod tests {
         assert_eq!(McpAgent::from_id("codex"), Some(McpAgent::CodexCli));
         assert_eq!(McpAgent::from_id("codex-cli"), Some(McpAgent::CodexCli));
         assert_eq!(McpAgent::from_id("gemini"), Some(McpAgent::GeminiCli));
+        assert_eq!(McpAgent::from_id("qwen-code"), Some(McpAgent::QwenCode));
+        assert_eq!(McpAgent::from_id("kiro-ide"), Some(McpAgent::Kiro));
+        assert_eq!(McpAgent::from_id("kilocode"), Some(McpAgent::KiloCode));
+        assert_eq!(McpAgent::from_id("kilo-code"), Some(McpAgent::KiloCode));
+        assert_eq!(
+            McpAgent::from_id("antigravity-cli"),
+            Some(McpAgent::AntigravityCli)
+        );
         assert_eq!(McpAgent::from_id("vscode"), Some(McpAgent::VsCode));
         assert_eq!(McpAgent::from_id("vs-code"), Some(McpAgent::VsCode));
         assert_eq!(McpAgent::from_id("cursor"), Some(McpAgent::Cursor));
@@ -3152,9 +3586,17 @@ mod tests {
     #[test]
     fn test_agent_config_paths() {
         assert_eq!(McpAgent::ClaudeCode.config_path(), ".mcp.json");
+        assert_eq!(McpAgent::CommandCode.config_path(), ".mcp.json");
         assert_eq!(McpAgent::GithubCopilot.config_path(), ".vscode/mcp.json");
         assert_eq!(McpAgent::CodexCli.config_path(), ".codex/config.toml");
         assert_eq!(McpAgent::GeminiCli.config_path(), ".gemini/settings.json");
+        assert_eq!(McpAgent::QwenCode.config_path(), ".qwen/settings.json");
+        assert_eq!(McpAgent::Kiro.config_path(), ".kiro/settings/mcp.json");
+        assert_eq!(McpAgent::KiloCode.config_path(), ".kilo/kilo.json");
+        assert_eq!(
+            McpAgent::AntigravityCli.config_path(),
+            ".agents/mcp_config.json"
+        );
         assert_eq!(McpAgent::VsCode.config_path(), ".vscode/mcp.json");
         assert_eq!(McpAgent::Cursor.config_path(), ".cursor/mcp.json");
         assert_eq!(McpAgent::OpenCode.config_path(), "opencode.json");
@@ -3662,6 +4104,7 @@ command = "remove-cmd"
         let existing = r#"{
             "theme": "dark",
             "someOtherSetting": true,
+            "context": { "fileName": ["AGENTS.md", "GEMINI.md"] },
             "mcpServers": {
                 "existing": {
                     "command": "node"
@@ -3679,6 +4122,10 @@ command = "remove-cmd"
         // Should preserve other settings
         assert_eq!(parsed.get("theme").unwrap().as_str().unwrap(), "dark");
         assert!(parsed.get("someOtherSetting").unwrap().as_bool().unwrap());
+        assert_eq!(
+            parsed["context"]["fileName"],
+            json!(["AGENTS.md", "GEMINI.md"])
+        );
         // And have both servers
         assert!(parsed.get("mcpServers").unwrap().get("existing").is_some());
         assert!(

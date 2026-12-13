@@ -1033,7 +1033,24 @@ mod tests {
     #[test]
     fn test_known_ignore_patterns_codex() {
         let patterns = Config::known_ignore_patterns("codex");
+        assert!(patterns.contains(&".codex/agents/"));
         assert!(patterns.contains(&".codex/config.toml"));
+    }
+
+    #[test]
+    fn test_known_ignore_patterns_antigravity() {
+        let patterns = Config::known_ignore_patterns("antigravity");
+        assert!(patterns.contains(&".agents/mcp_config.json"));
+        assert!(patterns.contains(&".agent/rules/"));
+    }
+
+    #[test]
+    fn test_known_ignore_patterns_qwen() {
+        let patterns = Config::known_ignore_patterns("qwen");
+        assert!(patterns.contains(&".qwen/agents/"));
+        assert!(patterns.contains(&".qwen/commands/"));
+        assert!(patterns.contains(&".qwen/settings.json"));
+        assert!(!patterns.contains(&".qwen/skills"));
     }
 
     #[test]
@@ -1052,9 +1069,10 @@ mod tests {
     fn test_known_ignore_patterns_gemini() {
         let patterns = Config::known_ignore_patterns("gemini");
         assert!(patterns.contains(&"GEMINI.md"));
+        assert!(patterns.contains(&".gemini/agents/"));
         assert!(patterns.contains(&".gemini/settings.json"));
         assert!(patterns.contains(&".gemini/commands/"));
-        assert!(patterns.contains(&".gemini/skills"));
+        assert!(!patterns.contains(&".gemini/skills"));
     }
 
     #[test]

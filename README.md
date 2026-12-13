@@ -84,18 +84,121 @@ Different AI coding tools expect configuration files in various locations:
 | Tool               | Instructions                      | Commands             | Agents              | Skills             |
 |--------------------|-----------------------------------|----------------------|---------------------|--------------------|
 | **Claude Code**    | `CLAUDE.md`, `.claude/rules/`     | `.claude/commands/` (legacy) | `.claude/agents/` | `.claude/skills/`  |
-| **GitHub Copilot** | `.github/copilot-instructions.md` | -                    | `.github/agents/`   | -                  |
-| **Gemini CLI**     | `GEMINI.md`                       | `.gemini/commands/`  | -                   | `.gemini/skills/`  |
-| **Cursor**         | `.cursor/rules/agentsync.mdc`     | -                    | -                   | `.cursor/skills/`  |
+| **GitHub Copilot** | `AGENTS.md`, `.github/copilot-instructions.md`, `.github/instructions/*.instructions.md` | `.github/prompts/*.prompt.md` | `.github/agents/*.agent.md` | Native `.agents/skills/` |
+| **Gemini CLI**     | `GEMINI.md`                       | `.gemini/commands/**/*.toml` | `.gemini/agents/*.md` | Native `.agents/skills/` (also `.gemini/skills/`) |
+| **Cursor**         | `AGENTS.md`, `.cursor/rules/*.mdc` | `.cursor/commands/*.md` (legacy) | `.cursor/agents/*.md` | Native `.agents/skills/` (also `.cursor/skills/`) |
 | **VS Code**        | -                                 | -                    | -                   | -                  |
 | **OpenCode**       | `AGENTS.md`                       | `.opencode/commands/` | `.opencode/agents/` | `.opencode/skills/` |
 | **Z-Code**         | `AGENTS.md`                       | `.zcode/commands/`   | -                   | `.agents/skills/`  |
 | **MiniMax Code**   | `AGENTS.md`                       | skills as `/commands` | -                  | `.agents/skills/` |
-| **OpenAI Codex**   | `AGENTS.md`                       | -                    | -                   | `.codex/skills/`   |
+| **OpenAI Codex**   | `AGENTS.md`                       | -                    | `.codex/agents/*.toml` | Native `.agents/skills/` |
 | **Pi Coding Agent** | `AGENTS.md`                      | `.pi/prompts/`, `.pi/SYSTEM.md`, `.pi/APPEND_SYSTEM.md` | - | `.agents/skills/` |
+| **Qwen Code**      | `AGENTS.md`                       | `.qwen/commands/**/*.md` | `.qwen/agents/*.md` | Native `.agents/skills/` |
+| **Kiro IDE**       | `AGENTS.md`, `.kiro/steering/*.md` | Slash commands from skills and agents | `.kiro/agents/*.{md,json}` | `.kiro/skills/` |
+| **Kilo Code**      | `AGENTS.md`, `.kilocode/rules/*.md` | `.kilo/commands/*.md` | `.kilo/agents/*.md` | Native `.agents/skills/` |
+| **Command Code**  | `AGENTS.md` (or `.commandcode/AGENTS.md` fallback) | `.commandcode/commands/**/*.md` | `.commandcode/agents/*.md` | Native `.agents/skills/` |
 
-AgentSync maintains a **single source of truth** in `.agents/` and creates symlinks to all required
-locations.
+AgentSync maintains a **single source of truth** in `.agents/` and creates symlinks where an agent
+needs an agent-specific path. When an agent supports native discovery, such as Gemini CLI's
+`.agents/skills/` alias, AgentSync avoids a redundant link.
+
+For Gemini CLI, commands are project TOML files, subagents are Markdown files with YAML frontmatter,
+and MCP servers are registered in `.gemini/settings.json`. AgentSync syncs only project-scoped
+commands and subagents, uses native `.agents/skills/` discovery, and preserves unrelated settings
+when merging MCP configuration. If Trusted Folders is enabled, project settings require a trusted
+workspace. See Gemini
+CLI's official [configuration](https://geminicli.com/docs/reference/configuration),
+[skills](https://geminicli.com/docs/cli/skills), [custom commands](https://geminicli.com/docs/cli/custom-commands),
+[subagents](https://geminicli.com/docs/core/subagents), and [MCP](https://geminicli.com/docs/tools/mcp-server)
+documentation.
+
+**Availability:** Google stopped serving Gemini CLI requests for Google AI Pro/Ultra and free
+Gemini Code Assist for individual users on June 18, 2026. Gemini Code Assist Standard/Enterprise
+organizations and paid Gemini or Gemini Enterprise Agent Platform API keys retain access. See
+Google's [transition announcement](https://developers.googleblog.com/an-important-update-transitioning-gemini-cli-to-antigravity-cli).
+
+Codex discovers project instructions from `AGENTS.md` and skills from `.agents/skills/` natively.
+AgentSync syncs custom agent TOML files from `.agents/agents/` to `.codex/agents/` and generates
+MCP server entries in `.codex/config.toml`. Codex custom prompts are deprecated in favor of skills;
+AgentSync does not create project command files. Project `.codex/` configuration is loaded only for
+trusted projects. See OpenAI's official [AGENTS.md guide](https://developers.openai.com/codex/agent-configuration/agents-md),
+[skills](https://developers.openai.com/codex/build-skills), [subagents](https://developers.openai.com/codex/agent-configuration/subagents),
+[custom prompts](https://developers.openai.com/codex/custom-prompts), [configuration](https://developers.openai.com/codex/config-file/config-basic),
+and [MCP](https://developers.openai.com/codex/mcp) documentation.
+
+Antigravity CLI reads root `AGENTS.md`, project skills, rules, and custom agents from their native
+`.agents/` locations. AgentSync leaves those resources in place and generates workspace MCP servers
+in `.agents/mcp_config.json`; it does not modify the global `~/.gemini/config/mcp_config.json`.
+See Google's official [skills](https://antigravity.google/docs/skills),
+[rules](https://antigravity.google/docs/rules), [custom agents](https://antigravity.google/docs/subagents),
+and [MCP](https://antigravity.google/docs/mcp) documentation.
+
+Qwen Code reads project context from `AGENTS.md` (and supports `QWEN.md`), Markdown commands from
+`.qwen/commands/`, and Markdown subagents from `.qwen/agents/`. AgentSync links the canonical
+`.agents/commands/` and `.agents/agents/` resources to those paths; Qwen discovers project skills
+from `.agents/skills/` natively, so no duplicate skills target is created. MCP servers are written
+to project `.qwen/settings.json` while unrelated settings and unmanaged servers are preserved; the
+user-level `~/.qwen/settings.json` is not modified. See Qwen Code's official [context and settings](https://github.com/QwenLM/qwen-code/blob/main/docs/users/configuration/settings.md),
+[commands](https://github.com/QwenLM/qwen-code/blob/main/docs/users/features/commands.md),
+[skills](https://github.com/QwenLM/qwen-code/blob/main/docs/users/features/skills.md),
+[subagents](https://github.com/QwenLM/qwen-code/blob/main/docs/users/features/sub-agents.md), and
+[MCP](https://github.com/QwenLM/qwen-code/blob/main/docs/users/features/mcp.md) documentation.
+
+Kiro IDE reads root and nested `AGENTS.md` files natively, loads workspace steering from
+`.kiro/steering/`, skills from `.kiro/skills/`, and custom agents from `.kiro/agents/` as Markdown
+or JSON. AgentSync links `.agents/rules/`, `.agents/skills/`, and supported `.agents/agents/` files
+to those project locations; skills and agents appear as slash commands, so no separate command-file
+target is configured. MCP servers use `.kiro/settings/mcp.json`; merge preserves unmanaged servers,
+and AgentSync does not modify user-level `~/.kiro/` configuration. See Kiro's official
+[steering](https://kiro.dev/docs/steering), [skills](https://kiro.dev/docs/skills),
+[custom agents](https://kiro.dev/docs/custom-agents/creating), [slash commands](https://kiro.dev/docs/ide/chat/slash-commands),
+and [MCP](https://kiro.dev/docs/mcp/configuration) documentation. Kiro workspace hooks live in
+`.kiro/hooks/*.json` (global hooks are available to CLI V3 under `~/.kiro/hooks/`), but AgentSync
+does not synchronize them because it has no canonical hooks source; see Kiro's official
+[hooks documentation](https://kiro.dev/docs/hooks). Kiro-only MCP options such as `autoApprove`,
+`disabledTools`, and `oauthScopes` are not represented by AgentSync's shared MCP schema.
+
+Cursor reads `AGENTS.md` and `.agents/skills/` natively. AgentSync syncs `.agents/rules/*.mdc`,
+Markdown subagents, and legacy Markdown slash commands to `.cursor/rules/`, `.cursor/agents/`, and
+`.cursor/commands/`; skills are not duplicated. Project MCP servers use `.cursor/mcp.json`, while
+user-level configuration remains untouched. Cursor recommends skills for reusable workflows in
+place of legacy slash commands. See the official [rules](https://cursor.com/docs/rules),
+[skills](https://cursor.com/docs/skills), [subagents](https://cursor.com/docs/subagents),
+[MCP](https://cursor.com/docs/mcp), and [agent workflow](https://cursor.com/blog/agent-best-practices)
+documentation.
+
+GitHub Copilot in VS Code reads `AGENTS.md` and project skills from `.agents/skills/` natively.
+AgentSync syncs shared instructions to `.github/copilot-instructions.md`, path-specific instruction
+files (`*.instructions.md`), custom agents (`*.agent.md`), and prompt files (`*.prompt.md`) to
+`.github/instructions/`, `.github/agents/`, and `.github/prompts/`. Keep the native suffixes and
+`applyTo` frontmatter on targeted instruction files; AgentSync does not duplicate skills or modify
+user-profile configuration. See the official [custom instructions](https://code.visualstudio.com/docs/agent-customization/custom-instructions),
+[custom agents](https://code.visualstudio.com/docs/agent-customization/custom-agents),
+[prompt files](https://code.visualstudio.com/docs/agent-customization/prompt-files), and
+[Agent Skills](https://code.visualstudio.com/docs/agent-customization/agent-skills) documentation.
+
+Kilo Code reads `AGENTS.md` and `.agents/skills/` natively. AgentSync syncs Markdown agents and
+commands to `.kilo/agents/` and `.kilo/commands/`, and rules to `.kilocode/rules/`, which Kilo still
+loads for backwards compatibility. MCP servers use an existing project `kilo.json` or `kilo.jsonc`
+in the root or `.kilo/` directory, otherwise `.kilo/kilo.json`; other project settings and unmanaged servers are
+preserved, while global `~/.config/kilo/kilo.jsonc` is not modified. See
+Kilo Code's official [AGENTS.md](https://kilo.ai/docs/customize/agents-md),
+[skills](https://kilo.ai/docs/customize/skills), [custom agents](https://kilo.ai/docs/customize/custom-subagents),
+[workflows](https://kilo.ai/docs/customize/workflows), [rules](https://kilo.ai/docs/advanced-usage/custom-rules),
+and [MCP](https://kilo.ai/docs/automate/mcp/using-in-kilo-code) documentation.
+
+Command Code reads project `AGENTS.md` instructions, including nested files, and also checks
+`.commandcode/AGENTS.md` as a project fallback. AgentSync uses root `AGENTS.md` as the canonical
+instruction source; `init --wizard` warns if the fallback exists because its content should be
+merged into `.agents/AGENTS.md` before applying. AgentSync syncs Markdown subagents from
+`.agents/agents/` to `.commandcode/agents/` and preserves nested slash-command paths from
+`.agents/commands/` under `.commandcode/commands/`.
+Command Code discovers `.agents/skills/` natively, so AgentSync does not create a duplicate skills
+target; a same-named skill in `.commandcode/skills/` takes precedence. Project MCP uses `.mcp.json`,
+shared with Claude Code, while `~/.commandcode/mcp.json` remains untouched. See the official
+[memory](https://commandcode.ai/docs/memory), [custom agents](https://commandcode.ai/docs/agents),
+[skills](https://commandcode.ai/docs/skills), [MCP](https://commandcode.ai/docs/mcp), and
+[settings](https://commandcode.ai/docs/settings) documentation.
 
 OpenCode custom agent definitions in `.agents/agents/` are synced to `.opencode/agents/`, its
 project-level discovery directory ([official documentation](https://opencode.ai/docs/agents)).
@@ -294,7 +397,7 @@ This creates `.agents/agentsync.toml` with a default configuration.
 
 ### Existing Projects with Agent Files
 
-If you already have agent configuration files scattered across your project (like `CLAUDE.md`, `.cursor/`, or `.github/copilot-instructions.md`), use the interactive wizard:
+If you already have agent configuration files scattered across your project (like `CLAUDE.md`, `.cursor/rules/`, `.cursor/agents/`, `.cursor/commands/`, or `.github/copilot-instructions.md`), use the interactive wizard:
 
 ```bash
 cd your-project
@@ -445,8 +548,8 @@ pattern = "*.agent.md"
 ### MCP Support (Model Context Protocol)
 
 AgentSync can automatically generate MCP configuration files for supported agents (Claude Code,
-GitHub Copilot, OpenAI Codex CLI, Gemini CLI, Cursor, VS Code, OpenCode, Z-Code, MiniMax Code, and
-Junie).
+Command Code, GitHub Copilot, OpenAI Codex CLI, Gemini CLI, Kilo Code, Cursor, VS Code, OpenCode,
+Z-Code, MiniMax Code, and Junie).
 
 This allows you to define MCP servers once in `agentsync.toml` and have them synchronized to all
 agent-specific config files.
@@ -477,10 +580,15 @@ args = ["-y", "@modelcontextprotocol/server-git", "--repository", "."]
 
 <!-- agentsync:mcp:start -->
 - **Claude Code** — `.mcp.json` (agent id: `claude`) — JSON; Standard format
+- **Command Code** — `.mcp.json` (agent id: `commandcode`) — JSON; Project-level standard format; shared with Claude Code
 - **Claude Desktop** — `Global OS-dependent config` (agent id: `claude-desktop`) — JSON; Global; disabled by default
 - **GitHub Copilot** — `.vscode/mcp.json` (agent id: `copilot`) — JSON; Shared with VS Code
 - **OpenAI Codex CLI** — `.codex/config.toml` (agent id: `codex`) — TOML; Maps headers to http_headers
 - **Gemini CLI** — `.gemini/settings.json` (agent id: `gemini`) — JSON; Adds trust: true
+- **Qwen Code** — `.qwen/settings.json` (agent id: `qwen`) — JSON; Standard MCP format; preserves other project settings
+- **Kiro IDE** — `.kiro/settings/mcp.json` (agent id: `kiro`) — JSON; Standard MCP format
+- **Kilo Code** — `.kilo/kilo.json` (agent id: `kilocode`) — JSON; Uses mcp, reuses existing project kilo.json or kilo.jsonc, preserves other settings
+- **Antigravity CLI** — `.agents/mcp_config.json` (agent id: `antigravity`) — JSON; Project-level standard format; uses native .agents/ resources
 - **VS Code** — `.vscode/mcp.json` (agent id: `vscode`) — JSON; Shared with GitHub Copilot
 - **Cursor** — `.cursor/mcp.json` (agent id: `cursor`) — JSON; Standard format
 - **OpenCode** — `opencode.json` (agent id: `opencode`) — JSON; Standard format
@@ -490,7 +598,7 @@ args = ["-y", "@modelcontextprotocol/server-git", "--repository", "."]
 - **Junie** — `.junie/mcp/mcp.json` (agent id: `junie`) — JSON; Standard format; preserves other project settings
 <!-- agentsync:mcp:end -->
 
-AgentSync supports the native MCP agents above. The typed registry and focused CI validator are authoritative.
+AgentSync supports the native MCP agents above. Command Code and Claude Code share the project `.mcp.json` destination. The typed registry and focused CI validator are authoritative.
 
 AgentSync also supports 32+ configurable agents including Windsurf, Cline, Amazon Q, Aider, RooCode, Trae, and more. See the [full list in the documentation](https://dallay.github.io/agentsync/reference/configuration/).
 
@@ -505,7 +613,7 @@ When `merge_strategy = "merge"`:
 1. AgentSync reads the existing config file (if it exists).
 2. It adds servers defined in `agentsync.toml`.
 3. **Conflict Resolution**: If a server name exists in both, the definition in `agentsync.toml` **wins** and overwrites the existing one.
-4. Existing unmanaged servers are preserved. For Junie, the journal tracks AgentSync-managed server names separately from the restore snapshot, so merge also preserves unmanaged servers added after the first apply and removes previously managed servers that are no longer declared. If no servers remain enabled, apply cleans up only a Junie destination already recorded in the journal.
+4. Existing unmanaged servers are preserved. For Pi, Qwen Code, Kiro IDE, Kilo Code, and Junie, the journal tracks AgentSync-managed server names separately from the restore snapshot, so merge also preserves unmanaged servers added after the first apply and removes previously managed servers that are no longer declared. If no servers remain enabled, apply cleans up only a Junie destination already recorded in the journal.
 
 ### Target Types
 

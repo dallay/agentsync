@@ -2,10 +2,10 @@
 
 ## Purpose
 
-Defines how AgentSync detects, migrates, and manages skills, commands, instruction files, and MCP
-configs from all known agents so that `../../../skills` and `.agents/commands/` are the single
-sources of truth and artifacts are automatically symlinked to agent-specific locations out of the
-box.
+Defines how AgentSync detects and migrates agent-specific resources while keeping `.agents/skills/`
+and `.agents/commands/` canonical. Agents that natively discover those paths use them directly;
+AgentSync configures agent-specific sync targets only where required by the agent's documented
+project layout.
 
 ## Requirements
 
@@ -49,9 +49,9 @@ errors.
 
 ### Requirement: Default Config Uses Symlink Type for All Agent Skills Targets
 
-The `DEFAULT_CONFIG` template MUST specify `type = "symlink"` for the skills target of every agent
-that has one (claude, codex, gemini, opencode, and any other agent with a skills target in the
-template).
+The `DEFAULT_CONFIG` template MUST specify `type = "symlink"` for the skills targets it defines
+(Claude Code and OpenCode). Codex and Gemini CLI discover `.agents/skills/` natively and MUST NOT
+have duplicate skills targets.
 
 The `commands` targets MUST remain `type = "symlink-contents"` — this change applies only to skills.
 
@@ -60,9 +60,8 @@ The `commands` targets MUST remain `type = "symlink-contents"` — this change a
 - GIVEN the `DEFAULT_CONFIG` constant
 - WHEN it is parsed as TOML into a `Config` struct
 - THEN the `claude` agent's `skills` target MUST have `sync_type` equal to `Symlink`
-- AND the `codex` agent's `skills` target MUST have `sync_type` equal to `Symlink`
-- AND the `gemini` agent's `skills` target MUST have `sync_type` equal to `Symlink`
 - AND the `opencode` agent's `skills` target MUST have `sync_type` equal to `Symlink`
+- AND the `codex` and `gemini` agents MUST NOT have `skills` targets
 
 #### Scenario: Commands targets remain symlink-contents
 
@@ -276,9 +275,12 @@ contains at least one entry (file or subdirectory).
 
 ### Requirement: Scan Detects Agent Skill Directories
 
-The `AgentFileType` enum MUST include variants for each agent's skill directory: `CursorSkills`,
-`CodexSkills`, `GeminiSkills`, `OpenCodeSkills`, `RooSkills`, `FactorySkills`, `VibeSkills`,
-`AntigravitySkills`.
+The `AgentFileType` enum MUST include variants for each agent-specific skill directory that requires
+migration: `ClaudeSkills`, `CursorSkills`, `GeminiSkills`, `OpenCodeSkills`, `RooSkills`,
+`FactorySkills`, `VibeSkills`, `AntigravitySkills`, and `KiroSkills`. Codex and Antigravity CLI
+discover `.agents/skills/` natively and need no canonical skill target; Kiro IDE uses `.kiro/skills/`
+while Kiro CLI 3.7.1+ also discovers `.agents/skills/`. `.agent/skills/` is retained as a legacy
+Antigravity directory that the wizard can migrate.
 
 The `scan_agent_files()` function MUST detect each agent's skill directory when it exists as a
 directory and contains at least one entry.
@@ -313,10 +315,18 @@ The function MUST NOT report a skill directory that is empty (zero entries).
 #### Scenario: Scan detects skills from multiple agents simultaneously
 
 - GIVEN a project directory containing `.claude/skills/skill-a/SKILL.md`,
-  `.cursor/skills/skill-b/SKILL.md`, and `.codex/skills/skill-c/SKILL.md`
+  `.cursor/skills/skill-b/SKILL.md`, and `.opencode/skills/skill-c/SKILL.md`
 - WHEN `scan_agent_files()` is called on that project root
-- THEN the result MUST include entries for `ClaudeSkills`, `CursorSkills`, and `CodexSkills`
+- THEN the result MUST include entries for `ClaudeSkills`, `CursorSkills`, and `OpenCodeSkills`
 - AND each entry MUST have a distinct `path` value
+
+#### Scenario: Scan detects Kiro workspace skills
+
+- GIVEN a project directory containing `.kiro/skills/review/SKILL.md`
+- WHEN `scan_agent_files()` is called on that project root
+- THEN the result MUST include a `DiscoveredFile` with `file_type` equal to
+  `AgentFileType::KiroSkills`
+- AND the `path` field MUST be `.kiro/skills`
 
 #### Scenario: Scan ignores empty agent skill directory
 
@@ -347,9 +357,9 @@ agent.
 The wizard MUST process skill directories in scan order. If skills from an earlier-scanned agent are
 migrated first, later agents with same-named skills SHALL be skipped with warnings.
 
-The skill migration match arm MUST handle ALL `*Skills` variants (`ClaudeSkills`, `CursorSkills`,
-`CodexSkills`, `GeminiSkills`, `OpenCodeSkills`, `RooSkills`, `FactorySkills`, `VibeSkills`,
-`AntigravitySkills`) using the same copy-contents-with-collision-detection pattern.
+The skill migration match arm MUST handle all agent-specific `*Skills` variants (`ClaudeSkills`,
+`CursorSkills`, `GeminiSkills`, `OpenCodeSkills`, `RooSkills`, `FactorySkills`, `VibeSkills`,
+`AntigravitySkills`, `KiroSkills`) using the same copy-contents-with-collision-detection pattern.
 
 The wizard MUST NOT modify or delete the original skill directories during migration (deletion
 happens only if the user opts into the backup step).
@@ -371,6 +381,12 @@ happens only if the user opts into the backup step).
 - WHEN the user runs `agentsync init --wizard`
 - AND the user selects `.cursor/skills/` for migration
 - THEN `.agents/skills/cursor-tool/SKILL.md` MUST exist with the same content as the original
+
+#### Scenario: Wizard migrates Kiro skills into canonical skills
+
+- GIVEN a project directory containing `.kiro/skills/kiro-tool/SKILL.md`
+- WHEN the user selects `.kiro/skills/` for migration
+- THEN `.agents/skills/kiro-tool/SKILL.md` MUST exist with the same content as the original
 
 #### Scenario: Wizard migrates skills from multiple agents
 
@@ -426,12 +442,19 @@ happens only if the user opts into the backup step).
 - THEN no `RooSkills` entry SHALL appear in the results
 - AND the wizard SHALL NOT offer an empty directory for migration
 
-#### Scenario: All skill variants use same migration pattern
+#### Scenario: Codex discovers canonical project skills natively
 
-- GIVEN a project with `.codex/skills/codex-tool/SKILL.md`
-- WHEN the wizard migrates `CodexSkills`
-- THEN the migration behavior MUST be identical to `ClaudeSkills` migration
-- AND `.agents/skills/codex-tool/SKILL.md` MUST exist with the original content
+- GIVEN a project with `.agents/skills/codex-tool/SKILL.md`
+- WHEN Codex runs in that project
+- THEN AgentSync's default configuration MUST NOT create a `.codex/skills/` target
+- AND the skill MUST remain available at its canonical `.agents/skills/` path for native discovery
+
+#### Scenario: Antigravity CLI discovers canonical project skills natively
+
+- GIVEN a project with `.agents/skills/antigravity-tool/SKILL.md`
+- WHEN Antigravity CLI runs in that project
+- THEN AgentSync's default configuration MUST NOT create an Antigravity-specific skills target
+- AND the skill MUST remain available at its canonical `.agents/skills/` path for native discovery
 
 #### Scenario: Re-init on already-initialized project without force
 
@@ -681,8 +704,9 @@ The `DEFAULT_CONFIG` static string MUST include a `[agents.claude.targets.comman
 - `destination = ".claude/commands"`
 - `type = "symlink-contents"`
 
-The `DEFAULT_CONFIG` MUST include new agent sections for `gemini` and `opencode` with at minimum
-`instructions` and `skills` targets.
+The `DEFAULT_CONFIG` MUST include native project-resource targets for Gemini CLI and OpenCode.
+It MUST also configure Kiro IDE steering, skills, and custom agents at its documented project paths,
+without defining a separate commands target.
 
 The `DEFAULT_CONFIG` MUST remain valid TOML that parses into a `Config` struct without errors.
 
@@ -702,8 +726,15 @@ The `DEFAULT_CONFIG` MUST remain valid TOML that parses into a `Config` struct w
 - THEN there MUST be an `agents` entry keyed `"gemini"`
 - AND the `gemini` agent MUST have an `instructions` target with `destination` containing
   `"GEMINI.md"`
-- AND the `gemini` agent MUST have a `skills` target with `destination` containing
-  `".gemini/skills"`
+- AND the `gemini` agent MUST have `commands` and `agents` targets
+- AND the `gemini` agent MUST NOT have a `skills` target
+
+#### Scenario: DEFAULT_CONFIG uses native Codex project skills and agent paths
+
+- GIVEN the `DEFAULT_CONFIG` constant
+- WHEN it is parsed as TOML into a `Config` struct
+- THEN the `codex` agent MUST NOT have a `skills` target
+- AND its `agents` target MUST sync `agents` to `.codex/agents` with the `*.toml` pattern
 
 #### Scenario: DEFAULT_CONFIG contains OpenCode agent section
 
@@ -715,6 +746,13 @@ The `DEFAULT_CONFIG` MUST remain valid TOML that parses into a `Config` struct w
 - AND the `opencode` agent MUST have a `skills` target with `destination` containing
   `".opencode/skills"`
 
+#### Scenario: DEFAULT_CONFIG contains Kiro IDE workspace targets
+
+- GIVEN the `DEFAULT_CONFIG` constant
+- WHEN it is parsed as TOML into a `Config` struct
+- THEN the `kiro` agent MUST be configured for `.kiro/steering`, `.kiro/skills`, and `.kiro/agents`
+- AND it MUST NOT define a `commands` target
+
 #### Scenario: Fresh init with no existing agent files uses updated DEFAULT_CONFIG
 
 - GIVEN a project directory with no agent files at all (no `../../../../.claude`, no `.cursor/`, no
@@ -722,7 +760,7 @@ The `DEFAULT_CONFIG` MUST remain valid TOML that parses into a `Config` struct w
   files)
 - WHEN the user runs `agentsync init`
 - THEN the generated `../../../agentsync.toml` MUST contain sections for `claude`, `copilot`,
-  `cursor`, `codex`, `gemini`, `opencode`, and `root`
+  `cursor`, `codex`, `gemini`, `opencode`, `kiro`, and `root`
 - AND the `claude` section MUST include `instructions`, `skills`, and `commands` targets
 - AND `.agents/commands/` MUST exist as an empty directory
 
@@ -733,7 +771,8 @@ The `DEFAULT_CONFIG` MUST remain valid TOML that parses into a `Config` struct w
 - THEN parsing MUST succeed without errors
 - AND all existing agent sections (`claude`, `copilot`, `cursor`, `codex`, `root`) MUST still be
   present
-- AND no existing target definitions SHALL be removed or altered
+- AND unrelated target definitions MUST remain unchanged while native-discovery paths and Codex
+  subagent synchronization follow their documented formats
 
 ---
 
@@ -1167,9 +1206,8 @@ rerunning `agentsync apply`.
   instructions source
 - AND the section MUST include the generated instruction destinations `../../../../CLAUDE.md`,
   `.github/copilot-instructions.md`, `GEMINI.md`, and `AGENTS.md`
-- AND the section MUST include the generated skills destinations `../../../../.claude/skills`,
-  `.codex/skills`,
-  `.gemini/skills`, and `.opencode/skills`
+- AND the section MUST include only the generated skills destinations `../../../../.claude/skills`
+  and `.opencode/skills`, not native `.agents/skills/` discoveries
 - AND the section MUST include the generated commands destinations `../../../../.claude/commands`,
   `.gemini/commands`, and `.opencode/command`
 
@@ -1256,8 +1294,8 @@ as the public contract.
 
 1. `DEFAULT_CONFIG` parses as valid TOML and includes `[agents.claude.targets.skills]` with
    `type = "symlink"` (directory symlink).
-2. `DEFAULT_CONFIG` specifies `type = "symlink"` for all agent skills targets (claude, codex,
-   gemini, opencode).
+2. `DEFAULT_CONFIG` specifies `type = "symlink"` for its skills targets (claude and opencode); Codex,
+   Gemini, and Antigravity CLI discover `.agents/skills/` natively and have no duplicate target.
 3. `DEFAULT_CONFIG` keeps `type = "symlink-contents"` for commands targets.
 4. This repo's `../../../agentsync.toml` uses `type = "symlink"` for all skills targets.
 5. `agentsync apply` creates a directory symlink (not a real directory) for skills targets with
@@ -1277,14 +1315,15 @@ as the public contract.
 13. All existing tests continue to pass (no regressions).
 14. New tests cover: template parsing with skills target, scan detection, collision handling, and
     diagnostic warning logic.
-15. `scan_agent_files()` detects skill directories for all 8 agents (Cursor, Codex, Gemini,
-    OpenCode, Roo, Factory, Vibe, Antigravity) when they exist with content, and ignores them when
-    empty or absent.
+15. `scan_agent_files()` detects all 8 agent-specific skill directories that require migration
+    (Claude, Cursor, Gemini, OpenCode, Roo, Factory, Vibe, and legacy Antigravity `.agent/skills/`)
+    when they exist with content, and ignores them when empty or absent. Codex and current
+    Antigravity project skills use the canonical `.agents/skills/` path instead.
 16. `scan_agent_files()` detects command directories for Claude, Gemini, and OpenCode when they
     exist with content.
 17. `scan_agent_files()` detects `.windsurfrules` and `AMPCODE.md` as instruction files.
-18. `scan_agent_files()` detects the presence of 10 agent-specific MCP configuration files/settings
-    paths (e.g., `.cursor/mcp.json`, `../../../../.vscode/mcp.json`) when present.
+18. `scan_agent_files()` detects the presence of 11 agent-specific MCP configuration files/settings
+    paths (e.g., `.agents/mcp_config.json`, `.cursor/mcp.json`, `../../../../.vscode/mcp.json`) when present.
 19. The wizard migrates command directories into `.agents/commands/` with collision detection.
 20. The wizard notes all detected MCP configs with migration suggestion messages without parsing or
     copying them.

@@ -62,7 +62,7 @@ fn native_mcp_registry_has_complete_unique_metadata() {
         .iter()
         .map(McpAgent::documentation)
         .collect();
-    assert_eq!(docs.len(), 12);
+    assert_eq!(docs.len(), 17);
     let mut ids: Vec<_> = docs.iter().map(|doc| doc.id).collect();
     ids.sort_unstable();
     ids.dedup();
@@ -92,6 +92,32 @@ fn native_mcp_registry_has_complete_unique_metadata() {
         doc.id == "pi"
             && doc.destination == ".pi/mcp.json"
             && doc.notes.contains("preserves other project settings")
+    }));
+    assert!(docs.iter().any(|doc| {
+        doc.id == "antigravity" && doc.destination == ".agents/mcp_config.json" && !doc.global
+    }));
+    assert!(docs.iter().any(|doc| {
+        doc.id == "qwen"
+            && doc.destination == ".qwen/settings.json"
+            && doc.notes.contains("preserves other project settings")
+            && !doc.global
+    }));
+    assert!(docs.iter().any(|doc| {
+        doc.id == "kiro" && doc.destination == ".kiro/settings/mcp.json" && !doc.global
+    }));
+    assert!(docs.iter().any(|doc| {
+        doc.id == "kilocode"
+            && doc.destination == ".kilo/kilo.json"
+            && doc
+                .notes
+                .contains("reuses existing project kilo.json or kilo.jsonc")
+            && !doc.global
+    }));
+    assert!(docs.iter().any(|doc| {
+        doc.id == "commandcode"
+            && doc.destination == ".mcp.json"
+            && doc.notes.contains("shared with Claude Code")
+            && !doc.global
     }));
 }
 

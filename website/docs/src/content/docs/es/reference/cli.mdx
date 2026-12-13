@@ -94,7 +94,7 @@ Después de crearla, `agentsync init` usará la plantilla automáticamente, sin 
 
 Con el flag `--wizard`, AgentSync guía el mismo flujo de configuración que se describe en la guía de primeros pasos. El flujo del asistente incluye:
 
-1. Analizar el proyecto en busca de archivos de agentes existentes, incluidos archivos de instrucciones (CLAUDE.md, AGENTS.md, GEMINI.md, .windsurfrules, AMPCODE.md, entre otros), directorios de skills (`.claude/skills/`, `.cursor/skills/`, `.codex/skills/`, `.gemini/skills/`, `.opencode/skills/`, `.roo/skills/`, `.factory/skills/`, `.vibe/skills/`) y configuraciones MCP.
+1. Analizar el proyecto en busca de archivos de agentes existentes, incluidos archivos de instrucciones (CLAUDE.md, AGENTS.md, GEMINI.md, .windsurfrules, AMPCODE.md, entre otros), directorios de skills (`.claude/skills/`, `.cursor/skills/`, `.gemini/skills/`, `.opencode/skills/`, `.roo/skills/`, `.factory/skills/`, `.vibe/skills/`), directorios de comandos y agentes (`.codex/agents/*.toml`, `.gemini/commands/`, `.gemini/agents/`, `.claude/commands/`) y configuraciones MCP como `.agents/mcp_config.json`.
 2. Mostrar los asistentes detectados y permitir que selecciones cuáles configurar.
 3. Crear el directorio canónico `.agents/`.
 4. Para los directorios de skills, copiar su contenido a `.agents/skills/`; detectar colisiones y omitir duplicados con una advertencia.

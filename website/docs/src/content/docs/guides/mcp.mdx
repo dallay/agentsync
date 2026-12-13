@@ -15,6 +15,34 @@ highest-priority scope in this order: local, project, user, then plugin-provided
 complete winning entry rather than merging fields. See Anthropic's
 [MCP scope and precedence](https://code.claude.com/docs/en/mcp).
 
+Command Code also uses the project-root `.mcp.json` with the standard `mcpServers` object. Because
+this path is shared with Claude Code, AgentSync writes the generated servers once for both owners;
+it does not modify Command Code's user-level `~/.commandcode/mcp.json`. See Command Code's official
+[MCP documentation](https://commandcode.ai/docs/mcp).
+
+Antigravity CLI uses `.agents/mcp_config.json` for workspace servers and
+`~/.gemini/config/mcp_config.json` for global servers. AgentSync writes only the workspace file;
+its `mcpServers` JSON format follows Google's [official MCP documentation](https://antigravity.google/docs/mcp).
+
+Qwen Code loads MCP servers from the `mcpServers` object in `.qwen/settings.json` for the project
+and `~/.qwen/settings.json` for the user. AgentSync writes only the project settings file and
+preserves unrelated settings; see Qwen Code's [official MCP documentation](https://github.com/QwenLM/qwen-code/blob/main/docs/users/features/mcp.md).
+
+Kiro IDE loads workspace MCP servers from `.kiro/settings/mcp.json` and user-level servers from
+`~/.kiro/settings/mcp.json`. AgentSync writes only the workspace file; in merge mode it preserves
+unmanaged servers and other existing top-level JSON fields. Kiro IDE and Kiro CLI share the user
+configuration, and `identityProvider` is read only from the user-level file. Kiro-specific server
+options such as `autoApprove`, `disabledTools`, and `oauthScopes` are not represented in AgentSync's
+shared MCP schema; managed entries are regenerated without those fields. See Kiro's
+[official MCP documentation](https://kiro.dev/docs/mcp/configuration).
+
+Kilo Code project MCP servers use the top-level `mcp` object in the project config. AgentSync reuses
+an existing `kilo.json` or `kilo.jsonc` in the project root or `.kilo/`; if none exists, it creates
+`.kilo/kilo.json`. It preserves other Kilo settings, unmanaged servers, and JSONC comments, and does
+not modify `~/.config/kilo/kilo.jsonc`. The generated local/remote server fields follow Kilo's documented
+`type`, `command`/`url`, `environment`/`headers`, and `enabled` schema; see the official
+[MCP configuration](https://kilo.ai/docs/automate/mcp/using-in-kilo-code) documentation.
+
 ## Configuration
 
 Add the `[mcp]` section to your `agentsync.toml`:
@@ -30,8 +58,8 @@ merge_strategy = "merge"
 
 ### Merge Strategy
 
-- **`merge` (Default)**: AgentSync will read the existing agent-specific config file, add the servers defined in your TOML, and preserve unmanaged servers. If a conflict occurs (same server name), the TOML configuration wins. For Pi and Junie, the journal tracks AgentSync-managed server names separately from the restore snapshot. Merge preserves other server names, including entries added after the first apply, and removes previously managed servers that are no longer declared. If no servers remain enabled, `apply` cleans up only a Junie destination already recorded in the journal.
-- **`overwrite`**: AgentSync will replace the MCP server list with the servers defined in your TOML. Formatters that preserve native settings, including Pi and Junie, keep unrelated top-level fields.
+- **`merge` (Default)**: AgentSync will read the existing agent-specific config file, add the servers defined in your TOML, and preserve unmanaged servers. If a conflict occurs (same server name), the TOML configuration wins. For Pi, Qwen Code, Kiro IDE, Kilo Code, and Junie, the journal tracks AgentSync-managed server names separately from the restore snapshot. Merge preserves other server names, including entries added after the first apply, and removes previously managed servers that are no longer declared. If no servers remain enabled, `apply` cleans up only a Junie destination already recorded in the journal.
+- **`overwrite`**: AgentSync will replace the MCP server list with the servers defined in your TOML. Formatters that preserve native settings, including Pi, Qwen Code, Kilo Code, and Junie, keep unrelated top-level fields.
 
 ### Reverting MCP Configurations
 
@@ -44,11 +72,11 @@ Restore is conditional:
 - If the file changed after `apply`, became a symlink, fails journal validation, or the selected agents omit an owner of a shared MCP destination, `revert` preserves the file and journal and reports a skip or error. It does not merge later edits into the snapshot.
 - If an intentional edit blocks a later `apply`, back up the file and use `agentsync apply --rebase-mcp-journal` to explicitly continue. The apply uses the configured merge strategy and refreshes the journal hashes while retaining the original pre-first-apply snapshot and owners. A later `revert` still restores that original snapshot and can discard edits made since the first apply; inspect the MCP config after rebasing.
 
-For a skipped restore, safely save or resolve any later edits and retry `revert` with every recorded owner selected. Copilot and VS Code share `.vscode/mcp.json`, so that file is restored only when every owner recorded for it is included. Restore uses the recorded agent IDs even if an agent or `[mcp]` is now disabled; `--agents` and `default_agents` still control which owners are selected.
+For a skipped restore, safely save or resolve any later edits and retry `revert` with every recorded owner selected. Command Code and Claude Code share `.mcp.json`, and Copilot and VS Code share `.vscode/mcp.json`, so a shared file is restored only when every owner recorded for it is included. Restore uses the recorded agent IDs even if an agent or `[mcp]` is now disabled; `--agents` and `default_agents` still control which owners are selected.
 
 If there is no journal from an earlier AgentSync version, `revert` cannot reconstruct the pre-apply file. It leaves the MCP config as-is and warns when relevant; it does not delete servers based on their names or values. Reverting plugin-generated MCP output uses the same snapshot and does not resolve, materialize, or run plugins.
 
-This snapshot mechanism applies uniformly to all 12 MCP formats, including Claude Desktop (global config), Gemini CLI, OpenCode, Pi, Z-Code, and Junie, whose files carry extra top-level settings alongside the server list. Those settings are preserved by the byte-exact restore, so no format-specific removal logic is needed.
+This snapshot mechanism applies uniformly to all 17 native MCP agent registrations. For formats that carry extra top-level settings alongside the server list, including Claude Desktop, Gemini CLI, OpenCode, Pi, Qwen Code, Kilo Code, Z-Code, and Junie, byte-exact restore preserves those settings without format-specific removal logic.
 
 #### Journal location and privacy
 
@@ -68,10 +96,15 @@ Claude Desktop's MCP config is global, while its journal record belongs to the p
 
 {/* agentsync:mcp:start */}
 - **Claude Code** — `.mcp.json` (agent id: `claude`) — JSON; Standard format
+- **Command Code** — `.mcp.json` (agent id: `commandcode`) — JSON; Project-level standard format; shared with Claude Code
 - **Claude Desktop** — `Global OS-dependent config` (agent id: `claude-desktop`) — JSON; Global; disabled by default
 - **GitHub Copilot** — `.vscode/mcp.json` (agent id: `copilot`) — JSON; Shared with VS Code
 - **OpenAI Codex CLI** — `.codex/config.toml` (agent id: `codex`) — TOML; Maps headers to http_headers
 - **Gemini CLI** — `.gemini/settings.json` (agent id: `gemini`) — JSON; Adds trust: true
+- **Qwen Code** — `.qwen/settings.json` (agent id: `qwen`) — JSON; Standard MCP format; preserves other project settings
+- **Kiro IDE** — `.kiro/settings/mcp.json` (agent id: `kiro`) — JSON; Standard MCP format
+- **Kilo Code** — `.kilo/kilo.json` (agent id: `kilocode`) — JSON; Uses mcp, reuses existing project kilo.json or kilo.jsonc, preserves other settings
+- **Antigravity CLI** — `.agents/mcp_config.json` (agent id: `antigravity`) — JSON; Project-level standard format; uses native .agents/ resources
 - **VS Code** — `.vscode/mcp.json` (agent id: `vscode`) — JSON; Shared with GitHub Copilot
 - **Cursor** — `.cursor/mcp.json` (agent id: `cursor`) — JSON; Standard format
 - **OpenCode** — `opencode.json` (agent id: `opencode`) — JSON; Standard format

@@ -16,9 +16,53 @@ su descubrimiento oficial incluye `.agents/skills/` hasta la raíz del repositor
 evita un destino duplicado. Consulta la documentación oficial de Pi sobre
 [skills](https://docs.pi.dev/latest/skills) y [confianza](https://docs.pi.dev/latest/security).
 
+Gemini CLI también descubre `.agents/skills/` de forma nativa (además de `.gemini/skills/`) y el
+alias `.agents/skills/` tiene prioridad dentro del mismo ámbito. AgentSync utiliza ese alias
+nativo en vez de crear un destino duplicado para Gemini. Consulta la documentación oficial de
+[skills de Gemini CLI](https://geminicli.com/docs/cli/skills).
+
+Codex CLI también descubre las skills del proyecto directamente desde `.agents/skills/`; AgentSync
+no crea un destino separado en `.codex/skills/`. Consulta la documentación oficial de OpenAI sobre
+[skills](https://developers.openai.com/codex/build-skills).
+
+Antigravity CLI también lee directamente las skills del proyecto desde `.agents/skills/` y conserva
+la compatibilidad heredada con `.agent/skills/`. Convierte cada skill automáticamente en un comando
+slash de su TUI; AgentSync no crea un destino separado para skills ni comandos. Antigravity también
+carga las skills de usuario desde `~/.gemini/antigravity-cli/skills/` y `~/.gemini/skills/`, que esta
+configuración de proyecto no modifica. Consulta la documentación oficial de Google sobre
+[skills de Antigravity](https://antigravity.google/docs/skills).
+
+Qwen Code también descubre las skills del proyecto directamente desde `.agents/skills/`, por lo que
+AgentSync no crea un destino de skills duplicado. Qwen también admite `.qwen/skills/`; si hay una
+skill con el mismo nombre, prevalece la de esa carpeta sobre la de `.agents/skills/`. Consulta la
+[documentación oficial de skills](https://github.com/QwenLM/qwen-code/blob/main/docs/users/features/skills.md).
+
+Cursor descubre las skills del proyecto desde `.agents/skills/` y `.cursor/skills/`. AgentSync
+mantiene `.agents/skills/` como ubicación canónica y no crea un destino duplicado para Cursor.
+Consulta la [documentación oficial de Agent Skills de Cursor](https://cursor.com/docs/skills).
+
+El harness Copilot de VS Code también descubre las skills del proyecto desde `.agents/skills/`, así
+que AgentSync no crea un destino duplicado `.github/skills/`. Consulta la
+[documentación oficial de Agent Skills](https://code.visualstudio.com/docs/agent-customization/agent-skills) de Microsoft.
+
+Kilo Code también carga `.agents/skills/` como una ubicación de compatibilidad con Agent Skills,
+por lo que AgentSync conserva esa fuente canónica y no crea un destino duplicado `.kilo/skills/`.
+Consulta la [documentación oficial de skills de Kilo Code](https://kilo.ai/docs/customize/skills).
+
+Command Code descubre las skills del proyecto tanto en `.agents/skills/` como en
+`.commandcode/skills/`. AgentSync mantiene `.agents/skills/` como fuente canónica y no crea un
+destino duplicado; si hay nombres repetidos, prevalece `.commandcode/skills/`. Consulta la
+[documentación oficial de skills de Command Code](https://commandcode.ai/docs/skills).
+
+Kiro IDE usa `.kiro/skills/<name>/SKILL.md` para las skills del workspace y `~/.kiro/skills/` para
+las globales; las del workspace prevalecen. AgentSync enlaza `.agents/skills/` con `.kiro/skills/`
+para que el IDE use la fuente canónica. Kiro CLI 3.7.1+ también descubre `.agents/skills/` y prefiere
+`.kiro/skills/` si hay skills con el mismo nombre en el workspace. Las skills de Kiro también
+aparecen como comandos slash. Consulta la [documentación oficial de skills de Kiro](https://kiro.dev/docs/skills).
+
 ## Migrar skills existentes con el asistente
 
-Si ya tienes skills en directorios específicos de asistentes (`.claude/skills/`, `.cursor/skills/`, `.codex/skills/`, `.gemini/skills/`, `.opencode/skills/`, `.roo/skills/`, `.factory/skills/`, `.vibe/skills/` o `.agent/skills/`), el asistente de `init` las detectará y ofrecerá migrarlas:
+Si ya tienes skills en directorios específicos de asistentes (`.claude/skills/`, `.cursor/skills/`, `.gemini/skills/`, `.opencode/skills/`, `.roo/skills/`, `.factory/skills/`, `.vibe/skills/`, `.agent/skills/`, `.kiro/skills/`, `.kilo/skills/` o `.commandcode/skills/`), el asistente de `init` las detectará y ofrecerá migrarlas:
 
 <CommandTabs command="init --wizard" />
 
@@ -29,7 +73,7 @@ El asistente:
 - **Gestiona colisiones:** si ya existe una skill con el mismo nombre, la omite y muestra una advertencia.
 - **Conserva los originales:** puede crear copias de seguridad de los directorios fuente.
 
-Después de la migración, configura un destino de skills en `agentsync.toml` para que `apply` las sincronice con cada asistente:
+Después de la migración, configura un destino de skills en `agentsync.toml` para los asistentes que necesiten una ruta específica. Gemini CLI, Codex CLI, Antigravity CLI, Qwen Code, Kilo Code y Command Code descubren `.agents/skills/` directamente; Kiro IDE usa el enlace configurado a `.kiro/skills/`, mientras que Kiro CLI 3.7.1+ también descubre `.agents/skills/`:
 
 ```toml
 [agents.claude.targets.skills]
