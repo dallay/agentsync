@@ -121,6 +121,7 @@ agentsync clean
 - **VS Code** — `.vscode/mcp.json` (agent id: `vscode`) — JSON; Shared with GitHub Copilot
 - **Cursor** — `.cursor/mcp.json` (agent id: `cursor`) — JSON; Standard format
 - **OpenCode** — `opencode.json` (agent id: `opencode`) — JSON; Standard format
+- **Pi Coding Agent** — `.pi/mcp.json` (agent id: `pi`) — JSON; Project-level standard format; preserves other project settings
 - **Z-Code** — `.zcode/config.json` (agent id: `zcode`) — JSON; Uses the mcp.servers object and preserves other Z-Code settings
 - **MiniMax Code** — `.mcp.json` (agent id: `minimax`) — JSON; Project-level standard format
 - **Junie** — `.junie/mcp/mcp.json` (agent id: `junie`) — JSON; Standard format; preserves other project settings

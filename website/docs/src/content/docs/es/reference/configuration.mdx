@@ -237,6 +237,16 @@ source = "commands"
 destination = ".claude/commands"
 type = "symlink-contents"
 
+[agents.claude.targets.agents]
+source = "agents"
+destination = ".claude/agents"
+type = "symlink"
+
+[agents.claude.targets.rules]
+source = "rules"
+destination = ".claude/rules"
+type = "symlink"
+
 [agents.claude.targets.monorepo]
 type = "nested-glob"
 source = "." # Search from project root
@@ -268,11 +278,25 @@ Los destinos siguen siendo directorios reales:
 
 `agentsync status` valida esos destinos como directorios contenedores administrados. Si `.agents/commands/` existe, pero no contiene elementos elegibles, el directorio de destino vacío sigue siendo válido y se informa como sincronizado con `0 managed entries expected`.
 
+### Alcance y precedencia de recursos de Claude Code
+
+AgentSync sincroniza únicamente recursos del proyecto; no escribe en `~/.claude/` ni instala plugins del marketplace. Los destinos integrados enlazan `.agents/agents/` con `.claude/agents/` y `.agents/rules/` con `.claude/rules/`, además de los destinos existentes `CLAUDE.md`, `.claude/skills/`, `.claude/commands/` y `.mcp.json`.
+
+| Recurso | Ubicación oficial del proyecto | Descubrimiento y precedencia |
+| :--- | :--- | :--- |
+| Instrucciones | `CLAUDE.md`; `.claude/rules/**/*.md` | Se cargan todos los archivos de instrucciones aplicables; no hay un ganador garantizado si las instrucciones de `CLAUDE.md` entran en conflicto, así que mantenlas coherentes. Las reglas pueden limitarse a rutas con frontmatter. |
+| Skills | `.claude/skills/<name>/SKILL.md` | Definiciones Markdown que se cargan cuando son relevantes o se invocan como comandos slash. Las skills personales están disponibles en todos los proyectos; usa nombres únicos si el comportamiento del proyecto no debe variar según el usuario. Anthropic recomienda skills en lugar de comandos personalizados. |
+| Comandos heredados | `.claude/commands/**/*.md` | Los comandos slash Markdown existentes siguen siendo compatibles; son distintos de los subagentes y servidores MCP. |
+| Subagentes | `.claude/agents/**/*.md` | Archivos Markdown con frontmatter YAML que definen subagentes. Los gestionados prevalecen sobre los del proyecto, estos sobre los personales; si hay nombres duplicados en directorios anidados, gana la definición más cercana al directorio de trabajo. |
+| MCP | `.mcp.json` | Es el ámbito compartido del proyecto. Para servidores con el mismo nombre, Claude Code usa el ámbito de mayor prioridad en este orden: local, proyecto, usuario y plugin; usa la definición ganadora completa en vez de combinar campos. AgentSync solo escribe el archivo del proyecto. |
+
+Consulta la documentación oficial de Anthropic sobre el [directorio del proyecto](https://code.claude.com/docs/en/claude-directory), [instrucciones y reglas](https://code.claude.com/docs/en/memory), [skills y comandos](https://code.claude.com/docs/en/skills), [subagentes](https://code.claude.com/docs/en/sub-agents) y [ámbitos y precedencia de MCP](https://code.claude.com/docs/en/mcp).
+
 ## Matriz de compatibilidad de agentes
 
 AgentSync tiene dos niveles de compatibilidad:
 
-- **Generación MCP nativa** (formateador integrado y comportamiento de combinación): `claude`, `claude-desktop`, `copilot`, `codex`, `gemini`, `cursor`, `vscode`, `opencode`, `zcode`, `minimax`.
+- **Generación MCP nativa** (formateador integrado y comportamiento de combinación): `claude`, `claude-desktop`, `copilot`, `codex`, `gemini`, `cursor`, `vscode`, `opencode`, `pi`, `zcode`, `minimax`, `junie`.
 - **Destinos de sincronización configurables** (reglas/skills mediante symlink): cualquier agente, si declaras entradas `[agents.<name>.targets.*]`.
 
 La matriz siguiente documenta ubicaciones comunes de agentes e indica cuáles puede administrar AgentSync actualmente.
@@ -285,7 +309,7 @@ La matriz siguiente documenta ubicaciones comunes de agentes e indica cuáles pu
 | Amp | `AMPCODE.md` | Sin formateador MCP nativo | Configurable |
 | Antigravity | - | Sin formateador MCP nativo; omite `.agent/rules/`, `.agent/skills/` | Configurable |
 | AugmentCode | - | Sin formateador MCP nativo; omite `.augment/rules/` | Configurable |
-| Claude Code | `CLAUDE.md` | `.mcp.json` (MCP nativo) | Configurable; `.claude/skills/` |
+| Claude Code | `CLAUDE.md`, `.claude/rules/` | `.mcp.json` (MCP nativo, de proyecto); subagentes `.claude/agents/` | `.claude/skills/`; comandos heredados `.claude/commands/` |
 | Claude Desktop | - | Configuración global (MCP nativo); deshabilitado de forma predeterminada | - |
 | Cline | `.clinerules` | Sin formateador MCP nativo | Configurable |
 | Crush | `CRUSH.md` | Sin formateador MCP nativo; omite `.crush.json` | Configurable |
@@ -306,7 +330,7 @@ La matriz siguiente documenta ubicaciones comunes de agentes e indica cuáles pu
 | Open Hands | - | Sin formateador MCP nativo; omite `.openhands/microagents/` | Configurable |
 | OpenAI Codex CLI | `AGENTS.md` | `.codex/config.toml` (MCP nativo) | Configurable; `.codex/skills/` |
 | OpenCode | `AGENTS.md` | `opencode.json` (MCP nativo) | Configurable; `.opencode/skills/` |
-| Pi Coding Agent | - | Sin formateador MCP nativo | Configurable |
+| Pi Coding Agent | `AGENTS.md` | `.pi/mcp.json` (MCP nativo); no tiene subagentes integrados | Descubrimiento nativo de `.agents/skills/`; prompts en `.pi/prompts/`; extensiones en `.pi/extensions/`; prompts de sistema opcionales en `.pi/SYSTEM.md` y `.pi/APPEND_SYSTEM.md` |
 | Qwen Code | - | Sin formateador MCP nativo; omite `.qwen/settings.json` | Configurable |
 | RooCode | - | Sin formateador MCP nativo; omite `.roo/mcp.json`, `.roo/rules/`, `.roo/skills/` | Configurable |
 | Trae AI | - | Sin formateador MCP nativo; omite `.trae/rules/` | Configurable |
@@ -317,6 +341,23 @@ La matriz siguiente documenta ubicaciones comunes de agentes e indica cuáles pu
 | Zed | - | Sin formateador MCP nativo; omite `.zed/settings.json` | Configurable |
 
 **Nota sobre el nombre de archivo de reglas de Cursor:** `.cursor/rules/agentsync.mdc` es la ruta de ejemplo documentada por AgentSync. Puedes usar otro nombre o ruta `.mdc` si lo configuras explícitamente en una entrada `[agents.<name>.targets.*]`.
+
+Pi lee `AGENTS.md` del proyecto como contexto sin requerir confianza; las skills del proyecto en
+`.agents/skills/` y los recursos de proyecto `.pi/` sí están protegidos por esa decisión. Pi descubre
+`.agents/skills/` desde el directorio de trabajo hasta la raíz del repositorio y también admite
+`.pi/skills/`. AgentSync usa la ruta canónica `.agents/skills/` en vez de crear un segundo enlace
+que pudiera duplicar skills. Sincroniza prompts Markdown, extensiones ejecutables y servidores MCP
+JSON en `.pi/prompts/`, `.pi/extensions/` y `.pi/mcp.json`; las fuentes
+opcionales `.agents/pi/SYSTEM.md` y `.agents/pi/APPEND_SYSTEM.md` se enlazan a sus archivos
+correspondientes en `.pi/`. El primero reemplaza el prompt de sistema predeterminado de Pi; el
+segundo agrega instrucciones. Pi carga los recursos de proyecto `.pi/` solo después de otorgar
+confianza al proyecto; entonces, cada archivo de prompt de sistema del proyecto prevalece sobre su
+archivo correspondiente en `~/.pi/agent/`, sin combinarse. AgentSync no modifica la configuración
+de usuario `~/.pi/agent/`. Las extensiones se ejecutan dentro del proceso de Pi, así que revísalas
+antes de otorgar confianza. Pi no tiene una función integrada de subagentes. Consulta la
+documentación oficial de Pi sobre [configuración](https://docs.pi.dev/latest/configuration),
+[skills](https://docs.pi.dev/latest/skills), [extensiones](https://docs.pi.dev/latest/extensions),
+[confianza y seguridad](https://docs.pi.dev/latest/security) y [MCP](https://docs.pi.dev/latest/mcp).
 
 ### Qué significa «configurable» en la práctica
 

@@ -19,7 +19,7 @@ marker = "AI Agent Symlinks"
 # =============================================================================
 # Define MCP servers once here, and AgentSync will generate the appropriate
 # config files for each AI agent (Claude, Copilot, Codex, Cursor, Gemini, MiniMax Code, VS Code,
-# OpenCode, and Z-Code).
+# OpenCode, Pi, and Z-Code).
 #
 # [mcp]
 # enabled = true
@@ -70,6 +70,16 @@ source = "command"
 destination = ".claude/commands"
 type = "symlink-contents"
 pattern = "*"
+
+[agents.claude.targets.agents]
+source = "agents"
+destination = ".claude/agents"
+type = "symlink"
+
+[agents.claude.targets.rules]
+source = "rules"
+destination = ".claude/rules"
+type = "symlink"
 
 # -----------------------------------------------------------------------------
 # GitHub Copilot
@@ -186,6 +196,38 @@ source = "agents"
 destination = ".opencode/agents"
 type = "symlink-contents"
 pattern = "*"
+
+# -----------------------------------------------------------------------------
+# Pi Coding Agent
+# -----------------------------------------------------------------------------
+# Pi reads root AGENTS.md and canonical .agents/skills directly; it has no
+# built-in custom-agent format. Project prompts, system prompts, and extensions
+# use .pi/ paths; system prompt sources are optional under .agents/pi/.
+[agents.pi]
+enabled = true
+description = "Pi Coding Agent - Minimal extensible coding agent"
+
+[agents.pi.targets.prompts]
+source = "command"
+destination = ".pi/prompts"
+type = "symlink-contents"
+pattern = "*.md"
+
+[agents.pi.targets.extensions]
+source = "extensions"
+destination = ".pi/extensions"
+type = "symlink-contents"
+pattern = "*"
+
+[agents.pi.targets.system_prompt]
+source = "pi/SYSTEM.md"
+destination = ".pi/SYSTEM.md"
+type = "symlink"
+
+[agents.pi.targets.append_system_prompt]
+source = "pi/APPEND_SYSTEM.md"
+destination = ".pi/APPEND_SYSTEM.md"
+type = "symlink"
 
 # -----------------------------------------------------------------------------
 # Antigravity - High-performance AI coding CLI

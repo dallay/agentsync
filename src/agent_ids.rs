@@ -43,6 +43,7 @@ pub fn canonical_mcp_agent_id(id: &str) -> Option<&'static str> {
         "vscode" | "vs-code" | "vs_code" => Some("vscode"),
         "cursor" => Some("cursor"),
         "opencode" | "open-code" | "open_code" => Some("opencode"),
+        "pi" | "pi-coding" | "pi_coding" | "pi-coding-agent" | "pi_coding_agent" => Some("pi"),
         "junie" => Some("junie"),
         "zcode" | "z-code" | "z_code" => Some("zcode"),
         "minimax" | "minimax-code" | "minimax_code" | "minimaxcode" => Some("minimax"),
@@ -109,7 +110,7 @@ pub fn agent_convention_filename(agent_name: &str) -> Option<&'static str> {
         "gemini" => Some("GEMINI.md"),
         "cursor" => Some(".cursor/rules/agentsync.mdc"),
         "windsurf" => Some(".windsurfrules"),
-        "opencode" | "zcode" | "minimax" => Some("AGENTS.md"),
+        "opencode" | "zcode" | "minimax" | "pi" => Some("AGENTS.md"),
         "crush" => Some("CRUSH.md"),
         "warp" => Some("WARP.md"),
         "amp" => Some("AMPCODE.md"),
@@ -124,12 +125,17 @@ pub fn agent_convention_filename(agent_name: &str) -> Option<&'static str> {
 pub fn known_ignore_patterns(agent_name: &str) -> &'static [&'static str] {
     // Check native MCP agents first
     //
-    // Skills paths omit the trailing slash: agent targets symlink the whole
-    // skills directory, and git only applies a trailing-slash pattern to real
-    // directories, never to symlinks.
+    // Full-directory symlinks omit the trailing slash; Git applies trailing-
+    // slash patterns only to real directories, never to symlinks.
     if let Some(canonical) = canonical_mcp_agent_id(agent_name) {
         return match canonical {
-            "claude" => &[".mcp.json", ".claude/commands/", ".claude/skills"],
+            "claude" => &[
+                ".mcp.json",
+                ".claude/agents",
+                ".claude/commands/",
+                ".claude/rules",
+                ".claude/skills",
+            ],
             "claude-desktop" => &[],
             "copilot" => &[".vscode/mcp.json"],
             "codex" => &[".codex/config.toml"],
@@ -145,6 +151,13 @@ pub fn known_ignore_patterns(agent_name: &str) -> &'static [&'static str] {
                 ".opencode/commands/",
                 ".opencode/skills",
                 ".opencode/agents",
+            ],
+            "pi" => &[
+                ".pi/APPEND_SYSTEM.md",
+                ".pi/SYSTEM.md",
+                ".pi/extensions",
+                ".pi/mcp.json",
+                ".pi/prompts",
             ],
             "junie" => &[".junie/"],
             "zcode" => &[".zcode/config.json", ".zcode/commands/"],
@@ -275,6 +288,8 @@ mod tests {
             known_ignore_patterns("vs-code")
         );
         assert!(known_ignore_patterns("junie").contains(&".junie/"));
+        assert!(known_ignore_patterns("claude").contains(&".claude/agents"));
+        assert!(known_ignore_patterns("claude").contains(&".claude/rules"));
     }
 
     #[test]
@@ -362,6 +377,23 @@ mod tests {
         assert_eq!(canonical_configurable_agent_id("grok"), Some("grok"));
         assert_eq!(canonical_configurable_agent_id("junie"), Some("junie"));
         assert_eq!(canonical_configurable_agent_id("unknown-xyz"), None);
+    }
+
+    #[test]
+    fn test_pi_is_a_native_mcp_agent_with_project_ignore_patterns() {
+        assert_eq!(canonical_mcp_agent_id("pi"), Some("pi"));
+        assert_eq!(canonical_mcp_agent_id("pi-coding-agent"), Some("pi"));
+        assert_eq!(agent_convention_filename("pi"), Some("AGENTS.md"));
+        assert_eq!(
+            known_ignore_patterns("pi"),
+            &[
+                ".pi/APPEND_SYSTEM.md",
+                ".pi/SYSTEM.md",
+                ".pi/extensions",
+                ".pi/mcp.json",
+                ".pi/prompts",
+            ]
+        );
     }
 
     // -------------------------------------------------------------------------

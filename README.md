@@ -83,7 +83,7 @@ Different AI coding tools expect configuration files in various locations:
 
 | Tool               | Instructions                      | Commands             | Agents              | Skills             |
 |--------------------|-----------------------------------|----------------------|---------------------|--------------------|
-| **Claude Code**    | `CLAUDE.md`                       | `.claude/commands/`  | -                   | `.claude/skills/`  |
+| **Claude Code**    | `CLAUDE.md`, `.claude/rules/`     | `.claude/commands/` (legacy) | `.claude/agents/` | `.claude/skills/`  |
 | **GitHub Copilot** | `.github/copilot-instructions.md` | -                    | `.github/agents/`   | -                  |
 | **Gemini CLI**     | `GEMINI.md`                       | `.gemini/commands/`  | -                   | `.gemini/skills/`  |
 | **Cursor**         | `.cursor/rules/agentsync.mdc`     | -                    | -                   | `.cursor/skills/`  |
@@ -92,12 +92,40 @@ Different AI coding tools expect configuration files in various locations:
 | **Z-Code**         | `AGENTS.md`                       | `.zcode/commands/`   | -                   | `.agents/skills/`  |
 | **MiniMax Code**   | `AGENTS.md`                       | skills as `/commands` | -                  | `.agents/skills/` |
 | **OpenAI Codex**   | `AGENTS.md`                       | -                    | -                   | `.codex/skills/`   |
+| **Pi Coding Agent** | `AGENTS.md`                      | `.pi/prompts/`, `.pi/SYSTEM.md`, `.pi/APPEND_SYSTEM.md` | - | `.agents/skills/` |
 
 AgentSync maintains a **single source of truth** in `.agents/` and creates symlinks to all required
 locations.
 
 OpenCode custom agent definitions in `.agents/agents/` are synced to `.opencode/agents/`, its
 project-level discovery directory ([official documentation](https://opencode.ai/docs/agents)).
+
+Claude Code reads project instructions from `CLAUDE.md` and `.claude/rules/**/*.md`, skills from
+`.claude/skills/`, subagents from `.claude/agents/`, legacy slash commands from
+`.claude/commands/`, and project MCP servers from `.mcp.json`. AgentSync links `.agents/rules/`
+and `.agents/agents/` to the corresponding project directories; it does not install plugins or
+modify `~/.claude/`. Skills are the recommended successor to custom commands, but existing command
+files remain supported. All applicable `CLAUDE.md` instructions are loaded, so keep conflicting
+instructions consistent; for duplicate subagent names in nested project directories, Claude Code
+uses the definition nearest the working directory. See the official [directory guide](https://code.claude.com/docs/en/claude-directory),
+[skills](https://code.claude.com/docs/en/skills), [subagents](https://code.claude.com/docs/en/sub-agents),
+[MCP](https://code.claude.com/docs/en/mcp), and [features overview](https://code.claude.com/docs/en/features-overview).
+
+Pi reads the root `AGENTS.md` as context without requiring trust; project `.agents/skills/` are
+trust-gated. Pi also supports `.pi/skills/`, but its official skill discovery includes
+`.agents/skills/` from the working directory through the repository root, so AgentSync uses the
+canonical directory directly rather than creating a duplicate link. AgentSync syncs Markdown
+commands as Pi prompt templates in `.pi/prompts/`, extensions to `.pi/extensions/`, and MCP
+servers to `.pi/mcp.json`. Extensions execute inside Pi's process, so review them before trusting
+a project. Optional `.agents/pi/SYSTEM.md` and
+`.agents/pi/APPEND_SYSTEM.md` sources link to the project prompt files: the first replaces Pi's
+default system prompt and the second appends to it. Pi loads project `.pi/` configuration only
+after project trust is granted; a trusted project prompt file takes precedence over its matching
+user-level file. AgentSync does not modify `~/.pi/agent/`, and Pi has no built-in subagent facility.
+See Pi's official [configuration](https://docs.pi.dev/latest/configuration),
+[skills](https://docs.pi.dev/latest/skills), [extensions](https://docs.pi.dev/latest/extensions),
+[security and project trust](https://docs.pi.dev/latest/security), and
+[MCP](https://docs.pi.dev/latest/mcp) documentation.
 
 ## Features
 
@@ -456,6 +484,7 @@ args = ["-y", "@modelcontextprotocol/server-git", "--repository", "."]
 - **VS Code** — `.vscode/mcp.json` (agent id: `vscode`) — JSON; Shared with GitHub Copilot
 - **Cursor** — `.cursor/mcp.json` (agent id: `cursor`) — JSON; Standard format
 - **OpenCode** — `opencode.json` (agent id: `opencode`) — JSON; Standard format
+- **Pi Coding Agent** — `.pi/mcp.json` (agent id: `pi`) — JSON; Project-level standard format; preserves other project settings
 - **Z-Code** — `.zcode/config.json` (agent id: `zcode`) — JSON; Uses the mcp.servers object and preserves other Z-Code settings
 - **MiniMax Code** — `.mcp.json` (agent id: `minimax`) — JSON; Project-level standard format
 - **Junie** — `.junie/mcp/mcp.json` (agent id: `junie`) — JSON; Standard format; preserves other project settings

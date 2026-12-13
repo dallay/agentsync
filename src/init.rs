@@ -170,7 +170,7 @@ marker = "AI Agent Symlinks"
 # =============================================================================
 # Define MCP servers once here, and AgentSync will generate the appropriate
 # config files for each AI agent (Claude, Copilot, Codex, Cursor, Gemini, MiniMax Code, VS Code,
-# OpenCode, and Z-Code).
+# OpenCode, Pi, and Z-Code).
 #
 # [mcp]
 # enabled = true
@@ -219,6 +219,16 @@ type = "symlink"
 source = "commands"
 destination = ".claude/commands"
 type = "symlink-contents"
+
+[agents.claude.targets.agents]
+source = "agents"
+destination = ".claude/agents"
+type = "symlink"
+
+[agents.claude.targets.rules]
+source = "rules"
+destination = ".claude/rules"
+type = "symlink"
 
 # -----------------------------------------------------------------------------
 # Claude Desktop (MCP servers only - syncs to global config)
@@ -333,6 +343,38 @@ type = "symlink-contents"
 pattern = "*"
 
 # -----------------------------------------------------------------------------
+# Pi Coding Agent
+# -----------------------------------------------------------------------------
+# Pi reads the root AGENTS.md and canonical .agents/skills directly. It has no
+# built-in custom-agent format; project prompts and extensions use .pi/ paths.
+# Optional system prompts are sourced from .agents/pi/.
+[agents.pi]
+enabled = true
+description = "Pi Coding Agent - Minimal extensible coding agent"
+
+[agents.pi.targets.prompts]
+source = "commands"
+destination = ".pi/prompts"
+type = "symlink-contents"
+pattern = "*.md"
+
+[agents.pi.targets.extensions]
+source = "extensions"
+destination = ".pi/extensions"
+type = "symlink-contents"
+pattern = "*"
+
+[agents.pi.targets.system_prompt]
+source = "pi/SYSTEM.md"
+destination = ".pi/SYSTEM.md"
+type = "symlink"
+
+[agents.pi.targets.append_system_prompt]
+source = "pi/APPEND_SYSTEM.md"
+destination = ".pi/APPEND_SYSTEM.md"
+type = "symlink"
+
+# -----------------------------------------------------------------------------
 # Root AGENTS.md
 # -----------------------------------------------------------------------------
 [agents.root]
@@ -400,6 +442,9 @@ pub fn init(project_root: &Path, force: bool, config_content: &str) -> Result<()
     create_directory_if_missing(&commands_dir)?;
 
     create_directory_if_missing(&agents_dir.join("agents"))?;
+    create_directory_if_missing(&agents_dir.join("rules"))?;
+    create_directory_if_missing(&agents_dir.join("pi"))?;
+    create_directory_if_missing(&agents_dir.join("extensions"))?;
 
     // Create config file
     if config_path.exists() && !force {
@@ -481,7 +526,10 @@ enum AgentFileType {
     VibeSkills,
     AntigravitySkills,
     // Agent definition directories (contents merged into .agents/agents/ on migration)
+    ClaudeAgents,
     OpenCodeAgents,
+    // Rule directories (contents merged into .agents/rules/ on migration)
+    ClaudeRules,
     // Command directories (contents merged into .agents/commands/ on migration)
     ClaudeCommands,
     GeminiCommands,
@@ -501,6 +549,9 @@ enum AgentFileType {
     KilocodeMcpConfig,
     FactoryMcpConfig,
     OpenCodeConfig,
+    PiSystemPrompt,
+    PiAppendSystemPrompt,
+    PiMcpConfig,
     Other,
 }
 
@@ -588,6 +639,20 @@ fn scan_native_mcp_agents(project_root: &Path, discovered: &mut Vec<DiscoveredFi
         ".claude/commands",
         AgentFileType::ClaudeCommands,
         "Claude Code commands (.claude/commands/)",
+        discovered,
+    )?;
+    discover_dir_with_content(
+        project_root,
+        ".claude/agents",
+        AgentFileType::ClaudeAgents,
+        "Claude Code subagents (.claude/agents/)",
+        discovered,
+    )?;
+    discover_dir_with_content(
+        project_root,
+        ".claude/rules",
+        AgentFileType::ClaudeRules,
+        "Claude Code rules (.claude/rules/)",
         discovered,
     )?;
 
@@ -687,6 +752,27 @@ fn scan_native_mcp_agents(project_root: &Path, discovered: &mut Vec<DiscoveredFi
         "opencode.json",
         AgentFileType::OpenCodeConfig,
         "opencode.json (OpenCode configuration)",
+        discovered,
+    );
+    discover_file(
+        project_root,
+        ".pi/mcp.json",
+        AgentFileType::PiMcpConfig,
+        ".pi/mcp.json (Pi MCP configuration)",
+        discovered,
+    );
+    discover_file(
+        project_root,
+        ".pi/SYSTEM.md",
+        AgentFileType::PiSystemPrompt,
+        ".pi/SYSTEM.md (Pi project system prompt)",
+        discovered,
+    );
+    discover_file(
+        project_root,
+        ".pi/APPEND_SYSTEM.md",
+        AgentFileType::PiAppendSystemPrompt,
+        ".pi/APPEND_SYSTEM.md (Pi appended system prompt)",
         discovered,
     );
 
@@ -1826,8 +1912,12 @@ fn migrate_file(
         | AgentFileType::AntigravitySkills => copy_entries_to_dest(&src_path, skills_dir, "skill"),
 
         // Agent definition directories
-        AgentFileType::OpenCodeAgents => {
+        AgentFileType::ClaudeAgents | AgentFileType::OpenCodeAgents => {
             copy_entries_to_dest(&src_path, &agents_dir.join("agents"), "agent")
+        }
+
+        AgentFileType::ClaudeRules => {
+            copy_entries_to_dest(&src_path, &agents_dir.join("rules"), "rule")
         }
 
         // Command directories
@@ -1875,6 +1965,39 @@ fn migrate_file(
             }
         }
 
+        AgentFileType::PiSystemPrompt | AgentFileType::PiAppendSystemPrompt => {
+            let file_name = src_path
+                .file_name()
+                .context("Pi system prompt has no filename")?;
+            let dest_path = agents_dir.join("pi").join(file_name);
+            match dest_path.symlink_metadata() {
+                Ok(_) => {
+                    println!(
+                        "  {} Skipped: Pi system prompt '{}' already exists in .agents/pi/",
+                        "⚠".yellow(),
+                        file_name.to_string_lossy()
+                    );
+                    Ok((0, 1))
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    if let Some(parent) = dest_path.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::copy(&src_path, &dest_path)?;
+                    println!(
+                        "  {} Copied Pi system prompt: {} → .agents/pi/{}",
+                        "✔".green(),
+                        file.path.display(),
+                        file_name.to_string_lossy()
+                    );
+                    Ok((1, 0))
+                }
+                Err(error) => Err(error).with_context(|| {
+                    format!("Failed to inspect destination: {}", dest_path.display())
+                }),
+            }
+        }
+
         // Single-file configs
         AgentFileType::AiderConfig
         | AgentFileType::FirebenderConfig
@@ -1913,7 +2036,8 @@ fn migrate_file(
         | AgentFileType::AmazonQMcpConfig
         | AgentFileType::KilocodeMcpConfig
         | AgentFileType::FactoryMcpConfig
-        | AgentFileType::OpenCodeConfig => {
+        | AgentFileType::OpenCodeConfig
+        | AgentFileType::PiMcpConfig => {
             println!(
                 "  {} Note: {} detected. You can configure MCP servers in agentsync.toml",
                 "ℹ".blue(),
@@ -2141,6 +2265,7 @@ fn perform_wizard_backup(
                 | AgentFileType::KilocodeMcpConfig
                 | AgentFileType::FactoryMcpConfig
                 | AgentFileType::OpenCodeConfig
+                | AgentFileType::PiMcpConfig
                 | AgentFileType::Other
         ) {
             continue;
@@ -2365,6 +2490,9 @@ pub fn init_wizard(project_root: &Path, force: bool, template_path: Option<&Path
     create_directory_if_missing(&commands_dir)?;
 
     create_directory_if_missing(&agents_dir.join("agents"))?;
+    create_directory_if_missing(&agents_dir.join("rules"))?;
+    create_directory_if_missing(&agents_dir.join("pi"))?;
+    create_directory_if_missing(&agents_dir.join("extensions"))?;
 
     let config_path = agents_dir.join("agentsync.toml");
     let can_write_config = force || !config_path.exists();
@@ -2537,7 +2665,7 @@ mod tests {
     }
 
     #[test]
-    fn test_init_creates_skill_and_agent_directories() {
+    fn test_init_creates_skill_agent_and_extension_directories() {
         let temp_dir = TempDir::new().unwrap();
 
         init(temp_dir.path(), false, DEFAULT_CONFIG).unwrap();
@@ -2548,6 +2676,9 @@ mod tests {
         let custom_agents_dir = temp_dir.path().join(".agents").join("agents");
         assert!(custom_agents_dir.exists());
         assert!(custom_agents_dir.is_dir());
+        let extensions_dir = temp_dir.path().join(".agents").join("extensions");
+        assert!(extensions_dir.exists());
+        assert!(extensions_dir.is_dir());
     }
 
     #[test]
@@ -4148,6 +4279,136 @@ type = "symlink"
     }
 
     #[test]
+    fn test_scan_agent_files_finds_claude_agents_and_rules() {
+        let temp_dir = TempDir::new().unwrap();
+        fs::create_dir_all(temp_dir.path().join(".claude/agents")).unwrap();
+        fs::write(
+            temp_dir.path().join(".claude/agents/reviewer.md"),
+            "---\nname: reviewer\n---\nReview changes.",
+        )
+        .unwrap();
+        fs::create_dir_all(temp_dir.path().join(".claude/rules/backend")).unwrap();
+        fs::write(
+            temp_dir.path().join(".claude/rules/backend/style.md"),
+            "Use the project style.",
+        )
+        .unwrap();
+
+        let discovered = scan_agent_files(temp_dir.path()).unwrap();
+
+        assert!(discovered.iter().any(|file| {
+            file.file_type == AgentFileType::ClaudeAgents
+                && file.path == Path::new(".claude/agents")
+        }));
+        assert!(discovered.iter().any(|file| {
+            file.file_type == AgentFileType::ClaudeRules && file.path == Path::new(".claude/rules")
+        }));
+    }
+
+    #[test]
+    fn test_migrate_claude_agents_and_nested_rules_to_canonical_sources() {
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = temp_dir.path();
+        let agents_dir = project_root.join(".agents");
+        let claude_agents = project_root.join(".claude/agents");
+        let claude_rules = project_root.join(".claude/rules");
+        fs::create_dir_all(&claude_agents).unwrap();
+        fs::create_dir_all(claude_rules.join("backend")).unwrap();
+        fs::create_dir_all(agents_dir.join("agents")).unwrap();
+        fs::create_dir_all(agents_dir.join("rules")).unwrap();
+        fs::write(
+            claude_agents.join("reviewer.md"),
+            "---\nname: reviewer\n---\nReview changes.",
+        )
+        .unwrap();
+        fs::write(
+            claude_rules.join("backend/style.md"),
+            "Use the project style.",
+        )
+        .unwrap();
+        let discovered = [
+            DiscoveredFile {
+                path: PathBuf::from(".claude/agents"),
+                file_type: AgentFileType::ClaudeAgents,
+                display_name: "Claude Code subagents".to_string(),
+            },
+            DiscoveredFile {
+                path: PathBuf::from(".claude/rules"),
+                file_type: AgentFileType::ClaudeRules,
+                display_name: "Claude Code rules".to_string(),
+            },
+        ];
+
+        for file in &discovered {
+            migrate_file(
+                file,
+                project_root,
+                &agents_dir,
+                &agents_dir.join("skills"),
+                &agents_dir.join("commands"),
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            fs::read_to_string(agents_dir.join("agents/reviewer.md")).unwrap(),
+            "---\nname: reviewer\n---\nReview changes."
+        );
+        assert_eq!(
+            fs::read_to_string(agents_dir.join("rules/backend/style.md")).unwrap(),
+            "Use the project style."
+        );
+    }
+
+    #[test]
+    fn test_pi_project_system_prompts_are_discovered_and_migrated() {
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = temp_dir.path();
+        let pi_dir = project_root.join(".pi");
+        let agents_dir = project_root.join(".agents");
+        fs::create_dir_all(&pi_dir).unwrap();
+        fs::create_dir_all(agents_dir.join("pi")).unwrap();
+        fs::write(pi_dir.join("SYSTEM.md"), "Replace the default prompt.").unwrap();
+        fs::write(
+            pi_dir.join("APPEND_SYSTEM.md"),
+            "Append project instructions.",
+        )
+        .unwrap();
+
+        let discovered = scan_agent_files(project_root).unwrap();
+        let pi_prompts: Vec<_> = discovered
+            .iter()
+            .filter(|file| {
+                matches!(
+                    file.file_type,
+                    AgentFileType::PiSystemPrompt | AgentFileType::PiAppendSystemPrompt
+                )
+            })
+            .collect();
+        assert_eq!(pi_prompts.len(), 2);
+
+        for file in pi_prompts {
+            migrate_file(
+                file,
+                project_root,
+                &agents_dir,
+                &agents_dir.join("skills"),
+                &agents_dir.join("commands"),
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            fs::read_to_string(agents_dir.join("pi/SYSTEM.md")).unwrap(),
+            "Replace the default prompt."
+        );
+        assert_eq!(
+            fs::read_to_string(agents_dir.join("pi/APPEND_SYSTEM.md")).unwrap(),
+            "Append project instructions."
+        );
+    }
+
+    #[test]
     fn test_migrate_opencode_agents_preserves_existing_entries() {
         let temp_dir = TempDir::new().unwrap();
         let project_root = temp_dir.path();
@@ -4445,6 +4706,23 @@ type = "symlink"
         assert_eq!(entry[0].path.to_str().unwrap(), "opencode.json");
     }
 
+    #[test]
+    fn test_scan_agent_files_finds_pi_mcp_config() {
+        let temp_dir = TempDir::new().unwrap();
+        let pi_dir = temp_dir.path().join(".pi");
+        fs::create_dir_all(&pi_dir).unwrap();
+        fs::write(pi_dir.join("mcp.json"), "{}").unwrap();
+
+        let discovered = scan_agent_files(temp_dir.path()).unwrap();
+
+        let entry: Vec<_> = discovered
+            .iter()
+            .filter(|file| file.file_type == AgentFileType::PiMcpConfig)
+            .collect();
+        assert_eq!(entry.len(), 1);
+        assert_eq!(entry[0].path.to_str().unwrap(), ".pi/mcp.json");
+    }
+
     // ==========================================================================
     // UNIVERSAL AGENT ADOPTION — DEFAULT_CONFIG TESTS
     // ==========================================================================
@@ -4487,6 +4765,29 @@ type = "symlink"
                 .destination
                 .contains(".opencode/skills")
         );
+    }
+
+    #[test]
+    fn test_default_config_contains_pi_native_targets() {
+        let config: crate::config::Config = toml::from_str(DEFAULT_CONFIG).unwrap();
+
+        let pi = &config.agents["pi"];
+        assert!(pi.enabled);
+        assert_eq!(pi.targets["prompts"].source, "commands");
+        assert_eq!(pi.targets["prompts"].destination, ".pi/prompts");
+        assert_eq!(
+            pi.targets["prompts"].sync_type,
+            crate::config::SyncType::SymlinkContents
+        );
+        assert_eq!(pi.targets["prompts"].pattern.as_deref(), Some("*.md"));
+        assert_eq!(pi.targets["extensions"].source, "extensions");
+        assert_eq!(pi.targets["extensions"].destination, ".pi/extensions");
+        assert_eq!(
+            pi.targets["extensions"].sync_type,
+            crate::config::SyncType::SymlinkContents
+        );
+        assert!(!pi.targets.contains_key("skills"));
+        assert!(!pi.targets.contains_key("agents"));
     }
 
     #[test]

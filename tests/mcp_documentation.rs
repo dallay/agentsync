@@ -62,7 +62,7 @@ fn native_mcp_registry_has_complete_unique_metadata() {
         .iter()
         .map(McpAgent::documentation)
         .collect();
-    assert_eq!(docs.len(), 11);
+    assert_eq!(docs.len(), 12);
     let mut ids: Vec<_> = docs.iter().map(|doc| doc.id).collect();
     ids.sort_unstable();
     ids.dedup();
@@ -86,6 +86,11 @@ fn native_mcp_registry_has_complete_unique_metadata() {
     assert!(docs.iter().any(|doc| {
         doc.id == "junie"
             && doc.destination == ".junie/mcp/mcp.json"
+            && doc.notes.contains("preserves other project settings")
+    }));
+    assert!(docs.iter().any(|doc| {
+        doc.id == "pi"
+            && doc.destination == ".pi/mcp.json"
             && doc.notes.contains("preserves other project settings")
     }));
 }

@@ -71,6 +71,8 @@ pub enum McpAgent {
     Cursor,
     /// OpenCode (opencode.json)
     OpenCode,
+    /// Pi Coding Agent (.pi/mcp.json)
+    Pi,
     /// Z-Code (.zcode/config.json)
     ZCode,
     /// MiniMax Code (.mcp.json)
@@ -156,6 +158,14 @@ impl McpAgent {
                 global: false,
                 notes: "Standard format",
             },
+            Self::Pi => McpAgentDocumentation {
+                id: "pi",
+                name: "Pi Coding Agent",
+                destination: ".pi/mcp.json",
+                format: "JSON",
+                global: false,
+                notes: "Project-level standard format; preserves other project settings",
+            },
             Self::ZCode => McpAgentDocumentation {
                 id: "zcode",
                 name: "Z-Code",
@@ -193,6 +203,7 @@ impl McpAgent {
             McpAgent::VsCode,
             McpAgent::Cursor,
             McpAgent::OpenCode,
+            McpAgent::Pi,
             McpAgent::ZCode,
             McpAgent::MiniMax,
             McpAgent::Junie,
@@ -210,6 +221,7 @@ impl McpAgent {
             McpAgent::VsCode => "vscode",
             McpAgent::Cursor => "cursor",
             McpAgent::OpenCode => "opencode",
+            McpAgent::Pi => "pi",
             McpAgent::ZCode => "zcode",
             McpAgent::MiniMax => "minimax",
             McpAgent::Junie => "junie",
@@ -227,6 +239,7 @@ impl McpAgent {
             McpAgent::VsCode => "VS Code",
             McpAgent::Cursor => "Cursor",
             McpAgent::OpenCode => "OpenCode",
+            McpAgent::Pi => "Pi Coding Agent",
             McpAgent::ZCode => "Z-Code",
             McpAgent::MiniMax => "MiniMax Code",
             McpAgent::Junie => "Junie",
@@ -255,6 +268,7 @@ impl McpAgent {
             McpAgent::VsCode => ".vscode/mcp.json",
             McpAgent::Cursor => ".cursor/mcp.json",
             McpAgent::OpenCode => "opencode.json",
+            McpAgent::Pi => ".pi/mcp.json",
             McpAgent::ZCode => ".zcode/config.json",
             McpAgent::MiniMax => ".mcp.json",
             McpAgent::Junie => ".junie/mcp/mcp.json",
@@ -291,6 +305,7 @@ impl McpAgent {
             McpAgent::VsCode => Box::new(VsCodeFormatter),
             McpAgent::Cursor => Box::new(CursorFormatter),
             McpAgent::OpenCode => Box::new(OpenCodeFormatter),
+            McpAgent::Pi => Box::new(PiFormatter),
             McpAgent::ZCode => Box::new(ZCodeFormatter),
             McpAgent::MiniMax => Box::new(MiniMaxFormatter),
             McpAgent::Junie => Box::new(JunieFormatter),
@@ -308,6 +323,7 @@ impl McpAgent {
             "vscode" => Some(McpAgent::VsCode),
             "cursor" => Some(McpAgent::Cursor),
             "opencode" => Some(McpAgent::OpenCode),
+            "pi" => Some(McpAgent::Pi),
             "zcode" => Some(McpAgent::ZCode),
             "minimax" => Some(McpAgent::MiniMax),
             "junie" => Some(McpAgent::Junie),
@@ -1185,18 +1201,67 @@ impl McpFormatter for MiniMaxFormatter {
     }
 }
 
+/// Formatter for Pi Coding Agent (.pi/mcp.json), which uses the standard
+/// MCP server shape and keeps other project settings in the same file.
+#[derive(Debug)]
+pub struct PiFormatter;
+
+impl McpFormatter for PiFormatter {
+    fn format(&self, servers: &BTreeMap<&str, &McpServerConfig>) -> Value {
+        format_standard_mcp(servers)
+    }
+
+    fn parse_existing(&self, content: &str) -> Result<BTreeMap<String, Value>> {
+        parse_standard_mcp(content, "Failed to parse existing Pi MCP config as JSON")
+    }
+
+    fn merge(
+        &self,
+        existing_content: &str,
+        new_servers: &BTreeMap<&str, &McpServerConfig>,
+    ) -> Result<String> {
+        merge_standard_mcp_config(existing_content, new_servers, None, "Pi")
+    }
+
+    fn merge_with_unmanaged_servers(
+        &self,
+        existing_content: &str,
+        new_servers: &BTreeMap<&str, &McpServerConfig>,
+        unmanaged_server_names: Option<&BTreeSet<String>>,
+    ) -> Result<String> {
+        merge_standard_mcp_config(existing_content, new_servers, unmanaged_server_names, "Pi")
+    }
+
+    fn cleanup_removed_servers(
+        &self,
+        existing_content: &str,
+        new_servers: &BTreeMap<&str, &McpServerConfig>,
+    ) -> Result<String> {
+        merge_standard_mcp_config(existing_content, new_servers, Some(&BTreeSet::new()), "Pi")
+    }
+
+    fn preserve_on_overwrite(&self) -> bool {
+        true
+    }
+
+    fn preserve_unmanaged_on_merge(&self) -> bool {
+        true
+    }
+}
+
 /// Formatter for Junie (.junie/mcp/mcp.json), which uses the standard MCP
 /// server shape and keeps other project settings in the same file.
 #[derive(Debug)]
 pub struct JunieFormatter;
 
-fn merge_junie_config(
+fn merge_standard_mcp_config(
     existing_content: &str,
     new_servers: &BTreeMap<&str, &McpServerConfig>,
     unmanaged_server_names: Option<&BTreeSet<String>>,
+    agent_name: &str,
 ) -> Result<String> {
     let mut existing_doc: Value = serde_json::from_str(existing_content)
-        .context("Failed to parse existing Junie MCP config as JSON")?;
+        .with_context(|| format!("Failed to parse existing {agent_name} MCP config as JSON"))?;
     let mut existing_servers = if let Some(obj) = existing_doc
         .get_mut("mcpServers")
         .and_then(|value| value.as_object_mut())
@@ -1227,7 +1292,8 @@ fn merge_junie_config(
         });
     }
 
-    serde_json::to_string_pretty(&existing_doc).context("Failed to serialize merged Junie config")
+    serde_json::to_string_pretty(&existing_doc)
+        .with_context(|| format!("Failed to serialize merged {agent_name} config"))
 }
 
 impl McpFormatter for JunieFormatter {
@@ -1244,7 +1310,7 @@ impl McpFormatter for JunieFormatter {
         existing_content: &str,
         new_servers: &BTreeMap<&str, &McpServerConfig>,
     ) -> Result<String> {
-        merge_junie_config(existing_content, new_servers, None)
+        merge_standard_mcp_config(existing_content, new_servers, None, "Junie")
     }
 
     fn merge_with_unmanaged_servers(
@@ -1253,7 +1319,12 @@ impl McpFormatter for JunieFormatter {
         new_servers: &BTreeMap<&str, &McpServerConfig>,
         unmanaged_server_names: Option<&BTreeSet<String>>,
     ) -> Result<String> {
-        merge_junie_config(existing_content, new_servers, unmanaged_server_names)
+        merge_standard_mcp_config(
+            existing_content,
+            new_servers,
+            unmanaged_server_names,
+            "Junie",
+        )
     }
 
     fn cleanup_removed_servers(
@@ -1261,7 +1332,12 @@ impl McpFormatter for JunieFormatter {
         existing_content: &str,
         new_servers: &BTreeMap<&str, &McpServerConfig>,
     ) -> Result<String> {
-        merge_junie_config(existing_content, new_servers, Some(&BTreeSet::new()))
+        merge_standard_mcp_config(
+            existing_content,
+            new_servers,
+            Some(&BTreeSet::new()),
+            "Junie",
+        )
     }
 
     fn preserve_on_overwrite(&self) -> bool {
@@ -3024,7 +3100,7 @@ mod tests {
     #[test]
     fn test_agent_all_returns_all_agents() {
         let agents = McpAgent::all();
-        assert_eq!(agents.len(), 11);
+        assert_eq!(agents.len(), 12);
         assert!(agents.contains(&McpAgent::ClaudeCode));
         assert!(agents.contains(&McpAgent::ClaudeDesktop));
         assert!(agents.contains(&McpAgent::GithubCopilot));
@@ -3033,6 +3109,7 @@ mod tests {
         assert!(agents.contains(&McpAgent::VsCode));
         assert!(agents.contains(&McpAgent::Cursor));
         assert!(agents.contains(&McpAgent::OpenCode));
+        assert!(agents.contains(&McpAgent::Pi));
         assert!(agents.contains(&McpAgent::ZCode));
         assert!(agents.contains(&McpAgent::MiniMax));
         assert!(agents.contains(&McpAgent::Junie));
@@ -3064,6 +3141,8 @@ mod tests {
         assert_eq!(McpAgent::from_id("cursor"), Some(McpAgent::Cursor));
         assert_eq!(McpAgent::from_id("opencode"), Some(McpAgent::OpenCode));
         assert_eq!(McpAgent::from_id("open-code"), Some(McpAgent::OpenCode));
+        assert_eq!(McpAgent::from_id("pi"), Some(McpAgent::Pi));
+        assert_eq!(McpAgent::from_id("pi-coding-agent"), Some(McpAgent::Pi));
         assert_eq!(McpAgent::from_id("z-code"), Some(McpAgent::ZCode));
         assert_eq!(McpAgent::from_id("minimax-code"), Some(McpAgent::MiniMax));
         assert_eq!(McpAgent::from_id("junie"), Some(McpAgent::Junie));
@@ -3079,9 +3158,65 @@ mod tests {
         assert_eq!(McpAgent::VsCode.config_path(), ".vscode/mcp.json");
         assert_eq!(McpAgent::Cursor.config_path(), ".cursor/mcp.json");
         assert_eq!(McpAgent::OpenCode.config_path(), "opencode.json");
+        assert_eq!(McpAgent::Pi.config_path(), ".pi/mcp.json");
         assert_eq!(McpAgent::ZCode.config_path(), ".zcode/config.json");
         assert_eq!(McpAgent::MiniMax.config_path(), ".mcp.json");
         assert_eq!(McpAgent::Junie.config_path(), ".junie/mcp/mcp.json");
+    }
+
+    #[test]
+    fn test_pi_formatter_preserves_project_settings_and_unmanaged_servers() {
+        let existing = r#"{
+            "$schema": "https://pi.dev/schemas/mcp.schema.json",
+            "projectSetting": "keep",
+            "mcpServers": {
+                "manual": { "command": "manual-command" },
+                "old-managed": { "command": "old-command" }
+            }
+        }"#;
+        let server = create_test_server();
+        let new_servers = BTreeMap::from([("managed", &server)]);
+        let unmanaged = BTreeSet::from(["manual".to_string()]);
+
+        let merged = PiFormatter
+            .merge_with_unmanaged_servers(existing, &new_servers, Some(&unmanaged))
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&merged).unwrap();
+
+        assert_eq!(parsed["$schema"], "https://pi.dev/schemas/mcp.schema.json");
+        assert_eq!(parsed["projectSetting"], "keep");
+        assert!(parsed["mcpServers"]["manual"].is_object());
+        assert!(parsed["mcpServers"]["managed"].is_object());
+        assert!(parsed["mcpServers"]["old-managed"].is_null());
+    }
+
+    #[test]
+    fn test_generator_overwrite_strategy_pi_preserves_other_settings() {
+        let temp_dir = TempDir::new().unwrap();
+        let pi_path = temp_dir.path().join(".pi/mcp.json");
+        fs::create_dir_all(pi_path.parent().unwrap()).unwrap();
+        fs::write(
+            &pi_path,
+            r#"{
+                "$schema": "https://pi.dev/schemas/mcp.schema.json",
+                "projectSetting": "keep",
+                "mcpServers": { "old": { "command": "old-command" } }
+            }"#,
+        )
+        .unwrap();
+        let servers = BTreeMap::from([("filesystem".to_string(), create_test_server())]);
+
+        let result = McpGenerator::new(servers, McpMergeStrategy::Overwrite)
+            .generate_for_agent(McpAgent::Pi, temp_dir.path(), false)
+            .unwrap();
+
+        assert_eq!(result.updated, 1);
+        let content = fs::read_to_string(pi_path).unwrap();
+        let parsed: Value = serde_json::from_str(&content).unwrap();
+        assert_eq!(parsed["projectSetting"], "keep");
+        assert_eq!(parsed["$schema"], "https://pi.dev/schemas/mcp.schema.json");
+        assert!(parsed["mcpServers"]["old"].is_null());
+        assert!(parsed["mcpServers"]["filesystem"].is_object());
     }
 
     #[test]

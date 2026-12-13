@@ -9,6 +9,13 @@ AgentSync supports "skills": small bundles of content, prompts, or helper files 
 
 This guide explains the expected layout and manifest format, how to install/update skills from providers (for example skills.sh), and troubleshooting tips.
 
+Pi reads project skills directly from `.agents/skills/`, so it does not need a separate skills
+symlink target. Project skills are gated by Pi's project-trust decision; project `AGENTS.md`
+context files are not. Pi also supports `.pi/skills/`, but its official discovery includes
+`.agents/skills/` through the repository root, so AgentSync avoids a duplicate target. See Pi's
+[official skills](https://docs.pi.dev/latest/skills) and
+[project-trust](https://docs.pi.dev/latest/security) documentation.
+
 ## Adopting existing skills (wizard migration)
 
 If you already have skills in agent-specific directories (`.claude/skills/`, `.cursor/skills/`, `.codex/skills/`, `.gemini/skills/`, `.opencode/skills/`, `.roo/skills/`, `.factory/skills/`, `.vibe/skills/`, or `.agent/skills/`), the init wizard will detect and offer to migrate them:
@@ -42,6 +49,19 @@ For skills, AgentSync recommends `type = "symlink"` and uses that as the default
 `agentsync init --wizard` now makes that choice explicit for each migrated skills target. If the destination already is a correct directory symlink to `.agents/skills`, the wizard recommends `symlink` and keeps that as the default so an existing healthy layout is preserved.
 
 If you intentionally override to `symlink-contents`, the wizard prints a post-init validation warning before exit. You can also detect the same mismatch later with `agentsync doctor`, and `agentsync status` will show a focused hint while still treating the destination as healthy.
+
+## Claude Code: skills, commands, rules, and subagents
+
+Claude Code discovers these project resources separately; AgentSync links only their project-level paths and does not write to `~/.claude/` or install plugins:
+
+| Resource | Project path | Purpose and precedence |
+| :--- | :--- | :--- |
+| Skills | `.claude/skills/<name>/SKILL.md` | Reusable capabilities loaded when relevant or invoked with `/name`. Personal skills are available across projects; use unique names when project behavior must not vary by user. Skills are Anthropic's recommended successor to custom commands. |
+| Legacy commands | `.claude/commands/**/*.md` | Existing Markdown slash commands remain supported and are distinct from subagents. |
+| Rules | `.claude/rules/**/*.md` | Additional Markdown instructions; frontmatter can limit rules to matching paths. |
+| Subagents | `.claude/agents/**/*.md` | Markdown definitions with YAML frontmatter; managed definitions take precedence over project, project over personal, and the closest nested project definition wins for duplicate names. |
+
+All applicable `CLAUDE.md` files load together; conflicting instructions do not have a guaranteed winner. Project MCP servers live separately in `.mcp.json`, with server-scope precedence handled by Claude Code. AgentSync's canonical sources for subagents and rules are `.agents/agents/` and `.agents/rules/`. See Anthropic's [skills](https://code.claude.com/docs/en/skills), [rules](https://code.claude.com/docs/en/memory), and [subagents](https://code.claude.com/docs/en/sub-agents) documentation.
 
 ## Directory structure
 

@@ -9,6 +9,7 @@
 - **VS Code** — `.vscode/mcp.json` (agent id: `vscode`) — JSON; Shared with GitHub Copilot
 - **Cursor** — `.cursor/mcp.json` (agent id: `cursor`) — JSON; Standard format
 - **OpenCode** — `opencode.json` (agent id: `opencode`) — JSON; Standard format
+- **Pi Coding Agent** — `.pi/mcp.json` (agent id: `pi`) — JSON; Project-level standard format; preserves other project settings
 - **Z-Code** — `.zcode/config.json` (agent id: `zcode`) — JSON; Uses the mcp.servers object and preserves other Z-Code settings
 - **MiniMax Code** — `.mcp.json` (agent id: `minimax`) — JSON; Project-level standard format
 - **Junie** — `.junie/mcp/mcp.json` (agent id: `junie`) — JSON; Standard format; preserves other project settings
@@ -105,6 +106,7 @@ Supported MCP-compatible agents:
 | `VsCode`        | `"vscode"`   | VS Code          | `../../../../.vscode/mcp.json`      | JSON   |
 | `Cursor`        | `"cursor"`   | Cursor           | `.cursor/mcp.json`                  | JSON   |
 | `OpenCode`      | `"opencode"` | OpenCode         | `../../../../opencode.json`         | JSON   |
+| `Pi`            | `"pi"`       | Pi Coding Agent  | `.pi/mcp.json`                      | JSON   |
 
 Note: `GithubCopilot` and `VsCode` share the same config path (`../../../../.vscode/mcp.json`).
 
@@ -131,6 +133,7 @@ Counters returned from MCP sync operations:
 | GithubCopilot | `mcpServers`  | standard JSON | —                              | No                   |
 | VsCode        | `mcpServers`  | standard JSON | —                              | No                   |
 | Cursor        | `mcpServers`  | standard JSON | —                              | No                   |
+| Pi            | `mcpServers`  | standard JSON | —                              | Yes                  |
 | GeminiCli     | `mcpServers`  | standard JSON | `trust: true` added per server | Yes                  |
 | CodexCli      | `mcp_servers` | TOML tables   | `http_headers` (not `headers`) | Yes                  |
 | OpenCode      | `mcp`         | OpenCode JSON | `type`, `command[]`, `enabled` | Yes                  |
