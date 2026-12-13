@@ -95,6 +95,7 @@ Different AI coding tools expect configuration files in various locations:
 | **Pi Coding Agent** | `AGENTS.md`                      | `.pi/prompts/`, `.pi/SYSTEM.md`, `.pi/APPEND_SYSTEM.md` | - | `.agents/skills/` |
 | **Qwen Code**      | `AGENTS.md`                       | `.qwen/commands/**/*.md` | `.qwen/agents/*.md` | Native `.agents/skills/` |
 | **Kiro IDE**       | `AGENTS.md`, `.kiro/steering/*.md` | Slash commands from skills and agents | `.kiro/agents/*.{md,json}` | `.kiro/skills/` |
+| **Kimi Code CLI**  | `AGENTS.md`, `.kimi-code/AGENTS.md` | Skills as `/skill:<name>` | `.kimi-code/agents/*.md` | `.kimi-code/skills/` (also `.agents/skills/`) |
 | **Kilo Code**      | `AGENTS.md`, `.kilocode/rules/*.md` | `.kilo/commands/*.md` | `.kilo/agents/*.md` | Native `.agents/skills/` |
 | **Command Code**  | `AGENTS.md` (or `.commandcode/AGENTS.md` fallback) | `.commandcode/commands/**/*.md` | `.commandcode/agents/*.md` | Native `.agents/skills/` |
 
@@ -157,6 +158,19 @@ and [MCP](https://kiro.dev/docs/mcp/configuration) documentation. Kiro workspace
 does not synchronize them because it has no canonical hooks source; see Kiro's official
 [hooks documentation](https://kiro.dev/docs/hooks). Kiro-only MCP options such as `autoApprove`,
 `disabledTools`, and `oauthScopes` are not represented by AgentSync's shared MCP schema.
+
+Kimi Code CLI discovers project instructions and resources under `.kimi-code/` and also supports
+shared `.agents/skills/` and `.agents/agents/` directories. AgentSync links canonical instructions,
+skills, and Markdown subagents to `.kimi-code/AGENTS.md`, `.kimi-code/skills/`, and
+`.kimi-code/agents/`; skills are invoked as slash commands, and there is no separate command
+directory. Project MCP servers use `.kimi-code/mcp.json` (`mcpServers`), preserving unmanaged
+servers and other project settings. The user data root defaults to `~/.kimi-code/` and moves when
+`KIMI_CODE_HOME` is set; AgentSync never writes user-global files, and project-level MCP entries
+override same-named user entries. See Kimi Code CLI's official
+[data locations](https://www.kimi.com/code/docs/en/kimi-code-cli/configuration/data-locations.html),
+[Agent Skills](https://www.kimi.com/code/docs/en/kimi-code-cli/customization/skills.html),
+[agents](https://www.kimi.com/code/docs/en/kimi-code-cli/customization/agents.html), and
+[MCP](https://www.kimi.com/code/docs/en/kimi-code-cli/customization/mcp.html) documentation.
 
 Cursor reads `AGENTS.md` and `.agents/skills/` natively. AgentSync syncs `.agents/rules/*.mdc`,
 Markdown subagents, and legacy Markdown slash commands to `.cursor/rules/`, `.cursor/agents/`, and
@@ -587,6 +601,7 @@ args = ["-y", "@modelcontextprotocol/server-git", "--repository", "."]
 - **Gemini CLI** — `.gemini/settings.json` (agent id: `gemini`) — JSON; Adds trust: true
 - **Qwen Code** — `.qwen/settings.json` (agent id: `qwen`) — JSON; Standard MCP format; preserves other project settings
 - **Kiro IDE** — `.kiro/settings/mcp.json` (agent id: `kiro`) — JSON; Standard MCP format
+- **Kimi Code CLI** — `.kimi-code/mcp.json` (agent id: `kimi`) — JSON; Standard MCP format; preserves other project settings
 - **Kilo Code** — `.kilo/kilo.json` (agent id: `kilocode`) — JSON; Uses mcp, reuses existing project kilo.json or kilo.jsonc, preserves other settings
 - **Antigravity CLI** — `.agents/mcp_config.json` (agent id: `antigravity`) — JSON; Project-level standard format; uses native .agents/ resources
 - **VS Code** — `.vscode/mcp.json` (agent id: `vscode`) — JSON; Shared with GitHub Copilot
@@ -613,7 +628,7 @@ When `merge_strategy = "merge"`:
 1. AgentSync reads the existing config file (if it exists).
 2. It adds servers defined in `agentsync.toml`.
 3. **Conflict Resolution**: If a server name exists in both, the definition in `agentsync.toml` **wins** and overwrites the existing one.
-4. Existing unmanaged servers are preserved. For Pi, Qwen Code, Kiro IDE, Kilo Code, and Junie, the journal tracks AgentSync-managed server names separately from the restore snapshot, so merge also preserves unmanaged servers added after the first apply and removes previously managed servers that are no longer declared. If no servers remain enabled, apply cleans up only a Junie destination already recorded in the journal.
+4. Existing unmanaged servers are preserved. For Pi, Qwen Code, Kiro IDE, Kimi Code CLI, Kilo Code, and Junie, the journal tracks AgentSync-managed server names separately from the restore snapshot, so merge also preserves unmanaged servers added after the first apply and removes previously managed servers that are no longer declared. If no servers remain enabled, apply cleans up only a Junie destination already recorded in the journal.
 
 ### Target Types
 

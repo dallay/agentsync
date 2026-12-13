@@ -9,6 +9,7 @@
 - **Gemini CLI** — `.gemini/settings.json` (agent id: `gemini`) — JSON; Adds trust: true
 - **Qwen Code** — `.qwen/settings.json` (agent id: `qwen`) — JSON; Standard MCP format; preserves other project settings
 - **Kiro IDE** — `.kiro/settings/mcp.json` (agent id: `kiro`) — JSON; Standard MCP format
+- **Kimi Code CLI** — `.kimi-code/mcp.json` (agent id: `kimi`) — JSON; Standard MCP format; preserves other project settings
 - **Kilo Code** — `.kilo/kilo.json` (agent id: `kilocode`) — JSON; Uses mcp, reuses existing project kilo.json or kilo.jsonc, preserves other settings
 - **Antigravity CLI** — `.agents/mcp_config.json` (agent id: `antigravity`) — JSON; Project-level standard format; uses native .agents/ resources
 - **VS Code** — `.vscode/mcp.json` (agent id: `vscode`) — JSON; Shared with GitHub Copilot
@@ -112,6 +113,7 @@ Supported MCP-compatible agents:
 | `GeminiCli`         | `"gemini"`       | Gemini CLI       | `.gemini/settings.json`        | JSON   |
 | `QwenCode`          | `"qwen"`         | Qwen Code        | `.qwen/settings.json`          | JSON   |
 | `Kiro`              | `"kiro"`         | Kiro IDE         | `.kiro/settings/mcp.json`      | JSON   |
+| `Kimi`              | `"kimi"`         | Kimi Code CLI    | `.kimi-code/mcp.json`          | JSON   |
 | `KiloCode`          | `"kilocode"`     | Kilo Code        | `.kilo/kilo.json`              | JSON   |
 | `AntigravityCli`    | `"antigravity"`  | Antigravity CLI  | `.agents/mcp_config.json`      | JSON   |
 | `VsCode`            | `"vscode"`       | VS Code          | `.vscode/mcp.json`             | JSON   |

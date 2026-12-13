@@ -44,6 +44,7 @@ pub fn canonical_mcp_agent_id(id: &str) -> Option<&'static str> {
         "antigravity" | "antigravity-cli" | "antigravity_cli" | "agy" => Some("antigravity"),
         "qwen" | "qwen-code" | "qwen_code" => Some("qwen"),
         "kiro" | "kiro-ide" | "kiro_ide" => Some("kiro"),
+        "kimi" | "kimi-code" | "kimi_code" | "kimi-code-cli" | "kimi_code_cli" => Some("kimi"),
         "kilocode" | "kilo-code" | "kilo_code" | "kilo" => Some("kilocode"),
         "vscode" | "vs-code" | "vs_code" => Some("vscode"),
         "cursor" => Some("cursor"),
@@ -115,6 +116,7 @@ pub fn agent_convention_filename(agent_name: &str) -> Option<&'static str> {
         "codex" => Some("AGENTS.md"),
         "gemini" => Some("GEMINI.md"),
         "qwen" => Some("QWEN.md"),
+        "kimi" => Some("AGENTS.md"),
         "kilocode" => Some("AGENTS.md"),
         "commandcode" => Some("AGENTS.md"),
         "cursor" => Some(".cursor/rules/agentsync.mdc"),
@@ -161,6 +163,12 @@ pub fn known_ignore_patterns(agent_name: &str) -> &'static [&'static str] {
                 ".kiro/settings/mcp.json",
                 ".kiro/skills",
                 ".kiro/steering/",
+            ],
+            "kimi" => &[
+                ".kimi-code/AGENTS.md",
+                ".kimi-code/agents/",
+                ".kimi-code/mcp.json",
+                ".kimi-code/skills",
             ],
             "kilocode" => &[
                 ".kilo/agents/",
@@ -314,6 +322,7 @@ mod tests {
         assert_eq!(canonical_mcp_agent_id("github-copilot"), Some("copilot"));
         assert_eq!(canonical_mcp_agent_id("codex_cli"), Some("codex"));
         assert_eq!(canonical_mcp_agent_id("gemini-cli"), Some("gemini"));
+        assert_eq!(canonical_mcp_agent_id("kimi-code-cli"), Some("kimi"));
         assert_eq!(canonical_mcp_agent_id("vs-code"), Some("vscode"));
         assert_eq!(canonical_mcp_agent_id("open-code"), Some("opencode"));
         assert_eq!(canonical_mcp_agent_id("junie"), Some("junie"));
@@ -605,6 +614,16 @@ mod tests {
     }
 
     #[test]
+    fn test_known_ignore_patterns_kimi() {
+        let patterns = known_ignore_patterns("kimi");
+        assert!(patterns.contains(&".kimi-code/AGENTS.md"));
+        assert!(patterns.contains(&".kimi-code/agents/"));
+        assert!(patterns.contains(&".kimi-code/mcp.json"));
+        assert!(patterns.contains(&".kimi-code/skills"));
+        assert_eq!(known_ignore_patterns("kimi-code-cli"), patterns);
+    }
+
+    #[test]
     fn test_known_ignore_patterns_firebender() {
         let patterns = known_ignore_patterns("firebender");
         assert!(patterns.contains(&"firebender.json"));
@@ -683,6 +702,7 @@ mod tests {
             "antigravity",
             "roo",
             "factory",
+            "kimi",
             "vibe",
         ] {
             for pattern in known_ignore_patterns(agent) {
