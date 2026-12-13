@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, IsTerminal};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::config::{Config, SyncType, TargetConfig};
 use crate::skills_layout::{detect_skills_layout_match, detect_skills_mode_mismatch};
@@ -842,8 +842,38 @@ fn discover_dir_with_filename_suffix(
     display_name: &str,
     discovered: &mut Vec<DiscoveredFile>,
 ) -> Result<()> {
-    let path = project_root.join(rel_path);
-    if path.exists() && path.is_dir() {
+    let relative_path = Path::new(rel_path);
+    if relative_path.is_absolute()
+        || relative_path.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Ok(());
+    }
+
+    let project_root = match project_root.canonicalize() {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("Failed to resolve project root"),
+    };
+    let path = match project_root.join(relative_path).canonicalize() {
+        Ok(path) if path.starts_with(&project_root) => path,
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "Failed to resolve project directory: {}",
+                    relative_path.display()
+                )
+            });
+        }
+    };
+
+    if path.is_dir() {
         let has_matching_file = fs::read_dir(&path)
             .with_context(|| format!("Failed to read directory: {}", path.display()))?
             .map(|entry| {
@@ -3594,6 +3624,26 @@ mod tests {
         assert_eq!(discovered.len(), 1);
         assert_eq!(discovered[0].file_type, AgentFileType::CursorDirectory);
         assert_eq!(discovered[0].path.to_str().unwrap(), ".cursor");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_scan_agent_files_does_not_follow_copilot_agents_outside_project() {
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = temp_dir.path().join("project");
+        let external_agents = temp_dir.path().join("external-agents");
+        fs::create_dir_all(project_root.join(".github")).unwrap();
+        fs::create_dir_all(&external_agents).unwrap();
+        fs::write(external_agents.join("reviewer.agent.md"), "# Reviewer").unwrap();
+        std::os::unix::fs::symlink(&external_agents, project_root.join(".github/agents")).unwrap();
+
+        let discovered = scan_agent_files(&project_root).unwrap();
+
+        assert!(
+            !discovered
+                .iter()
+                .any(|file| file.file_type == AgentFileType::CopilotAgents)
+        );
     }
 
     #[test]
