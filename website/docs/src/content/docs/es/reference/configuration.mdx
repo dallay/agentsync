@@ -356,8 +356,9 @@ Consulta la documentación oficial de Qwen Code sobre [contexto y configuración
 Kiro lee de forma nativa los archivos `AGENTS.md` de la raíz y de directorios anidados, por lo que
 AgentSync no crea un destino de instrucciones duplicado. Sus recursos del workspace usan rutas
 `.kiro/`: AgentSync enlaza `.agents/rules/` con `.kiro/steering/`, `.agents/skills/` con
-`.kiro/skills/` y los archivos Markdown/JSON compatibles de `.agents/agents/` con `.kiro/agents/`.
-Los recursos de usuario permanecen en `~/.kiro/` y no se modifican.
+`.kiro/skills/`, los archivos Markdown/JSON compatibles de `.agents/agents/` con `.kiro/agents/` y
+las recetas compatibles de `.agents/workflows/` con `.kiro/workflows/`. Los recursos de usuario
+permanecen en `~/.kiro/` y no se modifican.
 
 | Recurso | Ubicación del proyecto | Ubicación de usuario, formato y precedencia |
 | :--- | :--- | :--- |
@@ -365,15 +366,20 @@ Los recursos de usuario permanecen en `~/.kiro/` y no se modifican.
 | Steering | `.kiro/steering/*.md` | `~/.kiro/steering/*.md`; Markdown con frontmatter YAML opcional para inclusión `always`, `auto`, `fileMatch` o `manual`. El steering del workspace prevalece sobre instrucciones globales en conflicto. |
 | Skills | `.kiro/skills/<name>/SKILL.md` | `~/.kiro/skills/<name>/SKILL.md`; las skills del workspace prevalecen sobre las globales. Kiro CLI 3.7.1+ también descubre `.agents/skills/`, pero AgentSync enlaza `.kiro/skills/`, la ruta documentada para el IDE. |
 | Agentes personalizados | `.kiro/agents/<name>.md` o `.kiro/agents/<name>.json` | `~/.kiro/agents/`; Kiro busca primero los agentes locales y estos prevalecen sobre los globales del mismo nombre, con una advertencia. |
+| Workflows | `.kiro/workflows/*.workflow.json`, `*.workflow.yaml` o `*.workflow.yml` | Recetas de workflow JSON o YAML; los workflows del proyecto prevalecen sobre los globales. AgentSync enlaza únicamente estos archivos compatibles en el nivel superior de `.agents/workflows/`. |
 | Comandos slash | Se derivan de las skills y los agentes personalizados; el steering manual también puede aparecer en el menú slash | Kiro no requiere un directorio separado de archivos de comandos para estos recursos, por lo que AgentSync no define un destino `.kiro/commands/`. |
-| MCP | `.kiro/settings/mcp.json` (`mcpServers`) | `~/.kiro/settings/mcp.json`; Kiro IDE y CLI comparten la configuración de usuario. AgentSync solo escribe el archivo del proyecto y, en modo `merge`, conserva los servidores no administrados y los campos JSON existentes de nivel superior. |
+| MCP | `.kiro/settings/mcp.json` (`mcpServers`) | `~/.kiro/settings/mcp.json`; Kiro resuelve los servidores MCP por prioridad agente > proyecto > global. AgentSync solo escribe el archivo del proyecto y, en modo `merge`, conserva los servidores no administrados, los campos JSON existentes de nivel superior y las opciones propias de Kiro en los servidores administrados con el mismo nombre. |
 | Hooks | `.kiro/hooks/*.json` | Los hooks globales en `~/.kiro/hooks/*.json` están documentados para Kiro CLI V3 y se ejecutan junto a los del workspace. AgentSync no los administra porque no tiene una fuente canónica de hooks. |
 
-Las opciones MCP específicas de Kiro, como `autoApprove`, `disabledTools` y `oauthScopes`, no están
-expuestas por el esquema MCP compartido de AgentSync y no se pueden configurar en servidores
-administrados. Kiro solo lee `identityProvider` desde `~/.kiro/settings/mcp.json`; configúralo allí
-por separado. Consulta la documentación oficial de Kiro sobre [steering](https://kiro.dev/docs/steering),
+AgentSync no implementa un protocolo de memoria/compactación de Kiro ni ejecuta hooks.
+
+Las opciones MCP específicas de Kiro, como `autoApprove`, `disabledTools`, `oauth` y `oauthScopes`,
+no están expuestas por el esquema MCP compartido de AgentSync, por lo que no se pueden configurar en
+servidores administrados; los valores existentes se conservan al actualizar ese servidor con el
+mismo nombre en modo `merge`. Kiro solo lee `identityProvider` desde `~/.kiro/settings/mcp.json`;
+configúralo allí por separado. Consulta la documentación oficial de Kiro sobre [steering](https://kiro.dev/docs/steering),
 [skills](https://kiro.dev/docs/skills), [agentes personalizados](https://kiro.dev/docs/custom-agents/creating),
+[workflows](https://kiro.dev/docs/workflows/authoring),
 [comandos slash](https://kiro.dev/docs/ide/chat/slash-commands), [MCP](https://kiro.dev/docs/mcp/configuration)
 y [hooks](https://kiro.dev/docs/hooks).
 
@@ -447,7 +453,7 @@ La matriz siguiente documenta ubicaciones comunes de agentes e indica cuáles pu
 | Jules | - | Sin formateador MCP nativo | Configurable |
 | Junie | - | Sin formateador MCP nativo; omite `.junie/` | Configurable |
 | Kilo Code | `AGENTS.md`; `.kilocode/rules/*.md` (se carga por compatibilidad) | `.kilo/kilo.json` (objeto `mcp`); `.kilo/commands/*.md`; `.kilo/agents/*.md` | Descubrimiento nativo de `.agents/skills/` |
-| Kiro IDE | `AGENTS.md`; `.kiro/steering/*.md` | `.kiro/settings/mcp.json` (MCP nativo del proyecto); `.kiro/agents/*.{md,json}` | `.kiro/skills/`; skills y agentes aparecen como comandos slash |
+| Kiro IDE | `AGENTS.md`; `.kiro/steering/*.md` | `.kiro/settings/mcp.json` (MCP nativo del proyecto); `.kiro/agents/*.{md,json}`; `.kiro/workflows/*.workflow.{json,yaml,yml}` | `.kiro/skills/`; skills y agentes aparecen como comandos slash |
 | Kimi Code CLI | `AGENTS.md`, `.kimi-code/AGENTS.md` | `.kimi-code/mcp.json` (MCP nativo del proyecto); `.kimi-code/agents/*.md` | `.kimi-code/skills/`; las skills son comandos slash |
 | MiniMax Code | `AGENTS.md` | `.mcp.json` (MCP nativo) | Configurable |
 | Mistral Vibe | - | Sin formateador MCP nativo; omite `.vibe/config.toml`, `.vibe/skills/` | Configurable |

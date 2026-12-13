@@ -42,16 +42,41 @@ fn kiro_default_config_uses_native_workspace_paths() {
         kiro.targets["agents_json"].pattern.as_deref(),
         Some("*.json")
     );
+    for (target, pattern) in [
+        ("workflows_json", "*.workflow.json"),
+        ("workflows_yaml", "*.workflow.yaml"),
+        ("workflows_yml", "*.workflow.yml"),
+    ] {
+        assert_eq!(kiro.targets[target].source, "workflows");
+        assert_eq!(kiro.targets[target].destination, ".kiro/workflows");
+        assert_eq!(kiro.targets[target].sync_type, SyncType::SymlinkContents);
+        assert_eq!(kiro.targets[target].pattern.as_deref(), Some(pattern));
+    }
+
+    let repository_config: Config =
+        toml::from_str(include_str!("../.agents/agentsync.toml")).unwrap();
+    let repository_kiro = repository_config.agents.get("kiro").unwrap();
+    for (target, pattern) in [
+        ("workflows_json", "*.workflow.json"),
+        ("workflows_yaml", "*.workflow.yaml"),
+        ("workflows_yml", "*.workflow.yml"),
+    ] {
+        assert_eq!(
+            repository_kiro.targets[target].pattern.as_deref(),
+            Some(pattern)
+        );
+    }
     assert!(!kiro.targets.contains_key("commands"));
 }
 
 #[test]
 #[cfg(unix)]
-fn kiro_syncs_steering_skills_and_supported_custom_agent_formats() {
+fn kiro_syncs_steering_skills_agents_and_workflows() {
     let project = TempDir::new().unwrap();
     init(project.path(), false, DEFAULT_CONFIG).unwrap();
 
     let agents_dir = project.path().join(".agents");
+    assert!(agents_dir.join("workflows").is_dir());
     fs::create_dir_all(agents_dir.join("rules")).unwrap();
     fs::write(
         agents_dir.join("rules/always.md"),
@@ -80,6 +105,19 @@ fn kiro_syncs_steering_skills_and_supported_custom_agent_formats() {
         "name = 'ignored'",
     )
     .unwrap();
+    fs::create_dir_all(agents_dir.join("workflows")).unwrap();
+    for (name, contents) in [
+        ("review.workflow.json", "{\"name\":\"review\"}"),
+        ("release.workflow.yaml", "name: release"),
+        ("deploy.workflow.yml", "name: deploy"),
+    ] {
+        fs::write(agents_dir.join("workflows").join(name), contents).unwrap();
+    }
+    fs::write(
+        agents_dir.join("workflows/not-a-recipe.md"),
+        "not a workflow",
+    )
+    .unwrap();
 
     let config_path = agents_dir.join("agentsync.toml");
     let mut config = Config::load(&config_path).unwrap();
@@ -94,6 +132,9 @@ fn kiro_syncs_steering_skills_and_supported_custom_agent_formats() {
         ".kiro/steering/always.md",
         ".kiro/agents/reviewer.md",
         ".kiro/agents/security.json",
+        ".kiro/workflows/review.workflow.json",
+        ".kiro/workflows/release.workflow.yaml",
+        ".kiro/workflows/deploy.workflow.yml",
     ] {
         assert!(
             project
@@ -116,6 +157,12 @@ fn kiro_syncs_steering_skills_and_supported_custom_agent_formats() {
             .is_symlink()
     );
     assert!(!project.path().join(".kiro/agents/codex-only.toml").exists());
+    assert!(
+        !project
+            .path()
+            .join(".kiro/workflows/not-a-recipe.md")
+            .exists()
+    );
     assert!(!project.path().join(".kiro/commands").exists());
 }
 
@@ -126,7 +173,7 @@ fn kiro_mcp_merge_preserves_unmanaged_servers_and_project_settings() {
     fs::create_dir_all(config_path.parent().unwrap()).unwrap();
     fs::write(
         &config_path,
-        r#"{"projectSetting":"keep","mcpServers":{"manual":{"command":"manual-mcp"}}}"#,
+        r#"{"projectSetting":"keep","mcpServers":{"manual":{"command":"manual-mcp"},"fixture":{"command":"old-mcp","disabled":true,"autoApprove":["read_file"],"disabledTools":["delete_file"],"oauthScopes":["openid"],"oauth":{"scopes":["email"]}}}}"#,
     )
     .unwrap();
 
@@ -143,8 +190,30 @@ fn kiro_mcp_merge_preserves_unmanaged_servers_and_project_settings() {
         serde_json::from_slice(&fs::read(config_path).unwrap()).unwrap();
     assert_eq!(generated["projectSetting"], "keep");
     assert_eq!(generated["mcpServers"]["manual"]["command"], "manual-mcp");
+    assert_eq!(generated["mcpServers"]["fixture"]["command"], "fixture-mcp");
     assert_eq!(
-        generated["mcpServers"]["fixture"],
-        json!({"command": "fixture-mcp", "args": ["--stdio"]})
+        generated["mcpServers"]["fixture"]["args"],
+        json!(["--stdio"])
+    );
+    assert!(
+        generated["mcpServers"]["fixture"]["disabled"]
+            .as_bool()
+            .unwrap()
+    );
+    assert_eq!(
+        generated["mcpServers"]["fixture"]["autoApprove"],
+        json!(["read_file"])
+    );
+    assert_eq!(
+        generated["mcpServers"]["fixture"]["disabledTools"],
+        json!(["delete_file"])
+    );
+    assert_eq!(
+        generated["mcpServers"]["fixture"]["oauthScopes"],
+        json!(["openid"])
+    );
+    assert_eq!(
+        generated["mcpServers"]["fixture"]["oauth"],
+        json!({"scopes": ["email"]})
     );
 }
