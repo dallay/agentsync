@@ -595,12 +595,13 @@ fn merge_standard_mcp(
     existing_content: &str,
     new_servers: &BTreeMap<&str, &McpServerConfig>,
     context_msg: &str,
+    server_to_value: fn(&McpServerConfig) -> Value,
 ) -> Result<String> {
     let mut existing = parse_standard_mcp(existing_content, context_msg)?;
 
     // New servers override existing ones with same name
     for (name, config) in new_servers {
-        existing.insert((*name).to_string(), server_to_json(config));
+        existing.insert((*name).to_string(), server_to_value(config));
     }
 
     let output = json!({
@@ -615,12 +616,13 @@ fn merge_standard_mcp_filtered(
     existing_servers: BTreeMap<String, Value>,
     new_servers: &BTreeMap<&str, &McpServerConfig>,
     _context_msg: &str,
+    server_to_value: fn(&McpServerConfig) -> Value,
 ) -> Result<String> {
     let mut existing = existing_servers;
 
     // New servers override existing ones with same name
     for (name, config) in new_servers {
-        existing.insert((*name).to_string(), server_to_json(config));
+        existing.insert((*name).to_string(), server_to_value(config));
     }
 
     let output = json!({
@@ -632,9 +634,12 @@ fn merge_standard_mcp_filtered(
 
 macro_rules! impl_standard_mcp_formatter {
     ($formatter:ty, $agent_name:literal, $parse_context:literal, $preserve_settings:literal, $preserve_on_overwrite:literal) => {
+        impl_standard_mcp_formatter!($formatter, $agent_name, $parse_context, $preserve_settings, $preserve_on_overwrite, server_to_json);
+    };
+    ($formatter:ty, $agent_name:literal, $parse_context:literal, $preserve_settings:literal, $preserve_on_overwrite:literal, $server_to_value:path) => {
         impl McpFormatter for $formatter {
             fn format(&self, servers: &BTreeMap<&str, &McpServerConfig>) -> Value {
-                format_standard_mcp(servers)
+                json!({ "mcpServers": json_map_from_server_refs(servers, $server_to_value) })
             }
 
             fn parse_existing(&self, content: &str) -> Result<BTreeMap<String, Value>> {
@@ -647,9 +652,9 @@ macro_rules! impl_standard_mcp_formatter {
                 new_servers: &BTreeMap<&str, &McpServerConfig>,
             ) -> Result<String> {
                 if $preserve_settings {
-                    merge_standard_mcp_config(existing_content, new_servers, None, $agent_name)
+                    merge_standard_mcp_config(existing_content, new_servers, None, $agent_name, $server_to_value)
                 } else {
-                    merge_standard_mcp(existing_content, new_servers, $parse_context)
+                    merge_standard_mcp(existing_content, new_servers, $parse_context, $server_to_value)
                 }
             }
 
@@ -665,6 +670,7 @@ macro_rules! impl_standard_mcp_formatter {
                         new_servers,
                         unmanaged_server_names,
                         $agent_name,
+                        $server_to_value,
                     )
                 } else {
                     self.merge(existing_content, new_servers)
@@ -682,6 +688,7 @@ macro_rules! impl_standard_mcp_formatter {
                         new_servers,
                         Some(&BTreeSet::new()),
                         $agent_name,
+                        $server_to_value,
                     )
                 } else {
                     let existing = parse_standard_mcp(existing_content, $parse_context)?;
@@ -689,7 +696,7 @@ macro_rules! impl_standard_mcp_formatter {
                         .into_iter()
                         .filter(|(name, _)| new_servers.contains_key(name.as_str()))
                         .collect();
-                    merge_standard_mcp_filtered(filtered_existing, new_servers, $parse_context)
+                    merge_standard_mcp_filtered(filtered_existing, new_servers, $parse_context, $server_to_value)
                 }
             }
 
@@ -1125,6 +1132,7 @@ impl McpFormatter for AntigravityCliFormatter {
             existing_content,
             new_servers,
             "Failed to parse existing Antigravity MCP config as JSON",
+            server_to_json,
         )?;
         normalize_antigravity_mcp_config_string(&merged)
     }
@@ -1290,6 +1298,7 @@ impl McpFormatter for MiniMaxFormatter {
             existing_content,
             new_servers,
             "Failed to parse existing MiniMax MCP config as JSON",
+            server_to_json,
         )
     }
 }
@@ -1336,12 +1345,24 @@ impl_standard_mcp_formatter!(
 #[derive(Debug)]
 pub struct KimiFormatter;
 
+fn server_to_kimi_json(config: &McpServerConfig) -> Value {
+    let mut server = server_to_json(config);
+    if config.transport_type.as_deref() == Some("sse")
+        && let Some(fields) = server.as_object_mut()
+    {
+        fields.remove("type");
+        fields.insert("transport".to_string(), json!("sse"));
+    }
+    server
+}
+
 impl_standard_mcp_formatter!(
     KimiFormatter,
     "Kimi Code CLI",
     "Failed to parse existing Kimi Code CLI MCP config as JSON",
     true,
-    true
+    true,
+    server_to_kimi_json
 );
 
 /// Formatter for Kilo Code's project config (`.kilo/kilo.json`).
@@ -1513,6 +1534,7 @@ fn merge_standard_mcp_config(
     new_servers: &BTreeMap<&str, &McpServerConfig>,
     unmanaged_server_names: Option<&BTreeSet<String>>,
     agent_name: &str,
+    server_to_value: fn(&McpServerConfig) -> Value,
 ) -> Result<String> {
     let mut existing_doc: Value = serde_json::from_str(existing_content)
         .with_context(|| format!("Failed to parse existing {agent_name} MCP config as JSON"))?;
@@ -1532,7 +1554,7 @@ fn merge_standard_mcp_config(
     }
 
     for (name, config) in new_servers {
-        existing_servers.insert((*name).to_string(), server_to_json(config));
+        existing_servers.insert((*name).to_string(), server_to_value(config));
     }
 
     if let Some(doc_obj) = existing_doc.as_object_mut() {

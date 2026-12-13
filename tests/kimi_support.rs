@@ -1,6 +1,6 @@
 use agentsync::config::{Config, McpMergeStrategy, McpServerConfig, SyncType};
 use agentsync::init::{DEFAULT_CONFIG, init};
-use agentsync::mcp::{McpAgent, McpGenerator};
+use agentsync::mcp::{ClaudeCodeFormatter, KimiFormatter, McpAgent, McpFormatter, McpGenerator};
 use agentsync::{Linker, SyncOptions};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -143,4 +143,76 @@ fn kimi_mcp_merge_preserves_unmanaged_servers_and_project_settings() {
         overwritten["mcpServers"]["fixture"],
         json!({"command": "fixture-mcp", "args": ["--stdio"]})
     );
+}
+
+#[test]
+fn kimi_mcp_sse_transport_is_preserved_across_generation_paths() {
+    let sse: McpServerConfig = toml::from_str(
+        r#"type = "sse"
+url = "https://example.test/events"
+headers = { Authorization = "fixture" }"#,
+    )
+    .unwrap();
+    let http: McpServerConfig =
+        toml::from_str("type = 'http'\nurl = 'https://example.test/mcp'").unwrap();
+    let stdio: McpServerConfig = toml::from_str("type = 'stdio'\ncommand = 'fixture'").unwrap();
+    let implicit_stdio = test_server();
+    let servers = BTreeMap::from([
+        ("sse", &sse),
+        ("http", &http),
+        ("stdio", &stdio),
+        ("implicit", &implicit_stdio),
+    ]);
+    let expected = json!({
+        "sse": {"url": "https://example.test/events", "headers": {"Authorization": "fixture"}, "transport": "sse"},
+        "http": {"url": "https://example.test/mcp", "type": "http"},
+        "stdio": {"command": "fixture", "type": "stdio"},
+        "implicit": {"command": "fixture-mcp", "args": ["--stdio"]}
+    });
+
+    assert_eq!(KimiFormatter.format(&servers)["mcpServers"], expected);
+    assert_eq!(
+        ClaudeCodeFormatter.format(&servers)["mcpServers"]["sse"]["type"],
+        "sse"
+    );
+    let existing = r#"{"projectSetting":"keep","mcpServers":{"manual":{"type":"sse","url":"https://manual.test"}}}"#;
+    let merged: serde_json::Value =
+        serde_json::from_str(&KimiFormatter.merge(existing, &servers).unwrap()).unwrap();
+    assert_eq!(merged["mcpServers"]["sse"], expected["sse"]);
+    assert_eq!(merged["mcpServers"]["manual"]["type"], "sse");
+
+    for (strategy, has_existing) in [
+        (McpMergeStrategy::Merge, false),
+        (McpMergeStrategy::Merge, true),
+        (McpMergeStrategy::Overwrite, true),
+    ] {
+        let project = TempDir::new().unwrap();
+        let path = project.path().join(".kimi-code/mcp.json");
+        if has_existing {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, existing).unwrap();
+        }
+        let generator = McpGenerator::new(
+            servers
+                .iter()
+                .map(|(name, config)| ((*name).to_string(), (*config).clone())),
+            strategy,
+        );
+        generator
+            .generate_for_agent(McpAgent::Kimi, project.path(), false)
+            .unwrap();
+        let generated: serde_json::Value =
+            serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        for name in servers.keys() {
+            assert_eq!(generated["mcpServers"][*name], expected[*name]);
+        }
+        if has_existing {
+            assert_eq!(generated["projectSetting"], "keep");
+            if strategy == McpMergeStrategy::Merge {
+                assert_eq!(generated["mcpServers"]["manual"]["type"], "sse");
+            } else {
+                assert!(generated["mcpServers"].get("manual").is_none());
+            }
+        }
+    }
 }
