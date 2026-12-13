@@ -266,3 +266,26 @@ fn kilocode_rejects_non_object_mcp_without_modifying_config() {
     );
     assert_eq!(fs::read_to_string(config_path).unwrap(), original);
 }
+
+#[test]
+fn kilocode_rejects_duplicate_mcp_keys_without_modifying_config() {
+    let project = TempDir::new().unwrap();
+    let config_path = project.path().join("kilo.jsonc");
+    let agent = McpAgent::KiloCode;
+    let generator = McpGenerator::new(
+        [("fixture".to_string(), local_server())],
+        McpMergeStrategy::Merge,
+    );
+    for original in [
+        r#"{"mcp": {}, "m\u0063p": {"fixture": {}}}"#,
+        r#"{"mcp": {"fixture": {}, "fixt\u0075re": {}}}"#,
+    ] {
+        fs::write(&config_path, original).unwrap();
+        assert!(
+            generator
+                .generate_for_agent(agent, project.path(), false)
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&config_path).unwrap(), original);
+    }
+}

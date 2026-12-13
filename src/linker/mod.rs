@@ -793,9 +793,17 @@ fn resolve_ownership_record_path(
             agent.id() == agent_id,
             "non-canonical MCP owner ID {agent_id:?}"
         );
-        let path = agent.resolved_config_path(project_root).ok_or_else(|| {
-            anyhow::anyhow!("MCP owner {agent_id:?} has no resolvable config path")
-        })?;
+        let path = if agent == crate::mcp::McpAgent::KiloCode {
+            crate::mcp::McpAgent::kilo_config_paths(project_root)
+                .find(|path| store.config_path_id(project_root, path) == config_id)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("ownership record path hash does not match its owner IDs")
+                })?
+        } else {
+            agent.resolved_config_path(project_root).ok_or_else(|| {
+                anyhow::anyhow!("MCP owner {agent_id:?} has no resolvable config path")
+            })?
+        };
         let path_id = store.config_path_id(project_root, &path);
         anyhow::ensure!(
             path_id == config_id,

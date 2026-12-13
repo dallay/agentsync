@@ -348,6 +348,17 @@ impl McpAgent {
         }
     }
 
+    pub(crate) fn kilo_config_paths(project_root: &Path) -> impl Iterator<Item = PathBuf> {
+        [
+            "kilo.json",
+            "kilo.jsonc",
+            ".kilo/kilo.json",
+            ".kilo/kilo.jsonc",
+        ]
+        .into_iter()
+        .map(|path| project_root.join(path))
+    }
+
     /// Resolve the actual config file path for this agent.
     /// For project-level agents, joins with `project_root`.
     /// For global agents (e.g. Claude Desktop), returns the OS-specific
@@ -357,16 +368,9 @@ impl McpAgent {
             McpAgent::ClaudeDesktop => {
                 dirs::config_dir().map(|d| d.join("Claude").join("claude_desktop_config.json"))
             }
-            McpAgent::KiloCode => [
-                "kilo.json",
-                "kilo.jsonc",
-                ".kilo/kilo.json",
-                ".kilo/kilo.jsonc",
-            ]
-            .into_iter()
-            .map(|path| project_root.join(path))
-            .find(|path| path.is_file())
-            .or_else(|| Some(project_root.join(self.config_path()))),
+            McpAgent::KiloCode => Self::kilo_config_paths(project_root)
+                .find(|path| path.is_file())
+                .or_else(|| Some(project_root.join(self.config_path()))),
             _ => Some(project_root.join(self.config_path())),
         }
     }
@@ -1347,6 +1351,15 @@ fn kilocode_cst_value(value: &Value) -> CstInputValue {
 }
 
 fn kilocode_mcp_object(root_object: &CstObject) -> Result<CstObject> {
+    anyhow::ensure!(
+        root_object
+            .properties()
+            .iter()
+            .filter(|property| property.decoded_name().as_deref() == Some("mcp"))
+            .count()
+            <= 1,
+        "Kilo Code config contains duplicate mcp properties"
+    );
     if root_object.get("mcp").is_none() {
         root_object.append("mcp", CstInputValue::Object(Vec::new()));
     }
@@ -1373,6 +1386,17 @@ fn merge_kilocode_config(
         .object_value_or_create()
         .context("Kilo Code config must contain a JSON object")?;
     let mcp_object = kilocode_mcp_object(&root_object)?;
+    let mut names = BTreeSet::new();
+    for name in mcp_object
+        .properties()
+        .iter()
+        .filter_map(|property| property.decoded_name())
+    {
+        anyhow::ensure!(
+            names.insert(name.clone()),
+            "Kilo Code config contains duplicate MCP server name: {name:?}"
+        );
+    }
 
     if let Some(unmanaged_server_names) = unmanaged_server_names {
         for name in existing_servers.keys() {
@@ -2316,11 +2340,13 @@ pub(crate) fn validate_mcp_config_path(
             }
         }
     } else {
-        let expected_path = agent
-            .resolved_config_path(project_root)
-            .context("MCP project config path could not be resolved")?;
+        let supported = if agent == McpAgent::KiloCode {
+            McpAgent::kilo_config_paths(project_root).any(|path| path == config_path)
+        } else {
+            agent.resolved_config_path(project_root).as_deref() == Some(config_path)
+        };
         anyhow::ensure!(
-            config_path == expected_path,
+            supported,
             "MCP config path does not match the project agent destination"
         );
         let canonical_root = fs::canonicalize(project_root).with_context(|| {
@@ -2331,7 +2357,7 @@ pub(crate) fn validate_mcp_config_path(
             "Project root is not a directory: {}",
             project_root.display()
         );
-        let relative_path = expected_path
+        let relative_path = config_path
             .strip_prefix(project_root)
             .context("MCP project config path is outside the project root")?;
         (canonical_root, relative_path.to_path_buf())
