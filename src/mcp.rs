@@ -2705,8 +2705,15 @@ impl McpGenerator {
     where
         I: IntoIterator<Item = (String, McpServerConfig)>,
     {
+        let servers = servers
+            .into_iter()
+            .map(|(name, mut server)| {
+                crate::secrets::unescape_mcp_server_escapes(&mut server);
+                (name, server)
+            })
+            .collect();
         Self {
-            servers: servers.into_iter().collect(),
+            servers,
             merge_strategy,
         }
     }
@@ -3387,6 +3394,40 @@ mod tests {
         assert!(render_owner_only_dacl("Users").is_err());
         assert!(render_owner_only_dacl("S-1-5-21-100x").is_err());
         assert!(render_owner_only_dacl("S-1-+5-21").is_err());
+    }
+
+    #[test]
+    fn generated_mcp_config_unescapes_literal_secret_reference_syntax() {
+        let temp_dir = TempDir::new().unwrap();
+        let mut server = McpServerConfig {
+            command: Some("fixture-mcp".into()),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url: None,
+            headers: BTreeMap::new(),
+            transport_type: None,
+            disabled: false,
+        };
+        server
+            .env
+            .insert("LITERAL".into(), "$$${NOT_A_REFERENCE}".into());
+        let generator = McpGenerator::new(
+            BTreeMap::from([("fixture".to_string(), server)]),
+            McpMergeStrategy::Overwrite,
+        );
+
+        generator
+            .generate_for_agent(McpAgent::OpenCode, temp_dir.path(), false)
+            .unwrap();
+
+        let content = std::fs::read_to_string(
+            McpAgent::OpenCode
+                .resolved_config_path(temp_dir.path())
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(content.contains("${NOT_A_REFERENCE}"));
+        assert!(!content.contains("$$${NOT_A_REFERENCE}"));
     }
 
     // ==========================================================================

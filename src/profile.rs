@@ -145,7 +145,7 @@ pub fn apply_profile(
     for name in &chain {
         let profile = load_profile(profiles_dir, name)
             .with_context(|| format!("Failed to load profile in chain: {}", name))?;
-        current = merge_profile(&current, &profile, &mut warnings);
+        current = merge_profile(&current, &profile, &mut warnings)?;
     }
 
     Ok(ProfileApplyResult {
@@ -156,7 +156,7 @@ pub fn apply_profile(
 }
 
 /// Merge a profile into a base config.
-fn merge_profile(base: &Config, profile: &Profile, _warnings: &mut Vec<String>) -> Config {
+fn merge_profile(base: &Config, profile: &Profile, _warnings: &mut Vec<String>) -> Result<Config> {
     let mut result = base.clone();
 
     // Merge agents
@@ -197,12 +197,28 @@ fn merge_profile(base: &Config, profile: &Profile, _warnings: &mut Vec<String>) 
 
     // Merge MCP servers
     if profile.replace_mcp_servers {
-        result.mcp_servers = profile.mcp_servers.clone();
+        result.mcp_servers = profile
+            .mcp_servers
+            .iter()
+            .map(|(server_name, server_config)| {
+                let server_config = match base.mcp_servers.get(server_name) {
+                    Some(base_server) => {
+                        merge_profile_server(server_name, base_server, server_config)?
+                    }
+                    None => server_config.clone(),
+                };
+                Ok((server_name.clone(), server_config))
+            })
+            .collect::<Result<_>>()?;
     } else if !profile.mcp_servers.is_empty() {
         for (server_name, server_config) in &profile.mcp_servers {
+            let server_config = match base.mcp_servers.get(server_name) {
+                Some(base_server) => merge_profile_server(server_name, base_server, server_config)?,
+                None => server_config.clone(),
+            };
             result
                 .mcp_servers
-                .insert(server_name.clone(), server_config.clone());
+                .insert(server_name.clone(), server_config);
         }
     }
 
@@ -211,7 +227,98 @@ fn merge_profile(base: &Config, profile: &Profile, _warnings: &mut Vec<String>) 
         result.gitignore = gitignore.clone();
     }
 
-    result
+    Ok(result)
+}
+
+fn merge_profile_server(
+    server_name: &str,
+    base: &McpServerConfig,
+    overlay: &McpServerConfig,
+) -> Result<McpServerConfig> {
+    let mut result = overlay.clone();
+    preserve_referenced_map_values(
+        server_name,
+        "env",
+        &base.env,
+        &mut result.env,
+        crate::secrets::contains_environment_reference,
+    )?;
+    preserve_referenced_map_values(
+        server_name,
+        "headers",
+        &base.headers,
+        &mut result.headers,
+        crate::secrets::contains_environment_reference,
+    )?;
+
+    if base
+        .command
+        .as_deref()
+        .is_some_and(crate::secrets::contains_environment_reference)
+    {
+        preserve_referenced_option(server_name, "command", &base.command, &mut result.command)?;
+    }
+    if base
+        .url
+        .as_deref()
+        .is_some_and(crate::secrets::contains_environment_reference)
+    {
+        preserve_referenced_option(server_name, "url", &base.url, &mut result.url)?;
+    }
+    if base
+        .args
+        .iter()
+        .any(|arg| crate::secrets::contains_environment_reference(arg))
+        && result.args != base.args
+    {
+        anyhow::bail!(
+            "profile cannot replace a base secret reference in MCP server {server_name} (args); preserve the base reference"
+        );
+    }
+
+    Ok(result)
+}
+
+fn preserve_referenced_map_values(
+    server_name: &str,
+    field: &str,
+    base: &BTreeMap<String, String>,
+    overlay: &mut BTreeMap<String, String>,
+    has_reference: fn(&str) -> bool,
+) -> Result<()> {
+    for (key, value) in base {
+        if !has_reference(value) {
+            continue;
+        }
+        match overlay.get(key) {
+            Some(overlay_value) if overlay_value != value => anyhow::bail!(
+                "profile cannot replace a base secret reference in MCP server {server_name} ({field}); preserve the base reference"
+            ),
+            Some(_) => {}
+            None => {
+                overlay.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn preserve_referenced_option(
+    server_name: &str,
+    field: &str,
+    base: &Option<String>,
+    overlay: &mut Option<String>,
+) -> Result<()> {
+    match (base, overlay.as_ref()) {
+        (Some(base_value), Some(overlay_value)) if base_value != overlay_value => {
+            anyhow::bail!(
+                "profile cannot replace a base secret reference in MCP server {server_name} ({field}); preserve the base reference"
+            );
+        }
+        (Some(base_value), None) => *overlay = Some(base_value.clone()),
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Show profile information without applying it.
@@ -377,6 +484,121 @@ description = "Overridden agent"
         let agent = result.config.agents.get("test").unwrap();
         assert!(!agent.enabled);
         assert_eq!(agent.description, "Overridden agent");
+    }
+
+    #[test]
+    fn test_profile_cannot_replace_base_secret_reference() {
+        let temp_dir = TempDir::new().unwrap();
+        create_test_profiles(
+            &temp_dir,
+            &[(
+                "replace-secret",
+                r#"
+[mcp_servers.fixture]
+command = "fixture-mcp"
+
+[mcp_servers.fixture.env]
+API_TOKEN = "literal-secret"
+"#,
+            )],
+        );
+        let profiles_dir = temp_dir.path().join(PROFILES_DIR);
+        let mut base = base_config();
+        let mut server = McpServerConfig {
+            command: Some("fixture-mcp".into()),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url: None,
+            headers: BTreeMap::new(),
+            transport_type: None,
+            disabled: false,
+        };
+        server
+            .env
+            .insert("API_TOKEN".into(), "${BASE_TOKEN}".into());
+        base.mcp_servers.insert("fixture".into(), server);
+
+        let error = apply_profile(&base, &profiles_dir, "replace-secret").unwrap_err();
+
+        assert!(error.to_string().contains("secret reference"));
+        assert!(!format!("{error:#}").contains("BASE_TOKEN"));
+        assert!(!format!("{error:#}").contains("literal-secret"));
+    }
+
+    #[test]
+    fn test_profile_cannot_replace_base_reference_with_another_reference() {
+        let temp_dir = TempDir::new().unwrap();
+        create_test_profiles(
+            &temp_dir,
+            &[(
+                "replace-secret",
+                r#"
+[mcp_servers.fixture]
+command = "fixture-mcp"
+
+[mcp_servers.fixture.env]
+API_TOKEN = "${PROFILE_TOKEN}"
+"#,
+            )],
+        );
+        let profiles_dir = temp_dir.path().join(PROFILES_DIR);
+        let mut base = base_config();
+        let mut server = McpServerConfig {
+            command: Some("fixture-mcp".into()),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url: None,
+            headers: BTreeMap::new(),
+            transport_type: None,
+            disabled: false,
+        };
+        server
+            .env
+            .insert("API_TOKEN".into(), "${BASE_TOKEN}".into());
+        base.mcp_servers.insert("fixture".into(), server);
+
+        let error = apply_profile(&base, &profiles_dir, "replace-secret").unwrap_err();
+
+        assert!(error.to_string().contains("secret reference"));
+        assert!(!format!("{error:#}").contains("BASE_TOKEN"));
+        assert!(!format!("{error:#}").contains("PROFILE_TOKEN"));
+    }
+
+    #[test]
+    fn test_profile_preserves_omitted_base_secret_reference() {
+        let temp_dir = TempDir::new().unwrap();
+        create_test_profiles(
+            &temp_dir,
+            &[(
+                "override-server",
+                r#"
+[mcp_servers.fixture]
+command = "fixture-mcp"
+"#,
+            )],
+        );
+        let profiles_dir = temp_dir.path().join(PROFILES_DIR);
+        let mut base = base_config();
+        let mut server = McpServerConfig {
+            command: Some("fixture-mcp".into()),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url: None,
+            headers: BTreeMap::new(),
+            transport_type: None,
+            disabled: false,
+        };
+        server
+            .env
+            .insert("API_TOKEN".into(), "${BASE_TOKEN}".into());
+        base.mcp_servers.insert("fixture".into(), server);
+
+        let result = apply_profile(&base, &profiles_dir, "override-server").unwrap();
+
+        assert_eq!(
+            result.config.mcp_servers["fixture"].env["API_TOKEN"],
+            "${BASE_TOKEN}"
+        );
     }
 
     #[test]

@@ -14,10 +14,12 @@ description: "Defines the contract for secret references, redaction, and reprodu
 ## Context
 
 AgentSync handles MCP server configurations that may contain secrets (API keys, tokens, credentials).
-The accepted policy prohibits persisting values resolved from references in lockfiles, diagnostics,
-logs, or generated artifacts. For compatibility, generated agent configuration may still contain
-plaintext MCP environment values copied from source configuration. Diagnostic output should redact
-those literals. This ADR defines the policy for secret references, redaction, and reproducibility.
+The accepted policy is to keep resolved secret values out of diagnostics, logs, and persisted
+artifacts, and to treat legacy plaintext values as sensitive. This policy does not mean generated
+agent configuration is redacted: at the `main` base reviewed for PR #805 (`c7474fc`), MCP
+environment literals can be copied into generated configuration. The same revision also hashes
+source configuration bytes and MCP command arguments into lock entries. Do not treat generated
+configuration or lock hashes as secret-free.
 
 ## Decision
 
@@ -51,23 +53,27 @@ safe to expose in diagnostics or logs.
 
 ### Redaction Matrix
 
-This matrix records the accepted policy. Implementation limits are called out below.
+| Channel or Artifact | Accepted policy | Observed behavior at base `c7474fc` |
+|---------------------|-----------------|------------------------------------|
+| Configuration input | Preserve as authored; never resolve while parsing. | Legacy plaintext values remain accepted. |
+| Generated MCP configuration | Do not serialize resolved values; references remain references. | MCP environment values are copied as configured, including plaintext literals; generated files may contain secrets. |
+| stdout (human/JSON) | Emit classifications for sensitive fields without exposing secret values or reference identifiers. | Environment/header values are classified, but their map keys remain visible and may reveal identifiers. Encoded sensitive URL query keys may evade redaction. |
+| stderr, errors, tracing logs | Do not emit identifiers or resolved values from sensitive fields. | Import results can serialize raw MCP values; `SecretResolution` contains a value and derives `Debug` and `Serialize`. These protections are not implemented at the PR base. |
+| Lockfiles | Store references only; do not incorporate opaque sensitive literals into hashes. | Lock entries store digests, but the config-file digest includes source bytes and MCP digests include command/argument values. Environment values are skipped. |
+| Hashing | Hash reference representations only when required; never resolve or hash opaque sensitive literals. | Hashes may be derived from plaintext MCP arguments or config bytes; the digest does not make those inputs secret-free. |
+| Dry-run previews | Apply diagnostic redaction rules; treat generated configuration previews as sensitive. | Do not assume all generated or previewed MCP values are redacted. |
 
-| Channel or Artifact | SecretRef | Opaque Sensitive Literal |
-|---------------------|-----------|--------------------------|
-| Configuration input | Preserve as authored; never resolve while parsing | Continue accepting for compatibility; treat as sensitive |
-| Generated agent configuration | Preserve the reference without resolving it | May contain plaintext MCP environment values copied from source configuration |
-| stdout (human/JSON) | Emit classification in sensitive fields without emitting the reference value; inspection preserves environment and header map keys | `<redacted>` |
-| stderr, errors, tracing logs | Do not emit the identifier or resolved value from sensitive fields | `<redacted>` |
-| Lockfiles | A reference may be stored; a resolved value must never be stored | Never include the literal |
-| Hashing | Hash the reference representation only when required; never resolve it first | Excluding literals is pending. Current lock generation hashes MCP arguments and source configuration bytes, which may contain literals, and stores the resulting digests. |
-| Dry-run previews | Apply the same redaction rules as stdout | `<redacted>` |
-
-Inspection redacts URL userinfo, values for recognized sensitive query keys, and command arguments
-associated with sensitive flags. It checks raw query keys without decoding them, so a percent-encoded
-key such as `api%5Fkey` can leave its literal value visible. Inspection replaces environment and
-header values with classifications and keeps the map keys. A reference identifier can therefore
-still appear when it matches an environment map key.
+At the reviewed PR base, inspection checked URL query keys without URL-decoding, so a key such as
+`api%5Fkey` could allow its value through. The current implementation uses the shared redactor to
+decode query keys before matching, recognizes bare `key` and signature parameters, redacts authority
+credentials (including protocol-relative URLs), hides non-empty URL paths and fragments, and
+redacts ambiguous semicolon-containing queries wholesale. MCP command arguments use the same
+redaction implementation, including inline and protocol-relative URL arguments and recognized short
+sensitive flags. The contract test
+`tests/contracts/test_inspect_output.rs::inspect_json_is_stable_read_only_and_secret_safe` checks
+canaries for these cases. Environment and header values are represented by classifications, but
+their map keys remain visible; unclassified positional arguments may also remain visible because
+inspection is not a general secret scanner.
 
 ### Legacy Plaintext Value Handling
 
@@ -87,24 +93,28 @@ still appear when it matches an environment map key.
 
 **Security Rule:** A lower-trust profile cannot weaken secret-handling or MCP approval restrictions.
 
-**Required Merge Semantics (enforcement pending):**
+**Merge Semantics:**
 - Secret references from base config are preserved
 - A profile cannot replace a base reference with a plaintext literal
 - Replacing a base reference with a different reference is rejected unless a future explicit policy
   defines and validates that operation; until then, preserve the original reference
 - MCP approval restrictions from base config cannot be relaxed by profiles
 
-Currently, `merge_profile` replaces a base MCP server with the profile's declaration of the same
-name without checking whether its environment references changed.
+**Implementation status at the PR base:** Profile merging replaces MCP server definitions without
+enforcing these reference-preservation rules. A profile can therefore replace a base reference with
+a literal or another reference; the accepted rule is not yet implemented there.
 
 ### Resolution Boundary
 
 Configuration parsing, inspection, validation, audit, import, and lock generation are reference-only
 and MUST NOT resolve environment variables or call secret managers. Resolution, if needed by a
-runtime operation, belongs at an explicit runtime boundary; the accepted policy requires resolved
-values to be excluded from serialization, `Debug` output, logs, and diagnostics. Enforcement by a
-protective resolution type is pending. This ADR does not add runtime secret injection or
-provider-specific expansion behavior.
+runtime operation, belongs at an explicit runtime boundary; the resolved value must not be
+serializable, included in `Debug` output, or written to logs or diagnostics. This ADR does not add
+runtime secret injection or provider-specific expansion behavior.
+
+At the PR base, `SecretResolution` stores `value: Option<String>` and derives `Debug` and
+`Serialize`; it does not provide the non-serializable, redacted resolved-value wrapper required by
+this policy. That protection and its regression coverage remain pending.
 
 ### Threat Examples
 
@@ -114,7 +124,10 @@ provider-specific expansion behavior.
 4. **Malformed references:** `${INVALID-NAME}` → treated as opaque literal, redacted
 5. **Environment references in URLs:** `https://${API_HOST}/path` → preserved as reference
 
-### Test Fixture Plan
+### Required Test Coverage (Not Yet Verified)
+
+The following are acceptance criteria for future coverage, not claims that these tests currently
+exist. The security review must verify each output channel against the implementation.
 
 **Secret Canaries:**
 - Use distinct, non-functional test values: `TEST_SECRET_CANARY_12345`
@@ -128,22 +141,22 @@ provider-specific expansion behavior.
 
 **Test Scenarios:**
 1. Explicit MCP with `${ENV}` reference → reference preserved
-2. Explicit MCP with plaintext secret → redacted in output
-3. Legacy `$ENV` reference → parsed compatibly, never resolved during read-only operations
-4. Plugin MCP with sensitive headers → header values replaced with classifications in inspection
+2. Legacy `$ENV` reference → parsed compatibly, never resolved during read-only operations
+3. Explicit MCP with plaintext secret → redacted in output
+4. Plugin MCP with sensitive headers → values and reference identifiers omitted from inspection
 5. Inspect, import, error, and log output → canary values never emitted
 6. Profile overlay replacing a base reference with a literal or different reference → rejected
-7. Lock generation with secrets → references only, never resolved values
+7. Lock generation with secrets → references only, never resolved values or hashes derived from literals
 8. Escaped and malformed reference forms → preserved or redacted according to the parser contract
 
-### Existing Implementation Evidence
+### Implementation Gaps at the PR Base
 
-These tests support maintainer review; they do not replace the required security review:
-
-| Area | Existing evidence |
-|------|-------------------|
-| Inspection output stability and redaction | `tests/contracts/test_inspect_output.rs::inspect_json_is_stable_read_only_and_secret_safe` |
-| Escape and unescape helpers | `src/secrets.rs::test_escape_unescape_literal_dollar_brace` (unit coverage only) |
+No test names are claimed as evidence here. At `main` base `c7474fc`, generated MCP configuration
+can retain plaintext environment values; lock hashes include source bytes and MCP command/argument
+values; encoded sensitive query keys and environment-map identifiers can remain visible; profile
+replacement is not restricted; import results can expose raw MCP values; and `SecretResolution` is
+serializable and not redacted. These gaps require implementation and regression tests before the
+corresponding protections can be considered verified.
 
 ### Network/Secret Manager Calls
 
@@ -154,16 +167,18 @@ These tests support maintainer review; they do not replace the required security
 
 ## Consequences
 
-Profile enforcement, escape handling in generated MCP configuration, literal-free hashing, and a
-protective resolution type are pending. Canary coverage for import redaction, tracing, and lock
-hashing is also pending. Formal security review and the listed issue follow-ups remain before #702
-can be closed.
+This ADR records the ratified policy, not proof of implementation. At the PR base, several protections
+remain incomplete: generated MCP files may contain plaintext values; hashes can be derived from
+secrets; URL query redaction has an encoded-key gap; environment-map keys remain visible; profiles
+can replace references; import output may expose raw values; and resolved values lack the required
+non-serializable, redacted wrapper. Formal security review, implementation, and regression coverage
+remain before #702 can be closed.
 
 ### Positive
-- The policy defines how each output channel should handle secrets
+- Provides consistent rules intended to prevent secrets leaking through output channels
 - Deterministic output for testing and CI
 - Clear migration path from plaintext secrets
-- The policy defines which profile overrides must be rejected
+- Makes profile restrictions explicit and testable
 
 ### Negative
 - Users must manage environment variables externally
@@ -171,18 +186,16 @@ can be closed.
 - Legacy configs require manual migration
 
 ### Neutral
-- The proposed `ResolvedSecret` type and `tracing_output_redacts_resolved_secret_canary` test are
-  pending. The current `SecretResolution` type derives `Debug` and `Serialize`, exposing its
-  original reference and, when present, its resolved value if formatted or serialized.
+- At the PR base, `SecretResolution` derives `Debug` and `Serialize` while carrying an optional
+  resolved `String`; the safer wrapper and tracing test described by this policy are pending.
 - The `is_sensitive_mcp_key` function in `src/plugins.rs` provides the key classification
 
 ## Ratification and Follow-ups
 
 **Ratification:** approved by the maintainer on 2026-12-14. The accepted decision covers the
 reference syntax and escaping rules, channel-specific redaction matrix, profile merge restrictions,
-and reference-only boundary for configuration processing. No read-only or serialization path may
-resolve a reference; an explicitly resolved value must remain non-serializable and redacted in
-`Debug` output.
+and reference-only boundary for configuration processing. Ratification establishes the required
+policy; it does not assert that the implementation at the PR base conforms to it.
 
 Before closing #702, maintainers should:
 
@@ -191,9 +204,9 @@ Before closing #702, maintainers should:
   threat examples against the implementation.
 - [ ] Link or confirm the cross-issue decisions from #688, #689, #690, and #691 before treating the
   shared interfaces as frozen.
-- [ ] Close the implementation and test gaps for import redaction, profile overrides, tracing,
-  lock hashing, and generated MCP escapes. Verify reference-only processing and keep secret-manager
-  integration out of scope.
+- [ ] Implement and add regression coverage for generated-config handling, lock hashing, encoded URL
+  keys, visible identifiers, import output, profile overrides, and resolved-value serialization and
+  tracing; keep secret-manager integration out of scope.
 
 ## References
 

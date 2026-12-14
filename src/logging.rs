@@ -119,9 +119,25 @@ fn use_ansi() -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
     use std::str::FromStr;
+    use std::sync::{Arc, Mutex};
 
     use super::*;
+
+    #[derive(Clone)]
+    struct TestWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for TestWriter {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
 
     #[test]
     fn log_format_from_str_human() {
@@ -207,6 +223,39 @@ mod tests {
                 .to_string()
                 .contains("info")
         );
+    }
+
+    #[test]
+    fn tracing_output_redacts_resolved_secret_canary() {
+        const VARIABLE: &str = "AGENTSYNC_LOG_CANARY_REFERENCE";
+        const CANARY: &str = "AGENTSYNC_LOG_CANARY_VALUE_6cb2";
+        unsafe {
+            std::env::set_var(VARIABLE, CANARY);
+        }
+        let resolution = crate::secrets::resolve_secret_reference(
+            &format!("${{{VARIABLE}}}"),
+            &crate::secrets::SecretConfig::default(),
+        );
+        let secret = resolution.into_value().unwrap();
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let writer = output.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || TestWriter(writer.clone()))
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(secret = ?secret, "resolved secret canary");
+        });
+        unsafe {
+            std::env::remove_var(VARIABLE);
+        }
+
+        let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        assert!(output.contains("ResolvedSecret(<redacted>)"));
+        assert!(!output.contains(CANARY));
+        assert!(!output.contains(VARIABLE));
     }
 
     #[test]

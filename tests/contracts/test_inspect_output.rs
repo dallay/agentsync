@@ -340,6 +340,48 @@ command = "/bin/true"
 }
 
 #[test]
+fn inspect_deduplicates_identical_explicit_and_plugin_mcp_declarations() {
+    let project = inspect_plugin_project();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    let mut config = std::fs::read_to_string(&config_path).unwrap();
+    config.push_str(
+        r#"
+[mcp_servers."plugin/internal/engineering/safe-fixture"]
+command = "/bin/false"
+args = ["--fixture"]
+
+[mcp_servers."plugin/internal/engineering/safe-fixture".env]
+FIXTURE = "true"
+"#,
+    );
+    std::fs::write(&config_path, config).unwrap();
+
+    let output = inspect(&project, "opencode", false);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let servers = value["mcp"]["servers"].as_array().unwrap();
+    let matching = servers
+        .iter()
+        .filter(|server| server["name"] == "plugin/internal/engineering/safe-fixture")
+        .collect::<Vec<_>>();
+
+    assert_eq!(matching.len(), 1);
+    assert_eq!(matching[0]["origin"], "config");
+    assert_eq!(matching[0]["included"], true);
+    assert!(
+        !value["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| { diagnostic["code"] == "mcp-name-collision" })
+    );
+}
+
+#[test]
 fn inspect_reports_plugin_error_when_lockfile_is_missing() {
     let project = inspect_plugin_project();
     std::fs::remove_file(project.path().join(".agents/plugins.lock.toml")).unwrap();
@@ -507,6 +549,22 @@ fn inspect_distinguishes_custom_agents_from_root_instructions() {
 #[test]
 fn inspect_json_is_stable_read_only_and_secret_safe() {
     let project = project();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    let config = std::fs::read_to_string(&config_path)
+        .unwrap()
+        .replace(
+            "--api-key=CANARY_INLINE_SECRET",
+            "--api-key=CANARY_INLINE_SECRET\", \"-p\", \"CANARY_ARG_PASSWORD\", \"--endpoint=https://user:CANARY_ARG_URL_USERINFO@example.invalid/mcp?sig=CANARY_ARG_URL_SIGNATURE\", \"--endpoint\", \"//user:CANARY_PROTOCOL_RELATIVE_ARG_SECRET@example.invalid/mcp",
+        )
+        .replace(
+            "api_key=CANARY_QUERY_KEY_SECRET",
+        "api_key=CANARY_QUERY_KEY_SECRET&api%5Fkey=CANARY_ENCODED_QUERY_SECRET&sig=CANARY_AZURE_SIGNATURE&X-Amz-Signature=CANARY_AWS_SIGNATURE&X-Amz%2dSignature=CANARY_ENCODED_AWS_SIGNATURE&X-Goog-Signature=CANARY_GOOGLE_SIGNATURE&Signature=CANARY_CLOUDFRONT_SIGNATURE&key=CANARY_BARE_KEY&mode=read;X-Amz-Signature=CANARY_SEMICOLON_SIGNATURE&mode=read#access_token=CANARY_FRAGMENT_SECRET",
+        )
+        .replace(
+            "[mcp_servers.fixture.env]",
+            "[mcp_servers.protocol_relative]\nurl = \"//user:CANARY_SCHEMELESS_USERINFO@example.invalid/mcp/CANARY_PATH_SECRET\"\n[mcp_servers.bare_key]\nurl = \"https://example.invalid/path?key=CANARY_BARE_KEY\"\n[mcp_servers.fixture.env]",
+        );
+    std::fs::write(config_path, config).unwrap();
     let before = std::fs::read_dir(project.path()).unwrap().count();
     let first = inspect(&project, "opencode", false);
     let second = inspect(&project, "opencode", false);
@@ -565,8 +623,34 @@ fn inspect_json_is_stable_read_only_and_secret_safe() {
     assert!(!String::from_utf8_lossy(&first.stdout).contains("${MCP_TOKEN}"));
     assert!(!String::from_utf8_lossy(&first.stdout).contains("CANARY_USERINFO_SECRET"));
     assert!(!String::from_utf8_lossy(&first.stdout).contains("CANARY_URL_SECRET"));
+    assert!(!String::from_utf8_lossy(&first.stdout).contains("CANARY_QUERY_KEY_SECRET"));
+    assert!(!String::from_utf8_lossy(&first.stdout).contains("CANARY_ENCODED_QUERY_SECRET"));
+    for canary in [
+        "CANARY_AZURE_SIGNATURE",
+        "CANARY_AWS_SIGNATURE",
+        "CANARY_ENCODED_AWS_SIGNATURE",
+        "CANARY_GOOGLE_SIGNATURE",
+        "CANARY_CLOUDFRONT_SIGNATURE",
+        "CANARY_BARE_KEY",
+        "CANARY_SEMICOLON_SIGNATURE",
+        "CANARY_FRAGMENT_SECRET",
+        "CANARY_SCHEMELESS_USERINFO",
+        "CANARY_PATH_SECRET",
+        "CANARY_ARG_URL_USERINFO",
+        "CANARY_ARG_URL_SIGNATURE",
+        "CANARY_PROTOCOL_RELATIVE_ARG_SECRET",
+        "CANARY_ARG_PASSWORD",
+    ] {
+        assert!(
+            !String::from_utf8_lossy(&first.stdout).contains(canary),
+            "URL credential canary leaked: {canary}"
+        );
+    }
     let url = value["mcp"]["servers"][0]["url"].as_str().unwrap();
-    assert!(url.contains("example.invalid/path"), "redacted URL: {url}");
+    assert!(
+        url.contains("example.invalid/<redacted>"),
+        "redacted URL: {url}"
+    );
     assert_eq!(std::fs::read_dir(project.path()).unwrap().count(), before);
     assert!(!project.path().join("AGENTS.md").exists());
     assert!(!project.path().join(".opencode").exists());
@@ -701,6 +785,43 @@ fn inspect_broken_symlink_has_distinct_typed_diagnostic() {
                 .any(|diagnostic| diagnostic["code"] == "broken-symlink")
         );
     }
+}
+
+#[test]
+#[cfg(unix)]
+fn inspect_observed_symlink_targets_do_not_expose_absolute_paths() {
+    let project = project();
+    let link = project.path().join("AGENTS.md");
+    let internal_target = project.path().join(".agents/AGENTS.md");
+    std::os::unix::fs::symlink(&internal_target, &link).unwrap();
+
+    let output = inspect(&project, "codex", false);
+    assert!(output.status.success());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let instructions = value["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["target"] == "instructions")
+        .unwrap();
+    assert_eq!(instructions["observed"]["points_to"], ".agents/AGENTS.md");
+
+    std::fs::remove_file(&link).unwrap();
+    let outside = TempDir::new().unwrap();
+    let external_target = outside.path().join("private-target");
+    std::os::unix::fs::symlink(&external_target, &link).unwrap();
+
+    let output = inspect(&project, "codex", false);
+    assert!(output.status.success());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let instructions = value["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["target"] == "instructions")
+        .unwrap();
+    assert_eq!(instructions["observed"]["points_to"], "<outside-project>");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains(outside.path().to_str().unwrap()));
 }
 
 #[test]

@@ -8,8 +8,10 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+use crate::config::McpServerConfig;
+
 lazy_static::lazy_static! {
-    static ref SENSITIVE_KEYS_RE: Regex = Regex::new(r"(?i)(token|secret|password|passwd|credential|api[_-]?key|apikey|authorization|cookie)").unwrap();
+    static ref SENSITIVE_KEYS_RE: Regex = Regex::new(r"(?i)(token|secret|password|passwd|credential|api[_-]?key|apikey|authorization|cookie|signature)").unwrap();
 }
 
 /// Classification of a string value for secret handling.
@@ -24,17 +26,52 @@ pub enum SecretClassification {
     SafeLiteral,
 }
 
-/// Result of resolving a secret reference.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Result of explicitly resolving a secret reference at a runtime boundary.
 pub struct SecretResolution {
-    /// The original reference string.
-    pub reference: String,
-    /// Whether the reference was successfully resolved.
-    pub resolved: bool,
-    /// The resolved value (only if resolved is true).
-    pub value: Option<String>,
-    /// The classification of this value.
-    pub classification: SecretClassification,
+    resolved: bool,
+    value: Option<ResolvedSecret>,
+    classification: SecretClassification,
+}
+
+impl std::fmt::Debug for SecretResolution {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SecretResolution")
+            .field("resolved", &self.resolved)
+            .field("classification", &self.classification)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SecretResolution {
+    pub fn is_resolved(&self) -> bool {
+        self.resolved
+    }
+
+    pub fn classification(&self) -> &SecretClassification {
+        &self.classification
+    }
+
+    /// Consume the resolution to transfer its value to an explicit runtime consumer.
+    pub fn into_value(self) -> Option<ResolvedSecret> {
+        self.value
+    }
+}
+
+/// A resolved value that can only be accessed explicitly and is never serializable.
+pub struct ResolvedSecret(String);
+
+impl ResolvedSecret {
+    /// Expose the secret to the runtime operation that explicitly requested resolution.
+    pub fn expose_secret(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for ResolvedSecret {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ResolvedSecret(<redacted>)")
+    }
 }
 
 /// Configuration for secret handling.
@@ -58,7 +95,19 @@ impl Default for SecretConfig {
 /// Check if a key name is sensitive based on known patterns.
 pub fn is_sensitive_key(key: &str) -> bool {
     let normalized = key.to_ascii_lowercase().replace(['-', '.'], "_");
-    SENSITIVE_KEYS_RE.is_match(&normalized)
+    normalized == "sig" || normalized == "key" || SENSITIVE_KEYS_RE.is_match(&normalized)
+}
+
+fn is_sensitive_argument_key(key: &str) -> bool {
+    is_sensitive_key(key) || matches!(key.to_ascii_lowercase().as_str(), "k" | "p" | "t")
+}
+
+pub(crate) fn is_sensitive_url_query_key(key: &str) -> bool {
+    let decoded_key = url::form_urlencoded::parse(key.as_bytes())
+        .next()
+        .map(|(key, _)| key.into_owned())
+        .unwrap_or_else(|| key.to_string());
+    is_sensitive_key(&decoded_key)
 }
 
 /// Check if a value is an environment variable reference.
@@ -76,6 +125,54 @@ pub fn is_environment_reference(value: &str) -> bool {
         return valid_name(name);
     }
     value.strip_prefix('$').is_some_and(valid_name)
+}
+
+/// Check whether a string contains a valid reference, excluding escaped `${...}` literals.
+pub fn contains_environment_reference(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'$' {
+            index += 1;
+            continue;
+        }
+
+        let remaining = &value[index..];
+        if let Some(escaped) = remaining.strip_prefix("$$${") {
+            index += escaped.find('}').map_or(3, |end| end + 5);
+            continue;
+        }
+        if remaining.starts_with("${") {
+            if let Some(end) = remaining.find('}')
+                && is_environment_reference(&remaining[..=end])
+            {
+                return true;
+            }
+            index += 2;
+            continue;
+        }
+
+        let name_start = index + 1;
+        let Some(first) = bytes.get(name_start) else {
+            break;
+        };
+        if !(first.is_ascii_alphabetic() || *first == b'_') {
+            index += 1;
+            continue;
+        }
+        let mut end = name_start + 1;
+        while bytes
+            .get(end)
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+        {
+            end += 1;
+        }
+        if is_environment_reference(&value[index..end]) {
+            return true;
+        }
+        index = end;
+    }
+    false
 }
 
 /// Check if a header value is an environment reference (including "Bearer ${TOKEN}" format).
@@ -143,20 +240,30 @@ pub fn redact_args(args: &[String]) -> Vec<String> {
             }
             let flag = arg.trim_start_matches('-');
             if flag.starts_with("--") || arg.starts_with('-') {
-                let (key, value) = flag.split_once('=').unwrap_or((flag, ""));
-                if is_sensitive_key(key) && !value.is_empty() {
-                    return format!("--{key}=<redacted>");
+                if let Some((key, value)) = flag.split_once('=') {
+                    if is_sensitive_argument_key(key) && !value.is_empty() {
+                        return format!("--{key}=<redacted>");
+                    }
+                    if is_url_argument(value) {
+                        let prefix = &arg[..arg.len() - flag.len()];
+                        return format!("{prefix}{key}={}", redact_url(value));
+                    }
                 }
-                if let Some((key, _)) = flag.split_once(':')
-                    && is_sensitive_key(key)
-                {
-                    return format!("--{key}:<redacted>");
+                if let Some((key, value)) = flag.split_once(':') {
+                    if is_sensitive_argument_key(key) {
+                        return format!("--{key}:<redacted>");
+                    }
+                    if is_url_argument(value) {
+                        let prefix = &arg[..arg.len() - flag.len()];
+                        return format!("{prefix}{key}:{}", redact_url(value));
+                    }
                 }
-                redact_next = is_sensitive_key(key) && value.is_empty();
+                let key = flag.split_once('=').map_or(flag, |(key, _)| key);
+                redact_next = is_sensitive_argument_key(key);
                 return arg.clone();
             }
             redact_next = false;
-            let value = if arg.contains("://") {
+            let value = if is_url_argument(arg) {
                 redact_url(arg)
             } else {
                 arg.clone()
@@ -166,6 +273,80 @@ pub fn redact_args(args: &[String]) -> Vec<String> {
             } else {
                 redact_inline_secret(&value)
             }
+        })
+        .collect()
+}
+
+fn is_url_argument(value: &str) -> bool {
+    value.contains("://") || value.starts_with("//")
+}
+
+/// Redact sensitive arguments while retaining unresolved references for lock hashing.
+pub(crate) fn redact_args_for_hash(args: &[String]) -> Vec<String> {
+    let mut redact_next = false;
+    args.iter()
+        .map(|arg| {
+            if redact_next {
+                redact_next = false;
+                return if is_environment_reference(arg) {
+                    arg.clone()
+                } else {
+                    "<redacted>".into()
+                };
+            }
+
+            if arg.starts_with('-') {
+                let flag = arg.trim_start_matches('-');
+                let (key, separator, value) = flag
+                    .split_once('=')
+                    .map(|(key, value)| (key, Some('='), value))
+                    .or_else(|| {
+                        flag.split_once(':')
+                            .map(|(key, value)| (key, Some(':'), value))
+                    })
+                    .unwrap_or((flag, None, ""));
+                if is_sensitive_argument_key(key) {
+                    let Some(separator) = separator else {
+                        redact_next = true;
+                        return arg.clone();
+                    };
+                    let value = if is_environment_reference(value) {
+                        value
+                    } else {
+                        "<redacted>"
+                    };
+                    let prefix = &arg[..arg.len() - flag.len()];
+                    return format!("{prefix}{key}{separator}{value}");
+                }
+            }
+
+            if is_environment_reference(arg) {
+                return arg.clone();
+            }
+            if arg.contains("://") {
+                return redact_url(arg);
+            }
+            if let Some((key, value)) = arg.split_once('=')
+                && is_sensitive_key(key)
+            {
+                let value = if is_environment_reference(value) {
+                    value
+                } else {
+                    "<redacted>"
+                };
+                return format!("{key}={value}");
+            }
+            if let Some((key, value)) = arg.split_once(':')
+                && is_sensitive_key(key)
+            {
+                let value = if is_environment_reference(value.trim()) {
+                    value
+                } else {
+                    "<redacted>"
+                };
+                return format!("{key}:{value}");
+            }
+            arg.clone()
         })
         .collect()
 }
@@ -185,11 +366,32 @@ fn redact_inline_secret(value: &str) -> String {
     value.to_string()
 }
 
-/// Redact sensitive information in a URL (credentials in authority, sensitive query params).
+/// Redact sensitive information in a URL (credentials, sensitive query params, and fragments).
 pub fn redact_url(value: &str) -> String {
     let (scheme, rest) = value.split_once("://").unwrap_or(("", value));
+    let (authority_prefix, rest) = if scheme.is_empty() {
+        match rest.strip_prefix("//") {
+            Some(rest) => ("//", rest),
+            None => ("", rest),
+        }
+    } else {
+        ("", rest)
+    };
+    let (rest, has_fragment) = match rest.split_once('#') {
+        Some((url, _)) => (url, true),
+        None => (rest, false),
+    };
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, path_query) = rest.split_at(authority_end);
+    let (path, query) = match path_query.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (path_query, None),
+    };
+    let safe_path = if path.is_empty() {
+        String::new()
+    } else {
+        "/<redacted>".to_string()
+    };
 
     let safe_authority = if let Some((_, host)) = authority.rsplit_once('@') {
         format!("<redacted>@{host}")
@@ -205,35 +407,47 @@ pub fn redact_url(value: &str) -> String {
         authority.to_string()
     };
     let base_value = if scheme.is_empty() {
-        format!("{safe_authority}{path_query}")
+        format!("{authority_prefix}{safe_authority}{safe_path}")
     } else {
-        format!("{scheme}://{safe_authority}{path_query}")
+        format!("{scheme}://{safe_authority}{safe_path}")
     };
-    if let Some((base, query)) = base_value.split_once('?') {
-        let parts = query
-            .split('&')
-            .map(|part| {
-                let (key, val) = part.split_once('=').unwrap_or((part, ""));
-                if is_sensitive_key(key) {
-                    format!("{key}=<redacted>")
-                } else if is_environment_reference(val) {
-                    format!("{key}=<environment-reference-redacted>")
-                } else {
-                    part.into()
-                }
-            })
-            .collect::<Vec<_>>();
-        format!("{base}?{}", parts.join("&"))
+    let redacted = if let Some(query) = query {
+        let redacted_query = if query.contains(';') {
+            "<redacted>".to_string()
+        } else {
+            query
+                .split('&')
+                .map(|parameter| {
+                    let (key, val) = parameter.split_once('=').unwrap_or((parameter, ""));
+                    if is_sensitive_url_query_key(key) {
+                        format!("{key}=<redacted>")
+                    } else if is_environment_reference(val) {
+                        format!("{key}=<environment-reference-redacted>")
+                    } else {
+                        parameter.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("&")
+        };
+        format!("{base_value}?{redacted_query}")
     } else {
         base_value
+    };
+    if has_fragment {
+        format!("{redacted}#<redacted>")
+    } else {
+        redacted
     }
 }
 
-/// Resolve a secret reference using environment variables.
+/// Explicitly resolve a secret reference for a runtime operation.
+///
+/// Read-only configuration, inspection, validation, audit, import, and lock flows must not call
+/// this function.
 pub fn resolve_secret_reference(reference: &str, config: &SecretConfig) -> SecretResolution {
     if !is_environment_reference(reference) {
         return SecretResolution {
-            reference: reference.to_string(),
             resolved: false,
             value: None,
             classification: SecretClassification::OpaqueSensitiveLiteral,
@@ -250,15 +464,13 @@ pub fn resolve_secret_reference(reference: &str, config: &SecretConfig) -> Secre
         && let Ok(value) = std::env::var(env_name)
     {
         return SecretResolution {
-            reference: reference.to_string(),
             resolved: true,
-            value: Some(value),
+            value: Some(ResolvedSecret(value)),
             classification: SecretClassification::EnvironmentReference,
         };
     }
 
     SecretResolution {
-        reference: reference.to_string(),
         resolved: false,
         value: None,
         classification: SecretClassification::EnvironmentReference,
@@ -305,6 +517,22 @@ pub fn unescape_literal_dollar_brace(input: &str) -> String {
     input.replace("$$${", "${")
 }
 
+pub(crate) fn unescape_mcp_server_escapes(server: &mut McpServerConfig) {
+    let unescape = |value: &mut String| *value = unescape_literal_dollar_brace(value);
+    if let Some(command) = &mut server.command {
+        unescape(command);
+    }
+    for argument in &mut server.args {
+        unescape(argument);
+    }
+    for value in server.env.values_mut().chain(server.headers.values_mut()) {
+        unescape(value);
+    }
+    if let Some(url) = &mut server.url {
+        unescape(url);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,6 +546,11 @@ mod tests {
         assert!(is_sensitive_key("Authorization"));
         assert!(is_sensitive_key("x-api-key"));
         assert!(is_sensitive_key("secret_token"));
+        assert!(is_sensitive_key("sig"));
+        assert!(is_sensitive_key("SIG"));
+        assert!(is_sensitive_key("X-Amz-Signature"));
+        assert!(is_sensitive_key("x-goog-signature"));
+        assert!(!is_sensitive_key("signal"));
         assert!(!is_sensitive_key("username"));
         assert!(!is_sensitive_key("host"));
     }
@@ -331,6 +564,9 @@ mod tests {
         assert!(!is_environment_reference("${INVALID-NAME}"));
         assert!(!is_environment_reference("${123INVALID}"));
         assert!(!is_environment_reference("plaintext_value"));
+        assert!(!is_environment_reference("$$${LITERAL}"));
+        assert!(contains_environment_reference("https://${API_HOST}/path"));
+        assert!(!contains_environment_reference("https://host/$$${LITERAL}"));
     }
 
     #[test]
@@ -376,12 +612,16 @@ mod tests {
             "sk-abc123".to_string(),
             "--host".to_string(),
             "localhost".to_string(),
+            "-p".to_string(),
+            "password-canary".to_string(),
         ];
         let redacted = redact_args(&args);
         assert_eq!(redacted[0], "--api-key");
         assert_eq!(redacted[1], "<redacted>");
         assert_eq!(redacted[2], "--host");
         assert_eq!(redacted[3], "localhost");
+        assert_eq!(redacted[4], "-p");
+        assert_eq!(redacted[5], "<redacted>");
     }
 
     #[test]
@@ -400,11 +640,61 @@ mod tests {
     }
 
     #[test]
+    fn test_redact_url_protocol_relative_credentials_in_authority() {
+        let url = "//user:password@api.example.com/path";
+        let redacted = redact_url(url);
+        assert!(redacted.contains("//<redacted>@api.example.com"));
+        assert!(!redacted.contains("password"));
+    }
+
+    #[test]
     fn test_redact_url_sensitive_query_params() {
-        let url = "https://api.example.com/path?token=sk-abc123&host=localhost";
+        let url = "https://api.example.com/path?token=sk-abc123&sig=azure-sig&X-Amz%2dSignature=aws-sig&host=localhost";
         let redacted = redact_url(url);
         assert!(redacted.contains("token=<redacted>"));
+        assert!(redacted.contains("sig=<redacted>"));
+        assert!(redacted.contains("X-Amz%2dSignature=<redacted>"));
+        assert!(!redacted.contains("azure-sig"));
+        assert!(!redacted.contains("aws-sig"));
         assert!(redacted.contains("host=localhost"));
+    }
+
+    #[test]
+    fn test_redact_url_key_query_param() {
+        let redacted = redact_url("https://api.example.com/path?key=api-key-canary");
+        assert!(redacted.ends_with("?key=<redacted>"));
+        assert!(!redacted.contains("api-key-canary"));
+    }
+
+    #[test]
+    fn test_redact_url_ambiguous_semicolon_query() {
+        let cases = [
+            (
+                "https://api.example.com/path?mode=read;X-Amz-Signature=signature-canary",
+                "signature-canary",
+            ),
+            (
+                "https://api.example.com/path?token=part1;tail=semicolon-canary",
+                "semicolon-canary",
+            ),
+        ];
+        for (url, canary) in cases {
+            let redacted = redact_url(url);
+            assert!(!redacted.contains(canary));
+            assert!(redacted.ends_with("?<redacted>"));
+        }
+    }
+
+    #[test]
+    fn test_redact_url_fragments() {
+        for url in [
+            "https://api.example.com/path#access_token=fragment-canary",
+            "https://api.example.com/path?mode=read#access_token=fragment-canary",
+        ] {
+            let redacted = redact_url(url);
+            assert!(!redacted.contains("fragment-canary"));
+            assert!(redacted.ends_with("#<redacted>"));
+        }
     }
 
     #[test]
@@ -427,13 +717,37 @@ mod tests {
         let config = SecretConfig::default();
         let resolution = resolve_secret_reference("${TEST_SECRET_CANARY}", &config);
         assert_eq!(
-            resolution.classification,
-            SecretClassification::EnvironmentReference
+            resolution.classification(),
+            &SecretClassification::EnvironmentReference
         );
-        assert!(resolution.resolved);
-        assert_eq!(resolution.value, Some("test_value_123".to_string()));
+        assert!(resolution.is_resolved());
+        assert_eq!(
+            resolution
+                .into_value()
+                .as_ref()
+                .map(ResolvedSecret::expose_secret),
+            Some("test_value_123")
+        );
         unsafe {
             std::env::remove_var("TEST_SECRET_CANARY");
+        }
+    }
+
+    #[test]
+    fn test_secret_resolution_debug_does_not_expose_resolved_value_or_reference() {
+        unsafe {
+            std::env::set_var("TEST_SECRET_DEBUG_CANARY", "resolved-secret-canary");
+        }
+        let resolution =
+            resolve_secret_reference("${TEST_SECRET_DEBUG_CANARY}", &SecretConfig::default());
+
+        let debug = format!("{resolution:?}");
+        assert!(!debug.contains("resolved-secret-canary"));
+        assert!(!debug.contains("TEST_SECRET_DEBUG_CANARY"));
+        let value = resolution.into_value().unwrap();
+        assert!(!format!("{value:?}").contains("resolved-secret-canary"));
+        unsafe {
+            std::env::remove_var("TEST_SECRET_DEBUG_CANARY");
         }
     }
 
@@ -442,11 +756,11 @@ mod tests {
         let config = SecretConfig::default();
         let resolution = resolve_secret_reference("${NONEXISTENT_VAR}", &config);
         assert_eq!(
-            resolution.classification,
-            SecretClassification::EnvironmentReference
+            resolution.classification(),
+            &SecretClassification::EnvironmentReference
         );
-        assert!(!resolution.resolved);
-        assert!(resolution.value.is_none());
+        assert!(!resolution.is_resolved());
+        assert!(resolution.into_value().is_none());
     }
 
     #[test]
@@ -454,10 +768,10 @@ mod tests {
         let config = SecretConfig::default();
         let resolution = resolve_secret_reference("sk-abc123", &config);
         assert_eq!(
-            resolution.classification,
-            SecretClassification::OpaqueSensitiveLiteral
+            resolution.classification(),
+            &SecretClassification::OpaqueSensitiveLiteral
         );
-        assert!(!resolution.resolved);
+        assert!(!resolution.is_resolved());
     }
 
     #[test]

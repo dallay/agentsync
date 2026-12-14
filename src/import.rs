@@ -12,18 +12,77 @@ use std::path::Path;
 use crate::config::{Config, McpServerConfig};
 
 /// A parsed MCP server configuration from a native agent.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NativeMcpServer {
     /// Server name.
     pub name: String,
     /// Command to run the server.
+    #[serde(serialize_with = "serialize_import_command")]
     pub command: String,
     /// Arguments for the command.
     #[serde(default)]
+    #[serde(serialize_with = "serialize_import_args")]
     pub args: Vec<String>,
     /// Environment variables.
     #[serde(default)]
+    #[serde(serialize_with = "serialize_import_env")]
     pub env: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for NativeMcpServer {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("NativeMcpServer")
+            .field("name", &self.name)
+            .field("command", &redact_import_command(&self.command))
+            .field("args", &crate::secrets::redact_args(&self.args))
+            .field("env", &redact_import_env(&self.env))
+            .finish()
+    }
+}
+
+fn redact_import_command(command: &str) -> String {
+    crate::secrets::redact_args(&[command.to_string()])
+        .into_iter()
+        .next()
+        .unwrap_or_default()
+}
+
+fn redact_import_env(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    env.iter()
+        .map(|(key, value)| {
+            let classification = if crate::secrets::is_environment_reference(value) {
+                "environment-reference"
+            } else {
+                "<redacted>"
+            };
+            (key.clone(), classification.to_string())
+        })
+        .collect()
+}
+
+fn serialize_import_command<S>(command: &str, serializer: S) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_str(&redact_import_command(command))
+}
+
+fn serialize_import_args<S>(args: &[String], serializer: S) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    crate::secrets::redact_args(args).serialize(serializer)
+}
+
+fn serialize_import_env<S>(
+    env: &BTreeMap<String, String>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    redact_import_env(env).serialize(serializer)
 }
 
 /// A parsed instruction file from a native agent.
@@ -640,6 +699,41 @@ mod tests {
         };
         let json = serde_json::to_string(&result).unwrap();
         assert!(json.contains("test"));
+    }
+
+    #[test]
+    fn test_import_outputs_redact_mcp_secrets_and_references() {
+        let temp_dir = TempDir::new().unwrap();
+        create_test_project(
+            &temp_dir,
+            &[(
+                ".mcp.json",
+                r#"{
+  "mcpServers": {
+    "fixture": {
+      "command": "fixture-mcp",
+      "args": ["--api-key", "MCP_IMPORT_ARGUMENT_CANARY_23a1"],
+      "env": {
+        "API_TOKEN": "MCP_IMPORT_ENV_CANARY_77bd",
+        "TOKEN_REF": "${MCP_IMPORT_REFERENCE_CANARY}"
+      }
+    }
+  }
+}"#,
+            )],
+        );
+
+        let result = import_native_config(temp_dir.path(), "claude").unwrap();
+        let json = serde_json::to_string(&result).unwrap();
+        let debug = format!("{result:?}");
+
+        for output in [&json, &debug] {
+            assert!(!output.contains("MCP_IMPORT_ARGUMENT_CANARY_23a1"));
+            assert!(!output.contains("MCP_IMPORT_ENV_CANARY_77bd"));
+            assert!(!output.contains("MCP_IMPORT_REFERENCE_CANARY"));
+        }
+        assert!(json.contains("<redacted>"));
+        assert!(json.contains("environment-reference"));
     }
 
     #[test]
