@@ -315,7 +315,7 @@ fn resolve_target(
         .iter()
         .filter(|entry| entry.agent == agent_name && entry.target == *target_name)
         .collect::<Vec<_>>();
-    let observed = observed_for(&matched);
+    let observed = observed_for(&matched, project_root);
     let source_exists = mappings
         .iter()
         .all(|(mapped_source, _)| mapped_source.exists());
@@ -557,8 +557,16 @@ fn resolve_mcp(
             }
         }
     }
-    let projected = config
+    let projected_servers = config
         .mcp_servers
+        .iter()
+        .map(|(name, server)| {
+            let mut server = server.clone();
+            crate::secrets::unescape_mcp_server_escapes(&mut server);
+            (name.clone(), server)
+        })
+        .collect::<BTreeMap<_, _>>();
+    let projected = projected_servers
         .iter()
         .map(|(name, server)| (name.as_str(), server))
         .collect::<BTreeMap<_, _>>();
@@ -706,11 +714,20 @@ fn append_plugin_mcp_servers(
                     .mcp_servers
                     .get(&item.name)
                     .is_some_and(|explicit| explicit != &item.server);
+                let identical_explicit = config
+                    .mcp_servers
+                    .get(&item.name)
+                    .is_some_and(|explicit| explicit == &item.server);
                 if collision {
                     diagnostics.push(Diagnostic { code: DiagnosticCode::McpNameCollision, severity: DiagnosticSeverity::Error, target: Some("mcp".into()), path: Some(dest.into()), message: format!("Explicit MCP declaration and plugin contribution collide at {}; apply rejects differing definitions.", item.name) });
                 }
+                if approved && identical_explicit && !item.server.disabled {
+                    continue;
+                }
+                let mut expected_server = item.server.clone();
+                crate::secrets::unescape_mcp_server_escapes(&mut expected_server);
                 let plugin_expected = formatter
-                    .format_to_string(&BTreeMap::from([(item.name.as_str(), &item.server)]))
+                    .format_to_string(&BTreeMap::from([(item.name.as_str(), &expected_server)]))
                     .ok()
                     .and_then(|formatted| formatter.parse_existing(&formatted).ok())
                     .and_then(|servers| servers.get(&item.name).cloned());
@@ -805,13 +822,13 @@ fn mcp_server_report(
         },
         transport: server.transport_type.clone(),
         command: server.command.as_deref().map(|command| {
-            redact_args(&[command.to_string()])
+            crate::secrets::redact_args(&[command.to_string()])
                 .into_iter()
                 .next()
                 .unwrap_or_default()
         }),
-        args: redact_args(&server.args),
-        url: server.url.as_deref().map(redact_url),
+        args: crate::secrets::redact_args(&server.args),
+        url: server.url.as_deref().map(crate::secrets::redact_url),
         environment: classify_values(&server.env),
         headers: classify_values(&server.headers),
     };
@@ -841,98 +858,6 @@ fn classify_values(values: &BTreeMap<String, String>) -> BTreeMap<String, String
 }
 fn is_sensitive_key(key: &str) -> bool {
     crate::plugins::is_sensitive_mcp_key(key)
-}
-fn redact_inline_secret(value: &str) -> String {
-    if let Some((key, _)) = value.split_once('=')
-        && is_sensitive_key(key.trim().trim_start_matches('-'))
-    {
-        return format!("{key}=<redacted>");
-    }
-    if let Some((key, _)) = value.split_once(':')
-        && is_sensitive_key(key.trim().trim_start_matches('-'))
-    {
-        return format!("{key}: <redacted>");
-    }
-    value.to_string()
-}
-
-fn redact_args(args: &[String]) -> Vec<String> {
-    let mut redact_next = false;
-    args.iter()
-        .map(|arg| {
-            if redact_next {
-                redact_next = false;
-                return "<redacted>".into();
-            }
-            let flag = arg.trim_start_matches('-');
-            if flag.starts_with("--") || arg.starts_with('-') {
-                let (key, value) = flag.split_once('=').unwrap_or((flag, ""));
-                if is_sensitive_key(key) && !value.is_empty() {
-                    return format!("--{key}=<redacted>");
-                }
-                if let Some((key, _)) = flag.split_once(':')
-                    && is_sensitive_key(key)
-                {
-                    return format!("--{key}:<redacted>");
-                }
-                redact_next = is_sensitive_key(key) && value.is_empty();
-                return arg.clone();
-            }
-            redact_next = false;
-            let value = if arg.contains("://") {
-                redact_url(arg)
-            } else {
-                arg.clone()
-            };
-            if crate::plugins::is_environment_reference(&value) {
-                "<environment-reference-redacted>".into()
-            } else {
-                redact_inline_secret(&value)
-            }
-        })
-        .collect()
-}
-fn redact_url(value: &str) -> String {
-    let (scheme, rest) = value.split_once("://").unwrap_or(("", value));
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, path_query) = rest.split_at(authority_end);
-
-    let safe_authority = if let Some((_, host)) = authority.rsplit_once('@') {
-        format!("<redacted>@{host}")
-    } else if authority.starts_with('[') {
-        authority.to_string()
-    } else if let Some((host, port)) = authority.rsplit_once(':') {
-        if is_sensitive_key(host) {
-            format!("<redacted>:{port}")
-        } else {
-            authority.to_string()
-        }
-    } else {
-        authority.to_string()
-    };
-    let base_value = if scheme.is_empty() {
-        format!("{safe_authority}{path_query}")
-    } else {
-        format!("{scheme}://{safe_authority}{path_query}")
-    };
-    if let Some((base, query)) = base_value.split_once('?') {
-        let parts = query
-            .split('&')
-            .map(|part| {
-                let (key, val) = part.split_once('=').unwrap_or((part, ""));
-                if is_sensitive_key(key) {
-                    format!("{key}=<redacted>")
-                } else if crate::plugins::is_environment_reference(val) {
-                    format!("{key}=<environment-reference-redacted>")
-                } else {
-                    part.into()
-                }
-            })
-            .collect::<Vec<_>>();
-        format!("{base}?{}", parts.join("&"))
-    } else {
-        base_value
-    }
 }
 fn plugin_owner(name: &str) -> String {
     let parts = name.split('/').collect::<Vec<_>>();
@@ -979,7 +904,7 @@ fn status_diagnostics(
         })
         .collect()
 }
-fn observed_for(entries: &[&AgentStatusEntry]) -> ObservedState {
+fn observed_for(entries: &[&AgentStatusEntry], project_root: &Path) -> ObservedState {
     let Some(entry) = entries
         .iter()
         .find(|entry| {
@@ -1001,7 +926,10 @@ fn observed_for(entries: &[&AgentStatusEntry]) -> ObservedState {
     ObservedState {
         exists: entries.iter().any(|entry| entry.entry.exists),
         kind: format!("{:?}", e.destination_kind).to_ascii_lowercase(),
-        points_to: e.points_to.clone(),
+        points_to: e
+            .points_to
+            .as_deref()
+            .map(|path| portable_path(project_root, Path::new(path))),
         matches_projection: Some(matches),
     }
 }
@@ -1030,7 +958,18 @@ fn classify_target(name: &str, target: &crate::config::TargetConfig) -> String {
     .into()
 }
 fn portable_path(root: &Path, path: &Path) -> String {
-    let value = path.strip_prefix(root).unwrap_or(path);
+    let root = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|current_dir| current_dir.join(root))
+            .unwrap_or_else(|_| root.to_path_buf())
+    };
+    let value = match path.strip_prefix(&root) {
+        Ok(relative) => relative,
+        Err(_) if path.is_absolute() => return "<outside-project>".into(),
+        Err(_) => path,
+    };
     let mut result = String::new();
     for component in value.components() {
         match component {

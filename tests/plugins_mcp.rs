@@ -124,3 +124,87 @@ plugin = "engineering"
         }
     }
 }
+
+#[test]
+fn apply_rejects_differing_explicit_and_plugin_mcp_servers() {
+    let project = TempDir::new().unwrap();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+    fs::write(
+        &config_path,
+        r#"
+[mcp]
+enabled = true
+
+[agents.opencode]
+enabled = true
+
+[mcp_servers."plugin/internal/engineering/safe-fixture"]
+command = "/bin/true"
+"#,
+    )
+    .unwrap();
+
+    let config = Config::load(&config_path).unwrap();
+    let plugin_servers = toml::from_str(
+        r#"
+["plugin/internal/engineering/safe-fixture"]
+command = "/bin/false"
+"#,
+    )
+    .unwrap();
+    let linker = Linker::new(config, config_path);
+
+    let error = linker
+        .sync_mcp_with_servers(true, None, &plugin_servers)
+        .unwrap_err();
+
+    assert!(error.to_string().contains("MCP server collision"));
+    assert!(!project.path().join("opencode.json").exists());
+}
+
+#[test]
+fn apply_accepts_identical_explicit_and_plugin_mcp_servers() {
+    let project = TempDir::new().unwrap();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+    fs::write(
+        &config_path,
+        r#"
+[mcp]
+enabled = true
+
+[agents.opencode]
+enabled = true
+
+[mcp_servers."plugin/internal/engineering/safe-fixture"]
+command = "/bin/false"
+args = ["--fixture"]
+
+[mcp_servers."plugin/internal/engineering/safe-fixture".env]
+FIXTURE = "true"
+"#,
+    )
+    .unwrap();
+
+    let config = Config::load(&config_path).unwrap();
+    let plugin_servers = toml::from_str(
+        r#"
+["plugin/internal/engineering/safe-fixture"]
+command = "/bin/false"
+args = ["--fixture"]
+
+["plugin/internal/engineering/safe-fixture".env]
+FIXTURE = "true"
+"#,
+    )
+    .unwrap();
+    let linker = Linker::new(config, config_path);
+
+    let result = linker
+        .sync_mcp_with_servers(true, None, &plugin_servers)
+        .unwrap();
+
+    assert_eq!(result.errors, 0);
+    assert!(!project.path().join("opencode.json").exists());
+}

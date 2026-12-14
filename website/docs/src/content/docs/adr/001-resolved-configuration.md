@@ -5,7 +5,7 @@ description: "Defines the ResolvedConfiguration contract for inspection, profile
 
 # ADR-001: ResolvedConfiguration Contract, Provenance, and Capability Boundaries
 
-**Status:** Accepted — maintainer ratification received 2026-12-14; formal security review remains pending before issue closure.
+**Status:** Accepted — maintainer ratification received 2026-12-14; independent inspection security review completed, with issue follow-ups remaining.
 **Date:** 2026-11-23  
 **Issue:** #701  
 **Epic:** #686  
@@ -70,10 +70,11 @@ Every item carries explicit provenance:
 
 1. Explicit `agentsync.toml` declarations form the base set of AgentSync-managed intent.
 2. Plugin contributions are namespaced and included only when approved by the configured allowlist.
-3. When an approved plugin contribution shares an explicit MCP name, `apply` deduplicates
-   identical configurations into one server. Inspection reports separate `config` and `plugin`
-   rows. If the configurations differ, inspection reports a collision and marks the plugin row
-   `conflicted` with `included: false`; `apply` fails MCP sync.
+3. If an explicit declaration and an approved plugin contribution have the same MCP name and
+   identical server configurations, `apply` generates one server and `inspect` reports only the
+   explicit `config` row. If their configurations differ, `inspect` reports a collision and marks
+   the plugin row `conflicted` and `included: false`; `apply` returns a collision error rather than
+   continuing with the explicit server.
 4. Agent filters and disabled entries are respected; disabled MCP servers are not generated.
 5. The configured MCP merge strategy controls how `apply` interacts with entries already present in
    the destination. Materialized files are observed state, not a source of truth that overrides
@@ -83,12 +84,12 @@ Every item carries explicit provenance:
 ### Contract Examples and Test Traceability
 
 | Case | Expected contract | Existing evidence |
-|------|-------------------|------------------|
+|------|-------------------|-------------------|
 | OpenCode projection and plugin approval | Report managed targets and include plugin MCP only when approved. | `tests/contracts/test_inspect_output.rs::inspect_projects_approved_plugin_mcp_and_reports_pending_plugin_mcp` |
 | Codex projection | Report canonical project-relative source and destination paths. | `tests/contracts/test_inspect_output.rs::inspect_codex_projects_canonical_sources_and_destinations` |
-| Different explicit/plugin MCP configurations with the same name | Inspection reports a collision and marks the plugin row as excluded; apply fails MCP sync. | `tests/contracts/test_inspect_output.rs::inspect_reports_plugin_mcp_collision_with_explicit_server` |
+| Different explicit/plugin MCP configurations with the same name | `inspect` reports a collision and marks the plugin row `conflicted` and `included: false`; `apply` fails before materializing output. | `tests/contracts/test_inspect_output.rs::inspect_reports_plugin_mcp_collision_with_explicit_server`; `tests/plugins_mcp.rs::apply_rejects_differing_explicit_and_plugin_mcp_servers` |
 | Unsupported plugin component | Report an `unsupported-plugin-component` warning without claiming provider capability. | `tests/contracts/test_inspect_output.rs::inspect_reports_plugin_error_when_lockfile_is_missing` |
-| Identical explicit/plugin MCP configurations with the same name | Apply uses one server; inspection reports both origins without a collision. | Dedicated test coverage is pending. |
+| Identical explicit/plugin MCP configurations with the same name | `apply` accepts equal declarations as one server; `inspect` deduplicates the plugin contribution and keeps one included `config` row. | `tests/plugins_mcp.rs::apply_accepts_identical_explicit_and_plugin_mcp_servers` checks dry-run acceptance; `tests/contracts/test_inspect_output.rs::inspect_deduplicates_identical_explicit_and_plugin_mcp_declarations` checks inspection. |
 
 ### Error/Warning Behavior
 
@@ -118,11 +119,21 @@ The `schema_version` field allows future breaking changes while maintaining back
 
 ### Redaction Hooks
 
-Inspection redacts values before serialization as follows:
+Inspection applies redaction before serializing sensitive values, with known limitations documented
+in ADR-002:
 - Environment variables: classified as `"environment-reference"` or `"redacted-literal"`
 - Headers: same classification
-- URLs: credentials in authority component redacted
-- Command args: sensitive flags and values redacted
+- URLs: authority credentials, non-empty paths, fragments, and queries containing raw semicolons
+  are redacted; other query keys are percent-decoded before sensitive-key matching
+- MCP command args: recognized sensitive flags and URL-valued arguments are redacted through the
+  shared secret-handling implementation
+- Observed symlink targets: absolute targets inside the project are made relative; absolute targets
+  outside the project are represented as `"<outside-project>"`
+
+Environment and header map keys are retained in inspection output and may themselves reveal
+identifiers. Unclassified positional command arguments may also remain visible; inspection is not a
+general secret scanner. These limitations do not expose values classified as sensitive by the
+documented rules.
 
 See ADR-002 for the complete redaction contract.
 
@@ -142,8 +153,11 @@ See ADR-002 for the complete redaction contract.
 
 ## Security Review
 
-The following are security properties to validate, not evidence that a formal review has been
-completed. Issue #701 requires an independent review before the design spike can be closed.
+An independent review of inspection and its regression tests found and prompted fixes for URL
+signature query values, semicolon-delimited queries, fragments, protocol-relative userinfo, sensitive
+values in URL paths and MCP arguments, and absolute observed symlink targets. The contract test
+`tests/contracts/test_inspect_output.rs::inspect_json_is_stable_read_only_and_secret_safe` now
+checks canaries for these cases, including inline and protocol-relative argument URLs.
 
 - No sensitive environment or literal secret values are exposed in diagnostic material
 - All redaction happens before serialization
@@ -151,26 +165,36 @@ completed. Issue #701 requires an independent review before the design spike can
 - No network access during resolution
 - No script execution during resolution
 
+The review confirmed redaction occurs before serialization for these structured fields. Unclassified
+positional argument values and environment/header map keys remain visible limitations; inspection
+does not attempt general-purpose secret detection.
+
 ## Ratification and Follow-ups
 
 **Ratification:** approved by the maintainer on 2026-12-14. The accepted decision is the versioned,
 read-only `ResolvedConfiguration` contract and its provenance/capability boundaries, including the
-MCP precedence rules above for apply and inspection.
-Materialized destinations are observed state, not an authority over declared intent.
+MCP precedence rules above. Identical explicit and approved plugin declarations represent one
+effective server for `apply`, while inspection keeps one explicit `config` row. Differing
+declarations are a collision: inspection reports the plugin row as conflicted and not included,
+while `apply` fails rather than continuing with the explicit server. Materialized destinations are
+observed state, not an authority over declared intent.
 
 Before closing #701, maintainers should:
 
 - [x] Review and ratify this contract, keeping it aligned with the companion SDD specification.
-- [ ] Complete the security review required by #701.
-- [ ] Link this decision from follow-up issues #689, #690, and #693.
-- [ ] Confirm the listed inspection cases remain covered by their cited tests and add coverage for
-  identical declarations and apply's collision error.
+- [x] Complete the independent inspection security review required by #701.
+- [x] Link this decision from follow-up issues #689, #690, and #693.
+- [x] Confirm the OpenCode, Codex, unsupported-component, identical-declaration, and differing-
+  collision inspection cases remain covered by their cited tests.
+- [x] Add regression coverage for the `apply` collision failure.
+- [x] Add a dry-run regression test confirming identical declarations are accepted by `apply`.
 
 ## Consequences
 
-This ADR records the accepted contract. Inspection's collision behavior has contract-test coverage.
-Coverage for identical declarations and apply's collision error, formal security review, and the
-listed issue follow-ups remain before #701 can be closed.
+This ADR records the accepted contract and distinguishes it from current behavior. Tests cover
+inspection deduplication for identical declarations, dry-run acceptance of identical declarations
+by `apply`, inspection of differing collisions, and `apply` rejection of differing collisions. The
+independent inspection security review is complete; documented redaction limitations remain.
 
 ### Positive
 - All inspection, profiling, and policy features share one deterministic model

@@ -123,7 +123,7 @@ pub fn generate_lock(project_root: &Path, config: &Config) -> Result<EnvLock> {
     // Hash the main config file
     let config_path = project_root.join(".agents").join("agentsync.toml");
     if config_path.exists()
-        && let Some(hash) = hash_file(&config_path)?
+        && let Some(hash) = hash_secret_safe_toml_file(&config_path)?
     {
         lock.add_entry(
             LockCategory::Config,
@@ -165,9 +165,11 @@ pub fn generate_lock(project_root: &Path, config: &Config) -> Result<EnvLock> {
                 let mut hasher = Sha256::new();
                 hasher.update(name.as_bytes());
                 if let Some(ref cmd) = server.command {
-                    hasher.update(cmd.as_bytes());
+                    let redacted_command =
+                        crate::secrets::redact_args_for_hash(std::slice::from_ref(cmd));
+                    hasher.update(redacted_command.join("\0").as_bytes());
                 }
-                for arg in &server.args {
+                for arg in crate::secrets::redact_args_for_hash(&server.args) {
                     hasher.update(arg.as_bytes());
                 }
                 // Skip env vars for reproducibility (they may contain secrets)
@@ -292,7 +294,14 @@ fn hash_directory_recursively(
                 continue;
             }
 
-            if let Some(hash) = hash_file(&path)? {
+            let hash = if category == LockCategory::Profile
+                && path.extension().and_then(|extension| extension.to_str()) == Some("toml")
+            {
+                hash_secret_safe_toml_file(&path)?
+            } else {
+                hash_file(&path)?
+            };
+            if let Some(hash) = hash {
                 let relative = path
                     .strip_prefix(project_root)
                     .map(|p| p.to_string_lossy().to_string())
@@ -303,6 +312,97 @@ fn hash_directory_recursively(
     }
 
     Ok(())
+}
+
+fn hash_secret_safe_toml_file(path: &Path) -> Result<Option<String>> {
+    let metadata = fs::metadata(path)?;
+    if metadata.is_dir() || metadata.len() > 10 * 1024 * 1024 {
+        return Ok(None);
+    }
+
+    // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- path is within project directory tree
+    let content = fs::read_to_string(path)
+        .with_context(|| format!("Failed to read TOML file for hashing: {}", path.display()))?;
+    let mut document: toml::Value = toml::from_str(&content).with_context(|| {
+        format!(
+            "Failed to parse TOML file for secret-safe hashing: {}",
+            path.display()
+        )
+    })?;
+    redact_mcp_secrets_for_lock(&mut document);
+
+    let mut hasher = Sha256::new();
+    hasher.update(document.to_string().as_bytes());
+    let result = hasher.finalize();
+    let hash = result.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(Some(hash))
+}
+
+fn redact_mcp_secrets_for_lock(document: &mut toml::Value) {
+    let Some(servers) = document
+        .get_mut("mcp_servers")
+        .and_then(toml::Value::as_table_mut)
+    else {
+        return;
+    };
+
+    for server in servers
+        .iter_mut()
+        .map(|(_, server)| server)
+        .filter_map(toml::Value::as_table_mut)
+    {
+        if let Some(command) = server
+            .get("command")
+            .and_then(toml::Value::as_str)
+            .map(str::to_string)
+        {
+            let command = crate::secrets::redact_args(std::slice::from_ref(&command))
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            server.insert("command".into(), toml::Value::String(command));
+        }
+        if let Some(args) = server
+            .get("args")
+            .and_then(toml::Value::as_array)
+            .map(|args| {
+                args.iter()
+                    .filter_map(toml::Value::as_str)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+        {
+            let args = crate::secrets::redact_args_for_hash(&args)
+                .into_iter()
+                .map(toml::Value::String)
+                .collect();
+            server.insert("args".into(), toml::Value::Array(args));
+        }
+        for field in ["env", "headers"] {
+            if let Some(values) = server.get_mut(field).and_then(toml::Value::as_table_mut) {
+                for value in values.iter_mut().map(|(_, value)| value) {
+                    let is_reference = value.as_str().is_some_and(|value| {
+                        if field == "headers" {
+                            crate::secrets::is_header_environment_reference(value)
+                        } else {
+                            crate::secrets::is_environment_reference(value)
+                        }
+                    });
+                    if !is_reference {
+                        *value = toml::Value::String("<redacted>".into());
+                    }
+                }
+            }
+        }
+        if let Some(url) = server
+            .get("url")
+            .and_then(toml::Value::as_str)
+            .map(str::to_string)
+        {
+            let url = crate::secrets::redact_url(&url);
+            server.insert("url".into(), toml::Value::String(url));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -337,6 +437,110 @@ mod tests {
         assert_eq!(lock.schema_version, ENV_LOCK_SCHEMA_VERSION);
         assert!(lock.total > 0);
         assert!(lock.entries.contains_key(&LockCategory::Config));
+    }
+
+    #[test]
+    fn test_lock_hashes_secret_references_but_not_literal_values() {
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = setup_test_project(&temp_dir);
+        let config_path = project_root.join(".agents/agentsync.toml");
+        let profiles_dir = project_root.join(".agents/profiles");
+        fs::create_dir_all(&profiles_dir).unwrap();
+
+        let write_secret_config = |canary: &str| {
+            fs::write(
+                &config_path,
+                format!(
+                    r#"source_dir = "."
+[mcp_servers.fixture]
+command = "fixture-mcp"
+args = ["--api-key", "{canary}"]
+
+[mcp_servers.fixture.env]
+API_TOKEN = "{canary}"
+"#
+                ),
+            )
+            .unwrap();
+            fs::write(
+                profiles_dir.join("dev.toml"),
+                format!(
+                    r#"[mcp_servers.fixture]
+command = "fixture-mcp"
+args = ["--token", "{canary}"]
+
+[mcp_servers.fixture.env]
+API_TOKEN = "{canary}"
+"#
+                ),
+            )
+            .unwrap();
+        };
+
+        write_secret_config("LOCK_SECRET_CANARY_A_9d12");
+        let first_config = Config::load(&config_path).unwrap();
+        let first_lock = generate_lock(&project_root, &first_config).unwrap();
+        write_secret_config("LOCK_SECRET_CANARY_B_6e83");
+        let second_config = Config::load(&config_path).unwrap();
+        let second_lock = generate_lock(&project_root, &second_config).unwrap();
+
+        assert_eq!(first_lock, second_lock);
+        let serialized = serde_json::to_string(&first_lock).unwrap();
+        assert!(!serialized.contains("LOCK_SECRET_CANARY_A_9d12"));
+
+        write_secret_config("${LOCK_REFERENCE_CANARY_A}");
+        let first_reference_config = Config::load(&config_path).unwrap();
+        let first_reference_lock = generate_lock(&project_root, &first_reference_config).unwrap();
+        write_secret_config("${LOCK_REFERENCE_CANARY_B}");
+        let second_reference_config = Config::load(&config_path).unwrap();
+        let second_reference_lock = generate_lock(&project_root, &second_reference_config).unwrap();
+
+        assert_ne!(first_reference_lock, second_reference_lock);
+        let serialized = serde_json::to_string(&first_reference_lock).unwrap();
+        assert!(!serialized.contains("LOCK_REFERENCE_CANARY_A"));
+
+        let write_argument_reference_config = |reference: &str| {
+            fs::write(
+                &config_path,
+                format!(
+                    r#"source_dir = "."
+[mcp_servers.fixture]
+command = "fixture-mcp"
+args = ["--api-key", "{reference}"]
+
+[mcp_servers.fixture.env]
+API_TOKEN = "${{STABLE_TOKEN}}"
+"#
+                ),
+            )
+            .unwrap();
+            fs::write(
+                profiles_dir.join("dev.toml"),
+                format!(
+                    r#"[mcp_servers.fixture]
+command = "fixture-mcp"
+args = ["--token", "{reference}"]
+
+[mcp_servers.fixture.env]
+API_TOKEN = "${{STABLE_TOKEN}}"
+"#
+                ),
+            )
+            .unwrap();
+        };
+
+        write_argument_reference_config("${ARGUMENT_REFERENCE_A}");
+        let argument_reference_config_a = Config::load(&config_path).unwrap();
+        let argument_reference_lock_a =
+            generate_lock(&project_root, &argument_reference_config_a).unwrap();
+        write_argument_reference_config("${ARGUMENT_REFERENCE_B}");
+        let argument_reference_config_b = Config::load(&config_path).unwrap();
+        let argument_reference_lock_b =
+            generate_lock(&project_root, &argument_reference_config_b).unwrap();
+
+        assert_ne!(argument_reference_lock_a, argument_reference_lock_b);
+        let serialized = serde_json::to_string(&argument_reference_lock_a).unwrap();
+        assert!(!serialized.contains("ARGUMENT_REFERENCE_A"));
     }
 
     #[test]
