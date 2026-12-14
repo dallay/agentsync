@@ -1,7 +1,10 @@
 # ADR: AgentSync-managed resolved configuration and inspection
 
-**Status:** Provisional — implemented for DALLAY-696; pending ratification through DALLAY-708.
+**Status:** Accepted — maintainer ratification received 2026-12-14; formal security review remains pending before issue closure.
 **Date:** 2026-10-23
+
+Public ADR counterpart: [ADR-001 / issue #701](../../../../website/docs/src/content/docs/adr/001-resolved-configuration.md).
+Its secret-handling dependency is [ADR-002 / issue #702](../../../../website/docs/src/content/docs/adr/002-secret-reference-redaction.md).
 
 ## Context
 
@@ -39,12 +42,14 @@ capability adapter can establish more. The inspector does not invent native supp
 1. Explicit `[mcp_servers.*]` declarations form the base set.
 2. Plugin MCP contributions are namespaced as `plugin/{marketplace}/{plugin}/{server}` and included
    only when listed in `plugins.allowed_mcp`.
-3. A plugin contribution with a name already declared explicitly is accepted by `apply` only when
-   the server configurations are equal; a differing configuration is an error.
-4. Disabled MCP servers are not generated.
-5. The configured merge strategy determines how existing destination entries are merged or
-   overwritten. The report reads existing server names to explain destination interactions but never
-   emits unmanaged vendor values.
+3. A plugin contribution with a name already declared explicitly is treated as the same effective
+   declaration only when the server configurations are equal; a differing configuration is a
+   collision and the plugin contribution is excluded.
+4. Disabled MCP servers and filtered agents are not generated.
+5. The configured merge strategy determines how `apply` interacts with existing destination entries.
+   Those entries are observed state, not a source of truth that overrides declarations or
+   projections. The report may read existing server names to explain destination interactions but
+   never emits unmanaged vendor values.
 
 ### Read-only and offline boundary
 
@@ -55,11 +60,12 @@ An unavailable plugin snapshot produces an explicit diagnostic.
 
 ### Redaction
 
-Environment and header values are never serialized, whether literal or `${ENV}` references. The
-report contains key names and classifications only. Sensitive command arguments, URL userinfo, and
-sensitive query values are redacted. Existing unmanaged MCP configuration contributes server names
-only. The report does not read arbitrary instruction or skill file contents and is not a general
-secret scanner.
+Environment and header values are never serialized, whether literal or secret references. The report
+contains classifications only for these fields and omits reference identifiers. Sensitive command
+arguments, URL userinfo, and sensitive query values are redacted. Existing unmanaged MCP
+configuration contributes server names only. The report does not read arbitrary instruction or
+skill file contents and is not a general secret scanner. Read-only inspection never resolves
+references; channel-specific rules are defined by accepted ADR-002.
 
 ### Exit behavior
 
@@ -72,5 +78,5 @@ and runtime failures are non-zero.
 - The model can be reused by later project profile and capability-adapter work.
 - `status --json` remains unchanged; it consumes the same extracted materialization reader.
 - Provider-native runtime settings remain explicitly unknown outside AgentSync's managed boundary.
-- The exact state vocabulary, redaction matrix, and envelope remain provisional until DALLAY-708 and
-  DALLAY-709 are ratified.
+- The state vocabulary, precedence rules, redaction matrix, and envelope are ratified; formal
+  security review and issue follow-ups remain before #701 and #702 can be closed.

@@ -1,11 +1,11 @@
 ---
 title: "ADR-001: ResolvedConfiguration Contract, Provenance, and Capability Boundaries"
-description: "Formalizes the ResolvedConfiguration contract for inspection, profiles, and policy features."
+description: "Defines the ResolvedConfiguration contract for inspection, profiles, and policy features."
 ---
 
 # ADR-001: ResolvedConfiguration Contract, Provenance, and Capability Boundaries
 
-**Status:** Accepted  
+**Status:** Accepted — maintainer ratification received 2026-12-14; formal security review remains pending before issue closure.
 **Date:** 2026-11-23  
 **Issue:** #701  
 **Epic:** #686  
@@ -15,7 +15,7 @@ description: "Formalizes the ResolvedConfiguration contract for inspection, prof
 
 AgentSync needs a shared, read-only, provenance-aware representation of what it **intends** to manage. This contract enables inspection (#689), profiles (#690), native adapters (#693), policy packs (#694), and imports (#696) to share deterministic semantics without premature vendor-specific implementation.
 
-The existing `src/inspect.rs` module already implements a working `ResolvedConfiguration` type. This ADR formalizes that implementation as the canonical contract.
+The existing `src/inspect.rs` module already implements a working `ResolvedConfiguration` type. This ADR ratifies that implementation as the basis for the canonical contract, with the rules below.
 
 ## Decision
 
@@ -44,8 +44,8 @@ Each managed item has one of five states:
 | `configured` | Source does not exist yet |
 | `projected` | Source exists, destination not materialized |
 | `observed` | Source exists, destination matches projection |
-| `unsupported` | Agent/target combination not supported |
-| `conflicted` | Source exists, destination differs from projection |
+| `unsupported` | AgentSync has no projection for the capability; this does not assert provider support |
+| `conflicted` | Observed destination differs from projection, or a declaration collision exists |
 
 ### Provenance Model
 
@@ -68,11 +68,26 @@ Every item carries explicit provenance:
 
 ### Source-of-Truth and Merge Precedence
 
-1. Explicit `agentsync.toml` declarations have highest priority
-2. Plugin contributions are secondary and require approval
-3. Current materialized files take precedence over projections
-4. Agent filters and disabled entries are respected
-5. MCP name collisions between explicit and plugin declarations are errors
+1. Explicit `agentsync.toml` declarations form the base set of AgentSync-managed intent.
+2. Plugin contributions are namespaced and included only when approved by the configured allowlist.
+3. If an explicit declaration and a plugin contribution have the same MCP name and identical server
+   configurations, treat them as one effective declaration. If their configurations differ, report
+   an MCP name collision and do not include the plugin contribution.
+4. Agent filters and disabled entries are respected; disabled MCP servers are not generated.
+5. The configured MCP merge strategy controls how `apply` interacts with entries already present in
+   the destination. Materialized files are observed state, not a source of truth that overrides
+   declarations or projections. Inspection may report destination interactions but does not emit
+   unmanaged server values.
+
+### Contract Examples and Test Traceability
+
+| Case | Expected contract | Existing evidence |
+|------|-------------------|------------------|
+| OpenCode projection and plugin approval | Report managed targets and include plugin MCP only when approved. | `tests/contracts/test_inspect_output.rs::inspect_projects_approved_plugin_mcp_and_reports_pending_plugin_mcp` |
+| Codex projection | Report canonical project-relative source and destination paths. | `tests/contracts/test_inspect_output.rs::inspect_codex_projects_canonical_sources_and_destinations` |
+| Different explicit/plugin MCP configurations with the same name | Report a collision; exclude the plugin contribution. | `tests/contracts/test_inspect_output.rs::inspect_reports_plugin_mcp_collision_with_explicit_server` |
+| Unsupported plugin component | Report an `unsupported-plugin-component` warning without claiming provider capability. | `tests/contracts/test_inspect_output.rs::inspect_reports_plugin_error_when_lockfile_is_missing` |
+| Identical explicit/plugin MCP configurations with the same name | Accept as one effective declaration, not a collision. | `tests/contracts/test_inspect_output.rs::inspect_deduplicates_identical_explicit_and_plugin_mcp_declarations` |
 
 ### Error/Warning Behavior
 
@@ -126,13 +141,36 @@ See ADR-002 for the complete redaction contract.
 
 ## Security Review
 
+The following are security properties to validate, not evidence that a formal review has been
+completed. Issue #701 requires an independent review before the design spike can be closed.
+
 - No sensitive environment or literal secret values are exposed in diagnostic material
 - All redaction happens before serialization
 - Plugin MCP contributions are checked against approval lists
 - No network access during resolution
 - No script execution during resolution
 
+## Ratification and Follow-ups
+
+**Ratification:** approved by the maintainer on 2026-12-14. The accepted decision is the versioned,
+read-only `ResolvedConfiguration` contract and its provenance/capability boundaries, including the
+MCP precedence rules above. Identical explicit and approved plugin declarations are one effective
+declaration; differing declarations are a collision and the plugin contribution is excluded.
+Materialized destinations are observed state, not an authority over declared intent.
+
+Before closing #701, maintainers should:
+
+- [x] Review and ratify this contract, keeping it aligned with the companion SDD specification.
+- [ ] Complete the security review required by #701.
+- [ ] Link this decision from follow-up issues #689, #690, and #693.
+- [ ] Confirm the OpenCode, Codex, unsupported-component, differing-collision, and identical-
+  declaration contract cases listed above remain covered by their cited tests.
+
 ## Consequences
+
+This ADR records the accepted contract. The precedence rules and identical-configuration case have
+contract-test coverage; formal security review and the listed issue follow-ups remain before #701
+can be closed.
 
 ### Positive
 - All inspection, profiling, and policy features share one deterministic model
