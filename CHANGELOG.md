@@ -21,6 +21,41 @@
 
 * `BoundedTraversal::traverse` returns success when its callback stops early; symlinks and unsupported entries remain traversal errors.
 
+## [1.55.0](https://github.com/dallay/agentsync/compare/v1.54.0...v1.55.0) (2026-12-14)
+
+
+### Features
+
+* add native configuration support for coding agents ([#799](https://github.com/dallay/agentsync/issues/799)) ([882c476](https://github.com/dallay/agentsync/commit/882c4765dca3afb5348602eb598046662498f07e))
+* add native Kiro configuration support ([#803](https://github.com/dallay/agentsync/issues/803)) ([71726a8](https://github.com/dallay/agentsync/commit/71726a8d252b839044b4a0cd5265efc8eb116e14))
+* **kimi:** add native Kimi Code CLI support ([#802](https://github.com/dallay/agentsync/issues/802)) ([bdd8e33](https://github.com/dallay/agentsync/commit/bdd8e331d20eb46243368e6401c04a41746fbbc9))
+* **opencode:** sync custom agents and commands ([#795](https://github.com/dallay/agentsync/issues/795)) ([dcddaa4](https://github.com/dallay/agentsync/commit/dcddaa4a15cada93ec3b1e803fef141aa87b313b))
+
+
+### Bug Fixes
+
+* address Kiro review findings ([#804](https://github.com/dallay/agentsync/issues/804)) ([c7474fc](https://github.com/dallay/agentsync/commit/c7474fc78cf516cb09e1130d8799c01e65b3839e))
+* address OpenCode review findings ([#796](https://github.com/dallay/agentsync/issues/796)) ([36d6c3e](https://github.com/dallay/agentsync/commit/36d6c3e8bafc6f589e41bc389eafbda2b22f9cb5))
+* address PR [#806](https://github.com/dallay/agentsync/issues/806) review feedback ([#807](https://github.com/dallay/agentsync/issues/807)) ([34e28c1](https://github.com/dallay/agentsync/commit/34e28c1ee10cae6f5de7ed38c4899c13db5bf893))
+* complete resolved configuration security review ([#806](https://github.com/dallay/agentsync/issues/806)) ([676e465](https://github.com/dallay/agentsync/commit/676e4655444242b42c574090f2aa25ada9ec8f0c))
+* **deps:** update dependency @astrojs/starlight to ^0.43.0 ([#767](https://github.com/dallay/agentsync/issues/767)) ([ad45e49](https://github.com/dallay/agentsync/commit/ad45e4917eb1d7847280b5c7dbbd62e7b860b521))
+* repair stale skill catalog sources ([#780](https://github.com/dallay/agentsync/issues/780)) ([369cbe6](https://github.com/dallay/agentsync/commit/369cbe6b007da5f225a408596b6124b2b05c6750))
+
+
+### Documentation
+
+* record ratified ADRs [#701](https://github.com/dallay/agentsync/issues/701) and [#702](https://github.com/dallay/agentsync/issues/702) ([#805](https://github.com/dallay/agentsync/issues/805)) ([dc507ea](https://github.com/dallay/agentsync/commit/dc507eaabd2c5f22330cb7db849a32717281234e))
+
+
+### Chores
+
+* configure just tasks and E2E port ([#794](https://github.com/dallay/agentsync/issues/794)) ([9dbd19e](https://github.com/dallay/agentsync/commit/9dbd19e342403df39a56f80b3818733e950aaefd))
+* **deps:** update dependency @iconify/json to v2.2.568 ([#798](https://github.com/dallay/agentsync/issues/798)) ([288f1fa](https://github.com/dallay/agentsync/commit/288f1fa9594086b4325a13fe0e36a646b29ec03c))
+* **deps:** update dependency astro to v7.5.0 ([#800](https://github.com/dallay/agentsync/issues/800)) ([eed9080](https://github.com/dallay/agentsync/commit/eed9080c51fde7a1654bdb4e94fa1c96969753c5))
+* **deps:** update dependency sharp to v0.35.6 ([#773](https://github.com/dallay/agentsync/issues/773)) ([7058b85](https://github.com/dallay/agentsync/commit/7058b8525a6c4c7b441f562560e08c29649d08ae))
+* **deps:** update dtolnay/rust-toolchain digest to d915a31 ([#797](https://github.com/dallay/agentsync/issues/797)) ([206ef51](https://github.com/dallay/agentsync/commit/206ef51094e503ef9c6058095a4b9c04e200659f))
+* **deps:** update fontsource monorepo to v5.3.1 ([#801](https://github.com/dallay/agentsync/issues/801)) ([bf1fb04](https://github.com/dallay/agentsync/commit/bf1fb04e8a346b8009c9b4ac8d441bbf1513fcf8))
+
 ## [1.54.0](https://github.com/dallay/agentsync/compare/v1.53.2...v1.54.0) (2026-12-11)
 
 
