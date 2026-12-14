@@ -44,10 +44,14 @@ impl std::fmt::Debug for SecretResolution {
 }
 
 impl SecretResolution {
+    /// Check whether the environment reference was resolved to a value.
     pub fn is_resolved(&self) -> bool {
         self.resolved
     }
 
+    /// Return the classification of the original value.
+    ///
+    /// An unresolved environment reference retains the `EnvironmentReference` classification.
     pub fn classification(&self) -> &SecretClassification {
         &self.classification
     }
@@ -324,7 +328,7 @@ pub(crate) fn redact_args_for_hash(args: &[String]) -> Vec<String> {
                 return arg.clone();
             }
             if arg.contains("://") {
-                return redact_url(arg);
+                return redact_url_for_hash(arg);
             }
             if let Some((key, value)) = arg.split_once('=')
                 && is_sensitive_key(key)
@@ -368,6 +372,15 @@ fn redact_inline_secret(value: &str) -> String {
 
 /// Redact sensitive information in a URL (credentials, sensitive query params, and fragments).
 pub fn redact_url(value: &str) -> String {
+    redact_url_with_reference_policy(value, false)
+}
+
+/// Redact a URL for lock hashing while retaining unresolved environment references.
+pub(crate) fn redact_url_for_hash(value: &str) -> String {
+    redact_url_with_reference_policy(value, true)
+}
+
+fn redact_url_with_reference_policy(value: &str, preserve_environment_references: bool) -> String {
     let (scheme, rest) = value.split_once("://").unwrap_or(("", value));
     let (authority_prefix, rest) = if scheme.is_empty() {
         match rest.strip_prefix("//") {
@@ -420,9 +433,17 @@ pub fn redact_url(value: &str) -> String {
                 .map(|parameter| {
                     let (key, val) = parameter.split_once('=').unwrap_or((parameter, ""));
                     if is_sensitive_url_query_key(key) {
-                        format!("{key}=<redacted>")
+                        if preserve_environment_references && is_environment_reference(val) {
+                            format!("{key}={val}")
+                        } else {
+                            format!("{key}=<redacted>")
+                        }
                     } else if is_environment_reference(val) {
-                        format!("{key}=<environment-reference-redacted>")
+                        if preserve_environment_references {
+                            format!("{key}={val}")
+                        } else {
+                            format!("{key}=<environment-reference-redacted>")
+                        }
                     } else {
                         parameter.to_string()
                     }
@@ -622,6 +643,26 @@ mod tests {
         assert_eq!(redacted[3], "localhost");
         assert_eq!(redacted[4], "-p");
         assert_eq!(redacted[5], "<redacted>");
+    }
+
+    #[test]
+    fn test_redact_args_for_hash_preserves_url_references_without_literals() {
+        let reference_a =
+            redact_args_for_hash(&["https://api.example.com/mcp?token=${TOKEN_A}".into()]);
+        let reference_b =
+            redact_args_for_hash(&["https://api.example.com/mcp?token=${TOKEN_B}".into()]);
+        assert_ne!(reference_a, reference_b);
+
+        let literal_a =
+            redact_args_for_hash(
+                &["https://api.example.com/mcp?token=LITERAL_URL_SECRET_A".into()],
+            );
+        let literal_b =
+            redact_args_for_hash(
+                &["https://api.example.com/mcp?token=LITERAL_URL_SECRET_B".into()],
+            );
+        assert_eq!(literal_a, literal_b);
+        assert!(!literal_a[0].contains("LITERAL_URL_SECRET_A"));
     }
 
     #[test]

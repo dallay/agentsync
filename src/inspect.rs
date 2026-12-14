@@ -15,7 +15,7 @@ use crate::status::{
 use anyhow::Result;
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 pub const INSPECT_SCHEMA_VERSION: u32 = 1;
 pub const INSPECT_SCOPE: &str = "agentsync-managed";
@@ -958,17 +958,35 @@ fn classify_target(name: &str, target: &crate::config::TargetConfig) -> String {
     .into()
 }
 fn portable_path(root: &Path, path: &Path) -> String {
-    let root = if root.is_absolute() {
-        root.to_path_buf()
-    } else {
-        std::env::current_dir()
+    let current_dir = std::env::current_dir().ok();
+    let root_was_relative = !root.is_absolute();
+    let path_was_absolute = path.is_absolute();
+    let path_was_prefixed_by_relative_root =
+        root_was_relative && !path_was_absolute && path.starts_with(root);
+    let root = normalize_lexically(if root_was_relative {
+        current_dir
+            .as_ref()
             .map(|current_dir| current_dir.join(root))
-            .unwrap_or_else(|_| root.to_path_buf())
+            .unwrap_or_else(|| root.to_path_buf())
+    } else {
+        root.to_path_buf()
+    });
+    let path = if path_was_absolute {
+        normalize_lexically(path.to_path_buf())
+    } else if path_was_prefixed_by_relative_root {
+        current_dir
+            .as_ref()
+            .map(|current_dir| normalize_lexically(current_dir.join(path)))
+            .unwrap_or_else(|| path.to_path_buf())
+    } else {
+        path.to_path_buf()
     };
     let value = match path.strip_prefix(&root) {
         Ok(relative) => relative,
-        Err(_) if path.is_absolute() => return "<outside-project>".into(),
-        Err(_) => path,
+        Err(_) if path_was_absolute || path_was_prefixed_by_relative_root => {
+            return "<outside-project>".into();
+        }
+        Err(_) => path.as_path(),
     };
     let mut result = String::new();
     for component in value.components() {
@@ -996,4 +1014,49 @@ fn portable_path(root: &Path, path: &Path) -> String {
         }
     }
     result
+}
+
+fn normalize_lexically(path: PathBuf) -> PathBuf {
+    let is_absolute = path.is_absolute();
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => {
+                normalized.push(component.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() && !is_absolute {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            Component::Normal(_) => normalized.push(component.as_os_str()),
+        }
+    }
+    normalized
+}
+
+#[cfg(test)]
+mod tests {
+    use super::portable_path;
+    use std::path::Path;
+
+    #[test]
+    fn portable_path_matches_paths_with_a_relative_project_root() {
+        assert_eq!(
+            portable_path(Path::new("repo"), Path::new("repo/.agents/AGENTS.md")),
+            ".agents/AGENTS.md"
+        );
+    }
+
+    #[test]
+    fn portable_path_rejects_absolute_targets_that_escape_lexically() {
+        assert_eq!(
+            portable_path(
+                Path::new("/tmp/project"),
+                Path::new("/tmp/project/../private/private-canary")
+            ),
+            "<outside-project>"
+        );
+    }
 }
