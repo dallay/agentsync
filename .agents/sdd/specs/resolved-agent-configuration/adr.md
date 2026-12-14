@@ -42,9 +42,10 @@ capability adapter can establish more. The inspector does not invent native supp
 1. Explicit `[mcp_servers.*]` declarations form the base set.
 2. Plugin MCP contributions are namespaced as `plugin/{marketplace}/{plugin}/{server}` and included
    only when listed in `plugins.allowed_mcp`.
-3. A plugin contribution with a name already declared explicitly is treated as the same effective
-   declaration only when the server configurations are equal; a differing configuration is a
-   collision and the plugin contribution is excluded.
+3. When an approved plugin contribution shares an explicit MCP name, `apply` deduplicates
+   identical configurations into one server. Inspection reports separate `config` and `plugin`
+   rows. If the configurations differ, inspection reports a collision and marks the plugin row
+   `conflicted` with `included: false`; `apply` fails MCP sync.
 4. Disabled MCP servers and filtered agents are not generated.
 5. The configured merge strategy determines how `apply` interacts with existing destination entries.
    Those entries are observed state, not a source of truth that overrides declarations or
@@ -60,9 +61,10 @@ An unavailable plugin snapshot produces an explicit diagnostic.
 
 ### Redaction
 
-Environment and header values are never serialized, whether literal or secret references. The report
-contains classifications only for these fields and omits reference identifiers. Sensitive command
-arguments, URL userinfo, and sensitive query values are redacted. Existing unmanaged MCP
+The inspection report preserves environment and header map keys and replaces their values with
+classifications. A reference identifier can still appear if it is also a map key. Inspection
+redacts sensitive command arguments, URL userinfo, and query values for keys recognized as
+sensitive. It does not decode percent-encoded query keys before checking them. Existing unmanaged MCP
 configuration contributes server names only. The report does not read arbitrary instruction or
 skill file contents and is not a general secret scanner. Read-only inspection never resolves
 references; channel-specific rules are defined by accepted ADR-002.

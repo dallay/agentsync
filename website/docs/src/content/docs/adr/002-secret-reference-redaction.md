@@ -14,10 +14,10 @@ description: "Defines the contract for secret references, redaction, and reprodu
 ## Context
 
 AgentSync handles MCP server configurations that may contain secrets (API keys, tokens, credentials).
-Resolved secret values must never be persisted in lockfiles, diagnostics, logs, or generated
-artifacts. Configurations may contain references and legacy plaintext values while users migrate;
-those literals must be treated as sensitive and redacted outside the source configuration. This ADR
-defines a single contract for secret references, redaction, and reproducibility.
+The accepted policy prohibits persisting values resolved from references in lockfiles, diagnostics,
+logs, or generated artifacts. For compatibility, generated agent configuration may still contain
+plaintext MCP environment values copied from source configuration. Diagnostic output should redact
+those literals. This ADR defines the policy for secret references, redaction, and reproducibility.
 
 ## Decision
 
@@ -51,18 +51,23 @@ safe to expose in diagnostics or logs.
 
 ### Redaction Matrix
 
+This matrix records the accepted policy. Implementation limits are called out below.
+
 | Channel or Artifact | SecretRef | Opaque Sensitive Literal |
 |---------------------|-----------|--------------------------|
 | Configuration input | Preserve as authored; never resolve while parsing | Continue accepting for compatibility; treat as sensitive |
-| stdout (human/JSON) | Emit classification only in sensitive fields; omit the reference identifier | `<redacted>` |
+| Generated agent configuration | Preserve the reference without resolving it | May contain plaintext MCP environment values copied from source configuration |
+| stdout (human/JSON) | Emit classification in sensitive fields without emitting the reference value; inspection preserves environment and header map keys | `<redacted>` |
 | stderr, errors, tracing logs | Do not emit the identifier or resolved value from sensitive fields | `<redacted>` |
 | Lockfiles | A reference may be stored; a resolved value must never be stored | Never include the literal |
-| Hashing | Hash the reference representation only when required; never resolve it first | Never hash the literal |
+| Hashing | Hash the reference representation only when required; never resolve it first | Excluding literals is pending. Current lock generation hashes MCP arguments and source configuration bytes, which may contain literals, and stores the resulting digests. |
 | Dry-run previews | Apply the same redaction rules as stdout | `<redacted>` |
 
-URL userinfo and sensitive query values, and command arguments associated with sensitive flags, are
-redacted independently of whether a reference is present. Inspection may retain a classification,
-but must not reveal environment-variable or header values or their reference identifiers.
+Inspection redacts URL userinfo, values for recognized sensitive query keys, and command arguments
+associated with sensitive flags. It checks raw query keys without decoding them, so a percent-encoded
+key such as `api%5Fkey` can leave its literal value visible. Inspection replaces environment and
+header values with classifications and keeps the map keys. A reference identifier can therefore
+still appear when it matches an environment map key.
 
 ### Legacy Plaintext Value Handling
 
@@ -82,20 +87,24 @@ but must not reveal environment-variable or header values or their reference ide
 
 **Security Rule:** A lower-trust profile cannot weaken secret-handling or MCP approval restrictions.
 
-**Merge Semantics:**
+**Required Merge Semantics (enforcement pending):**
 - Secret references from base config are preserved
 - A profile cannot replace a base reference with a plaintext literal
 - Replacing a base reference with a different reference is rejected unless a future explicit policy
   defines and validates that operation; until then, preserve the original reference
 - MCP approval restrictions from base config cannot be relaxed by profiles
 
+Currently, `merge_profile` replaces a base MCP server with the profile's declaration of the same
+name without checking whether its environment references changed.
+
 ### Resolution Boundary
 
 Configuration parsing, inspection, validation, audit, import, and lock generation are reference-only
 and MUST NOT resolve environment variables or call secret managers. Resolution, if needed by a
-runtime operation, belongs at an explicit runtime boundary; the resolved value must not be
-serializable, included in `Debug` output, or written to logs or diagnostics. This ADR does not add
-runtime secret injection or provider-specific expansion behavior.
+runtime operation, belongs at an explicit runtime boundary; the accepted policy requires resolved
+values to be excluded from serialization, `Debug` output, logs, and diagnostics. Enforcement by a
+protective resolution type is pending. This ADR does not add runtime secret injection or
+provider-specific expansion behavior.
 
 ### Threat Examples
 
@@ -121,7 +130,7 @@ runtime secret injection or provider-specific expansion behavior.
 1. Explicit MCP with `${ENV}` reference → reference preserved
 2. Explicit MCP with plaintext secret → redacted in output
 3. Legacy `$ENV` reference → parsed compatibly, never resolved during read-only operations
-4. Plugin MCP with sensitive headers → values and reference identifiers omitted from inspection
+4. Plugin MCP with sensitive headers → header values replaced with classifications in inspection
 5. Inspect, import, error, and log output → canary values never emitted
 6. Profile overlay replacing a base reference with a literal or different reference → rejected
 7. Lock generation with secrets → references only, never resolved values
@@ -134,11 +143,7 @@ These tests support maintainer review; they do not replace the required security
 | Area | Existing evidence |
 |------|-------------------|
 | Inspection output stability and redaction | `tests/contracts/test_inspect_output.rs::inspect_json_is_stable_read_only_and_secret_safe` |
-| Import serialization and `Debug` redaction | `src/import.rs::test_import_outputs_redact_mcp_secrets_and_references` |
-| Profile replacement and preservation rules | `src/profile.rs::test_profile_cannot_replace_base_secret_reference`, `test_profile_cannot_replace_base_reference_with_another_reference`, and `test_profile_preserves_omitted_base_secret_reference` |
-| Tracing a resolved value | `src/logging.rs::tracing_output_redacts_resolved_secret_canary` |
-| Lock hashing and persisted data | `src/lock.rs::test_lock_hashes_secret_references_but_not_literal_values` |
-| Escaped literal references in generated MCP config | `src/mcp.rs::generated_mcp_config_unescapes_literal_secret_reference_syntax` |
+| Escape and unescape helpers | `src/secrets.rs::test_escape_unescape_literal_dollar_brace` (unit coverage only) |
 
 ### Network/Secret Manager Calls
 
@@ -149,16 +154,16 @@ These tests support maintainer review; they do not replace the required security
 
 ## Consequences
 
-Profile enforcement, MCP-generation escape handling, and a non-serializable resolution type with
-redacted `Debug` output are implemented and covered by focused tests. Import, tracing, and lock
-canaries cover their output and hashing behavior; formal security review and the listed issue
-follow-ups remain before #702 can be closed.
+Profile enforcement, escape handling in generated MCP configuration, literal-free hashing, and a
+protective resolution type are pending. Canary coverage for import redaction, tracing, and lock
+hashing is also pending. Formal security review and the listed issue follow-ups remain before #702
+can be closed.
 
 ### Positive
-- Secrets never leak through any output channel
+- The policy defines how each output channel should handle secrets
 - Deterministic output for testing and CI
 - Clear migration path from plaintext secrets
-- Profile merges cannot weaken security
+- The policy defines which profile overrides must be rejected
 
 ### Negative
 - Users must manage environment variables externally
@@ -166,9 +171,9 @@ follow-ups remain before #702 can be closed.
 - Legacy configs require manual migration
 
 ### Neutral
-- `ResolvedSecret` redacts its `Debug` representation; `src/logging.rs::tracing_output_redacts_resolved_secret_canary`
-  verifies that tracing this type does not emit the resolved value or reference identifier. This
-  does not sanitize arbitrary strings, so callers must not log raw secret values.
+- The proposed `ResolvedSecret` type and `tracing_output_redacts_resolved_secret_canary` test are
+  pending. The current `SecretResolution` type derives `Debug` and `Serialize`, exposing its
+  original reference and, when present, its resolved value if formatted or serialized.
 - The `is_sensitive_mcp_key` function in `src/plugins.rs` provides the key classification
 
 ## Ratification and Follow-ups
@@ -186,8 +191,9 @@ Before closing #702, maintainers should:
   threat examples against the implementation.
 - [ ] Link or confirm the cross-issue decisions from #688, #689, #690, and #691 before treating the
   shared interfaces as frozen.
-- [ ] Confirm the cited implementation/tests cover import, profile overrides, tracing, locks,
-  escaped literals, and reference-only processing; keep secret-manager integration out of scope.
+- [ ] Close the implementation and test gaps for import redaction, profile overrides, tracing,
+  lock hashing, and generated MCP escapes. Verify reference-only processing and keep secret-manager
+  integration out of scope.
 
 ## References
 

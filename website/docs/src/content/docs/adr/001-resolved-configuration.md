@@ -70,9 +70,10 @@ Every item carries explicit provenance:
 
 1. Explicit `agentsync.toml` declarations form the base set of AgentSync-managed intent.
 2. Plugin contributions are namespaced and included only when approved by the configured allowlist.
-3. If an explicit declaration and a plugin contribution have the same MCP name and identical server
-   configurations, treat them as one effective declaration. If their configurations differ, report
-   an MCP name collision and do not include the plugin contribution.
+3. When an approved plugin contribution shares an explicit MCP name, `apply` deduplicates
+   identical configurations into one server. Inspection reports separate `config` and `plugin`
+   rows. If the configurations differ, inspection reports a collision and marks the plugin row
+   `conflicted` with `included: false`; `apply` fails MCP sync.
 4. Agent filters and disabled entries are respected; disabled MCP servers are not generated.
 5. The configured MCP merge strategy controls how `apply` interacts with entries already present in
    the destination. Materialized files are observed state, not a source of truth that overrides
@@ -85,9 +86,9 @@ Every item carries explicit provenance:
 |------|-------------------|------------------|
 | OpenCode projection and plugin approval | Report managed targets and include plugin MCP only when approved. | `tests/contracts/test_inspect_output.rs::inspect_projects_approved_plugin_mcp_and_reports_pending_plugin_mcp` |
 | Codex projection | Report canonical project-relative source and destination paths. | `tests/contracts/test_inspect_output.rs::inspect_codex_projects_canonical_sources_and_destinations` |
-| Different explicit/plugin MCP configurations with the same name | Report a collision; exclude the plugin contribution. | `tests/contracts/test_inspect_output.rs::inspect_reports_plugin_mcp_collision_with_explicit_server` |
+| Different explicit/plugin MCP configurations with the same name | Inspection reports a collision and marks the plugin row as excluded; apply fails MCP sync. | `tests/contracts/test_inspect_output.rs::inspect_reports_plugin_mcp_collision_with_explicit_server` |
 | Unsupported plugin component | Report an `unsupported-plugin-component` warning without claiming provider capability. | `tests/contracts/test_inspect_output.rs::inspect_reports_plugin_error_when_lockfile_is_missing` |
-| Identical explicit/plugin MCP configurations with the same name | Accept as one effective declaration, not a collision. | `tests/contracts/test_inspect_output.rs::inspect_deduplicates_identical_explicit_and_plugin_mcp_declarations` |
+| Identical explicit/plugin MCP configurations with the same name | Apply uses one server; inspection reports both origins without a collision. | Dedicated test coverage is pending. |
 
 ### Error/Warning Behavior
 
@@ -117,7 +118,7 @@ The `schema_version` field allows future breaking changes while maintaining back
 
 ### Redaction Hooks
 
-All sensitive values (secrets, credentials, tokens) are redacted before serialization:
+Inspection redacts values before serialization as follows:
 - Environment variables: classified as `"environment-reference"` or `"redacted-literal"`
 - Headers: same classification
 - URLs: credentials in authority component redacted
@@ -154,8 +155,7 @@ completed. Issue #701 requires an independent review before the design spike can
 
 **Ratification:** approved by the maintainer on 2026-12-14. The accepted decision is the versioned,
 read-only `ResolvedConfiguration` contract and its provenance/capability boundaries, including the
-MCP precedence rules above. Identical explicit and approved plugin declarations are one effective
-declaration; differing declarations are a collision and the plugin contribution is excluded.
+MCP precedence rules above for apply and inspection.
 Materialized destinations are observed state, not an authority over declared intent.
 
 Before closing #701, maintainers should:
@@ -163,14 +163,14 @@ Before closing #701, maintainers should:
 - [x] Review and ratify this contract, keeping it aligned with the companion SDD specification.
 - [ ] Complete the security review required by #701.
 - [ ] Link this decision from follow-up issues #689, #690, and #693.
-- [ ] Confirm the OpenCode, Codex, unsupported-component, differing-collision, and identical-
-  declaration contract cases listed above remain covered by their cited tests.
+- [ ] Confirm the listed inspection cases remain covered by their cited tests and add coverage for
+  identical declarations and apply's collision error.
 
 ## Consequences
 
-This ADR records the accepted contract. The precedence rules and identical-configuration case have
-contract-test coverage; formal security review and the listed issue follow-ups remain before #701
-can be closed.
+This ADR records the accepted contract. Inspection's collision behavior has contract-test coverage.
+Coverage for identical declarations and apply's collision error, formal security review, and the
+listed issue follow-ups remain before #701 can be closed.
 
 ### Positive
 - All inspection, profiling, and policy features share one deterministic model
