@@ -1238,11 +1238,16 @@ fn run_skill_test(args: SkillTestArgs, project_root: PathBuf) -> Result<()> {
 
 fn resolve_skill_test_target(target: &str, project_root: &Path) -> Result<PathBuf> {
     let target_path = Path::new(target);
-    if target_path.is_absolute()
-        || target.contains('/')
-        || target.contains('\\')
-        || target_path.exists()
-    {
+    let path_like = target_path.is_absolute() || target.contains('/') || target.contains('\\');
+
+    if !path_like && validate_skill_id(target).is_ok() {
+        let installed_path = project_root.join(".agents/skills").join(target);
+        if installed_path.exists() {
+            return Ok(installed_path);
+        }
+    }
+
+    if path_like || target_path.exists() {
         return Ok(target_path.to_path_buf());
     }
 
@@ -1279,23 +1284,43 @@ fn print_skill_test_report(report: &DiagnosticReport, json: bool, incomplete: bo
         println!("Scan incomplete; results may be partial.");
     }
     for finding in &report.findings {
-        let location = finding
-            .span
-            .as_ref()
-            .and_then(|span| span.column.map(|column| (span.line, column)))
-            .map_or_else(
-                || finding.source_path.clone(),
-                |(line, column)| format!("{}:{line}:{column}", finding.source_path),
-            );
         println!(
             "{} [{}] {}: {}",
-            finding.severity, finding.rule_id, location, finding.message
+            finding.severity,
+            escape_skill_test_terminal_controls(&finding.rule_id),
+            skill_finding_location(finding),
+            escape_skill_test_terminal_controls(&finding.message)
         );
     }
     if report.findings.is_empty() {
         println!("No findings detected.");
     }
     Ok(())
+}
+
+fn skill_finding_location(finding: &Diagnostic) -> String {
+    let source_path = escape_skill_test_terminal_controls(&finding.source_path);
+    match finding
+        .span
+        .as_ref()
+        .and_then(|span| span.column.map(|column| (span.line, column)))
+    {
+        Some((line, column)) => format!("{source_path}:{line}:{column}"),
+        None => source_path,
+    }
+}
+
+fn escape_skill_test_terminal_controls(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                character.escape_default().to_string()
+            } else {
+                character.to_string()
+            }
+        })
+        .collect()
 }
 
 fn run_registry_command(command: SkillRegistryCommand) -> Result<()> {
@@ -2054,6 +2079,36 @@ mod tests {
         // absolute path (windows)
         assert!(validate_skill_id("C:\\path").is_err());
         assert!(validate_skill_id("C:/path").is_err());
+    }
+
+    #[test]
+    fn skill_finding_location_includes_span_and_escapes_terminal_controls() {
+        let mut finding = Diagnostic {
+            rule_id: "test-rule".into(),
+            target: None,
+            severity: Severity::Error,
+            fingerprint: String::new(),
+            source_path: "skill\nname/SKILL.md".into(),
+            span: Some(agentsync::diagnostics::Span {
+                line: 2,
+                column: Some(3),
+                byte_offset: Some(10),
+            }),
+            message: "untrusted\nmessage".into(),
+            evidence: None,
+        };
+
+        assert_eq!(
+            skill_finding_location(&finding),
+            "skill\\nname/SKILL.md:2:3"
+        );
+        assert_eq!(
+            escape_skill_test_terminal_controls(&finding.message),
+            "untrusted\\nmessage"
+        );
+
+        finding.span.as_mut().unwrap().column = None;
+        assert_eq!(skill_finding_location(&finding), "skill\\nname/SKILL.md");
     }
 
     #[test]

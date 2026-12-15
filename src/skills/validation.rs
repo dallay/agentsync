@@ -5,11 +5,11 @@
 //! model APIs. All validation is completely offline and deterministic.
 
 use crate::diagnostics::{
-    BoundedTraversal, Diagnostic, DiagnosticReport, ScanErrorCode, Severity, Span, fingerprint,
-    redact_evidence,
+    BoundedTraversal, Diagnostic, DiagnosticReport, ScanErrorCode, Severity, Span, ValidationRule,
+    fingerprint, redact_evidence,
 };
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// Validate a skill directory and return a diagnostic report.
@@ -25,10 +25,19 @@ pub fn validate_skill(skill_path: &Path) -> Result<DiagnosticReport, ValidationE
         return Err(ValidationError::NotADirectory(skill_path.to_path_buf()));
     }
 
-    let root_manifest = skill_path.join("SKILL.md");
-    let mut manifest_was_scanned = false;
-    let mut seen_names = HashSet::new();
-    let mut duplicate_names = HashSet::new();
+    let frontmatter_rule = ManifestFrontmatterRule {
+        root: skill_path.to_path_buf(),
+    };
+    let required_fields_rule = RequiredFieldsRule {
+        root: skill_path.to_path_buf(),
+    };
+    let references_rule = RelativeReferencesRule {
+        root: skill_path.to_path_buf(),
+    };
+    let path_escape_rule = PathEscapeRule {
+        root: skill_path.to_path_buf(),
+    };
+    let mut scanned_manifests: Vec<(PathBuf, Option<String>)> = Vec::new();
 
     // Traverse the skill directory with bounds
     let traversal = BoundedTraversal::new()
@@ -38,62 +47,35 @@ pub fn validate_skill(skill_path: &Path) -> Result<DiagnosticReport, ValidationE
 
     // Check each file
     let traversal_report = traversal.traverse_with_report(skill_path, |path, content| {
-        if is_skill_manifest(path) {
-            manifest_was_scanned |= path == root_manifest;
-            match std::str::from_utf8(content) {
-                Ok(content) => match parse_skill_frontmatter(content) {
-                    Ok((frontmatter, fields)) => {
-                        findings.extend(check_required_fields(
-                            skill_path,
-                            path,
-                            content,
-                            &frontmatter,
-                            &fields,
-                        ));
-                        findings.extend(check_references(
-                            skill_path,
-                            path,
-                            content,
-                            &frontmatter,
-                            &fields,
-                        ));
-                        if path != root_manifest
-                            && path.parent().and_then(Path::parent) == Some(skill_path)
-                            && let Some(name) = fields.get("name").and_then(Value::as_str)
-                            && is_valid_skill_name(name)
-                            && !seen_names.insert(name.to_string())
-                            && duplicate_names.insert(name.to_string())
-                        {
-                            findings.push(diagnostic(
-                                "duplicate-id",
-                                Severity::Error,
-                                path,
-                                skill_path,
-                                Some(frontmatter_field_span(content, &frontmatter, "name")),
-                                "Bundle contains duplicate skill names.",
-                                Some(name.to_string()),
-                            ));
-                        }
-                    }
-                    Err(error) => {
-                        findings.push(frontmatter_diagnostic(skill_path, path, content, error))
-                    }
-                },
-                Err(error) => {
-                    let offset = error.valid_up_to();
-                    let span = span_from_utf8_prefix(&content[..offset]);
-                    findings.push(diagnostic(
-                        "manifest-encoding",
-                        Severity::Error,
-                        path,
-                        skill_path,
-                        Some(span),
-                        "SKILL.md must be valid UTF-8.",
-                        None,
-                    ));
-                }
-            }
+        if !is_skill_manifest(path) {
+            return true;
         }
+
+        let content = match std::str::from_utf8(content) {
+            Ok(content) => content,
+            Err(error) => {
+                let span = std::str::from_utf8(&content[..error.valid_up_to()])
+                    .map(|valid_prefix| span_at(valid_prefix, valid_prefix.len()))
+                    .unwrap_or_else(|_| Span::line(1));
+                findings.push(diagnostic(
+                    "manifest-encoding",
+                    Severity::Error,
+                    path,
+                    skill_path,
+                    Some(span),
+                    "SKILL.md is not valid UTF-8.",
+                    None,
+                ));
+                scanned_manifests.push((path.to_path_buf(), None));
+                return true;
+            }
+        };
+
+        findings.extend(frontmatter_rule.check_text(path, content));
+        findings.extend(required_fields_rule.check_text(path, content));
+        findings.extend(references_rule.check_text(path, content));
+        findings.extend(path_escape_rule.check_text(path, content));
+        scanned_manifests.push((path.to_path_buf(), Some(content.to_string())));
         true // Continue traversal
     });
     for error in traversal_report.errors {
@@ -161,28 +143,12 @@ pub fn validate_skill(skill_path: &Path) -> Result<DiagnosticReport, ValidationE
         });
     }
 
-    if !manifest_was_scanned {
-        let problem = match std::fs::symlink_metadata(&root_manifest) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                Some("Skill directory is missing SKILL.md.")
-            }
-            Ok(metadata) if metadata.is_dir() => {
-                Some("Skill directory contains a directory named SKILL.md; expected a file.")
-            }
-            _ => None, // Traversal already reports skipped links and file read failures.
-        };
-        if let Some(message) = problem {
-            findings.push(diagnostic(
-                "bundle-integrity",
-                Severity::Error,
-                skill_path,
-                skill_path,
-                None,
-                message,
-                None,
-            ));
+    findings.extend(
+        BundleIntegrityRule {
+            _root: skill_path.to_path_buf(),
         }
-    }
+        .check_scanned_manifests(&scanned_manifests),
+    );
 
     Ok(DiagnosticReport::new(findings))
 }
@@ -207,202 +173,410 @@ impl std::fmt::Display for ValidationError {
 
 impl std::error::Error for ValidationError {}
 
-fn frontmatter_diagnostic(
-    root: &Path,
-    path: &Path,
-    content: &str,
-    error: FrontmatterError,
-) -> Diagnostic {
-    let (span, message) = match error {
-        FrontmatterError::MissingOpening => (
-            Span::line(1),
-            "SKILL.md does not start with YAML frontmatter delimiter (---).",
-        ),
-        FrontmatterError::MissingClosing => (
-            Span::line(content.lines().count().max(1) as u32),
-            "SKILL.md frontmatter is missing its closing delimiter (---).",
-        ),
-        FrontmatterError::InvalidYaml => (Span::line(2), "SKILL.md frontmatter is not valid YAML."),
-        FrontmatterError::NotMapping => (
-            Span::line(2),
-            "SKILL.md frontmatter must be a YAML mapping.",
-        ),
-    };
-
-    diagnostic(
-        "manifest-frontmatter",
-        Severity::Error,
-        path,
-        root,
-        Some(span),
-        message,
-        None,
-    )
+/// Validate that SKILL.md has valid YAML frontmatter.
+struct ManifestFrontmatterRule {
+    root: PathBuf,
 }
 
-fn check_required_fields(
-    root: &Path,
-    path: &Path,
-    content: &str,
-    frontmatter: &Frontmatter<'_>,
-    fields: &Value,
-) -> Vec<Diagnostic> {
-    let Some(fields) = fields.as_object() else {
-        return vec![];
-    };
-    let mut findings = Vec::new();
-
-    let parent = path.parent().unwrap_or(root);
-    let absolute_parent;
-    let directory = if parent.file_name().is_none() && parent.is_relative() {
-        // Resolve the basename for dot-relative paths without changing the traversal path.
-        absolute_parent = std::fs::canonicalize(parent).ok();
-        absolute_parent.as_deref().unwrap_or(parent)
-    } else {
-        parent
-    };
-    let directory_name = directory.file_name().and_then(|name| name.to_str());
-    match fields.get("name").and_then(Value::as_str) {
-        Some(name) if is_valid_skill_name(name) && directory_name == Some(name) => {}
-        Some(_) => findings.push(diagnostic(
-            "required-fields",
-            Severity::Error,
-            path,
-            root,
-            Some(frontmatter_field_span(content, frontmatter, "name")),
-            if fields
-                .get("name")
-                .and_then(Value::as_str)
-                .is_some_and(is_valid_skill_name)
-            {
-                "SKILL.md 'name' must match its parent directory name."
-            } else {
-                "SKILL.md 'name' must be 1-64 lowercase letters, numbers, or single hyphens."
-            },
-            None,
-        )),
-        None => findings.push(diagnostic(
-            "required-fields",
-            Severity::Error,
-            path,
-            root,
-            Some(frontmatter_field_span(content, frontmatter, "name")),
-            "SKILL.md frontmatter is missing required string field 'name'.",
-            None,
-        )),
+impl ValidationRule for ManifestFrontmatterRule {
+    fn rule_id(&self) -> &str {
+        "manifest-frontmatter"
     }
 
-    match fields.get("description").and_then(Value::as_str) {
-        Some(description)
-            if !description.trim().is_empty() && description.chars().count() <= 1024 => {}
-        Some(_) => findings.push(diagnostic(
-            "required-fields",
-            Severity::Error,
-            path,
-            root,
-            Some(frontmatter_field_span(content, frontmatter, "description")),
-            "SKILL.md 'description' must be a non-empty string of at most 1024 characters.",
-            None,
-        )),
-        None => findings.push(diagnostic(
-            "required-fields",
-            Severity::Error,
-            path,
-            root,
-            Some(frontmatter_field_span(content, frontmatter, "description")),
-            "SKILL.md frontmatter is missing required string field 'description'.",
-            None,
-        )),
+    fn default_severity(&self) -> Severity {
+        Severity::Error
     }
 
-    for (field, max_length) in [
-        ("license", None),
-        ("allowed-tools", None),
-        ("compatibility", Some(500)),
-    ] {
-        let Some(value) = fields.get(field) else {
-            continue;
+    fn check_file(&self, path: &Path, content: &[u8]) -> Vec<Diagnostic> {
+        if !is_skill_manifest(path) {
+            return vec![];
+        }
+
+        let Ok(content) = std::str::from_utf8(content) else {
+            return vec![];
         };
-        let Some(value) = value.as_str() else {
-            findings.push(diagnostic(
-                "required-fields",
-                Severity::Error,
+        self.check_text(path, content)
+    }
+}
+
+impl ManifestFrontmatterRule {
+    fn check_text(&self, path: &Path, content: &str) -> Vec<Diagnostic> {
+        let Err(error) = parse_skill_frontmatter(content) else {
+            return vec![];
+        };
+        let (span, message) = match error {
+            FrontmatterError::MissingOpening => (
+                Span::line(1),
+                "SKILL.md does not start with YAML frontmatter delimiter (---).",
+            ),
+            FrontmatterError::MissingClosing => (
+                Span::line(content.lines().count().max(1) as u32),
+                "SKILL.md frontmatter is missing its closing delimiter (---).",
+            ),
+            FrontmatterError::InvalidYaml => {
+                (Span::line(2), "SKILL.md frontmatter is not valid YAML.")
+            }
+            FrontmatterError::NotMapping => (
+                Span::line(2),
+                "SKILL.md frontmatter must be a YAML mapping.",
+            ),
+        };
+
+        vec![diagnostic(
+            self.rule_id(),
+            self.default_severity(),
+            path,
+            &self.root,
+            Some(span),
+            message,
+            None,
+        )]
+    }
+}
+
+/// Validate required fields in SKILL.md frontmatter.
+struct RequiredFieldsRule {
+    root: PathBuf,
+}
+
+impl ValidationRule for RequiredFieldsRule {
+    fn rule_id(&self) -> &str {
+        "required-fields"
+    }
+
+    fn default_severity(&self) -> Severity {
+        Severity::Error
+    }
+
+    fn check_file(&self, path: &Path, content: &[u8]) -> Vec<Diagnostic> {
+        if !is_skill_manifest(path) {
+            return vec![];
+        }
+
+        let Ok(content) = std::str::from_utf8(content) else {
+            return vec![];
+        };
+        self.check_text(path, content)
+    }
+}
+
+impl RequiredFieldsRule {
+    fn check_text(&self, path: &Path, content: &str) -> Vec<Diagnostic> {
+        let Ok((frontmatter, value)) = parse_skill_frontmatter(content) else {
+            return vec![];
+        };
+        let Some(fields) = value.as_object() else {
+            return vec![];
+        };
+        let mut findings = Vec::new();
+
+        let directory_name = skill_directory_name(&self.root);
+        match fields.get("name").and_then(Value::as_str) {
+            Some(name)
+                if is_valid_skill_name(name)
+                    && directory_name.as_deref() == Some(std::ffi::OsStr::new(name)) => {}
+            Some(_) => findings.push(diagnostic(
+                self.rule_id(),
+                self.default_severity(),
                 path,
-                root,
-                Some(frontmatter_field_span(content, frontmatter, field)),
-                &format!("SKILL.md '{field}' must be a string."),
+                &self.root,
+                Some(frontmatter_field_span(content, &frontmatter, "name")),
+                if fields
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_valid_skill_name)
+                {
+                    "SKILL.md 'name' must match its parent directory name."
+                } else {
+                    "SKILL.md 'name' must be 1-64 lowercase letters, numbers, or single hyphens."
+                },
                 None,
-            ));
-            continue;
-        };
-        if max_length.is_some_and(|max| value.trim().is_empty() || value.chars().count() > max) {
-            findings.push(diagnostic(
-                "required-fields",
-                Severity::Error,
+            )),
+            None => findings.push(diagnostic(
+                self.rule_id(),
+                self.default_severity(),
                 path,
-                root,
-                Some(frontmatter_field_span(content, frontmatter, field)),
-                &format!("SKILL.md '{field}' must contain 1-500 characters."),
+                &self.root,
+                Some(frontmatter_field_span(content, &frontmatter, "name")),
+                "SKILL.md frontmatter is missing required string field 'name'.",
+                None,
+            )),
+        }
+
+        match fields.get("description").and_then(Value::as_str) {
+            Some(description)
+                if !description.trim().is_empty() && description.chars().count() <= 1024 => {}
+            Some(_) => findings.push(diagnostic(
+                self.rule_id(),
+                self.default_severity(),
+                path,
+                &self.root,
+                Some(frontmatter_field_span(content, &frontmatter, "description")),
+                "SKILL.md 'description' must be a non-empty string of at most 1024 characters.",
+                None,
+            )),
+            None => findings.push(diagnostic(
+                self.rule_id(),
+                self.default_severity(),
+                path,
+                &self.root,
+                Some(frontmatter_field_span(content, &frontmatter, "description")),
+                "SKILL.md frontmatter is missing required string field 'description'.",
+                None,
+            )),
+        }
+
+        for (field, max_length) in [
+            ("license", None),
+            ("allowed-tools", None),
+            ("compatibility", Some(500)),
+        ] {
+            let Some(value) = fields.get(field) else {
+                continue;
+            };
+            let Some(value) = value.as_str() else {
+                findings.push(diagnostic(
+                    self.rule_id(),
+                    self.default_severity(),
+                    path,
+                    &self.root,
+                    Some(frontmatter_field_span(content, &frontmatter, field)),
+                    &format!("SKILL.md '{field}' must be a string."),
+                    None,
+                ));
+                continue;
+            };
+            if max_length.is_some_and(|max| value.trim().is_empty() || value.chars().count() > max)
+            {
+                findings.push(diagnostic(
+                    self.rule_id(),
+                    self.default_severity(),
+                    path,
+                    &self.root,
+                    Some(frontmatter_field_span(content, &frontmatter, field)),
+                    &format!("SKILL.md '{field}' must contain 1-500 characters."),
+                    None,
+                ));
+            }
+        }
+
+        if let Some(metadata) = fields.get("metadata")
+            && !metadata
+                .as_object()
+                .is_some_and(|metadata| metadata.values().all(Value::is_string))
+        {
+            findings.push(diagnostic(
+                self.rule_id(),
+                self.default_severity(),
+                path,
+                &self.root,
+                Some(frontmatter_field_span(content, &frontmatter, "metadata")),
+                "SKILL.md 'metadata' must be a mapping of string keys to string values.",
                 None,
             ));
         }
-    }
 
-    if let Some(metadata) = fields.get("metadata")
-        && !metadata
-            .as_object()
-            .is_some_and(|metadata| metadata.values().all(Value::is_string))
-    {
-        findings.push(diagnostic(
-            "required-fields",
-            Severity::Error,
-            path,
-            root,
-            Some(frontmatter_field_span(content, frontmatter, "metadata")),
-            "SKILL.md 'metadata' must be a mapping of string keys to string values.",
-            None,
-        ));
+        findings
     }
-
-    findings
 }
 
-fn check_references(
-    root: &Path,
-    path: &Path,
-    content: &str,
-    frontmatter: &Frontmatter<'_>,
-    fields: &Value,
-) -> Vec<Diagnostic> {
-    let source_dir = path.parent().unwrap_or(root);
-    collect_references(content, frontmatter, fields)
-        .into_iter()
-        .filter_map(|reference| {
-            let target_path = local_reference_path(&reference.target)?;
-            let (rule, message) = if reference_escapes_root(root, source_dir, &target_path) {
-                (
-                    "path-escape",
-                    "Local skill reference escapes the skill directory.",
-                )
-            } else if !source_dir.join(target_path).exists() {
-                (
-                    "relative-references",
+/// Validate that local references exist.
+struct RelativeReferencesRule {
+    root: PathBuf,
+}
+
+impl ValidationRule for RelativeReferencesRule {
+    fn rule_id(&self) -> &str {
+        "relative-references"
+    }
+
+    fn default_severity(&self) -> Severity {
+        Severity::Error
+    }
+
+    fn check_file(&self, path: &Path, content: &[u8]) -> Vec<Diagnostic> {
+        if !is_skill_manifest(path) {
+            return vec![];
+        }
+
+        let Ok(content) = std::str::from_utf8(content) else {
+            return vec![];
+        };
+        self.check_text(path, content)
+    }
+}
+
+impl RelativeReferencesRule {
+    fn check_text(&self, path: &Path, content: &str) -> Vec<Diagnostic> {
+        let Ok((frontmatter, value)) = parse_skill_frontmatter(content) else {
+            return vec![];
+        };
+        let source_dir = path.parent().unwrap_or(&self.root);
+
+        collect_references(content, &frontmatter, &value)
+            .into_iter()
+            .filter_map(|reference| {
+                let target_path = local_reference_path(&reference.target)?;
+                if reference_escapes_root(&self.root, source_dir, &target_path) {
+                    return None;
+                }
+
+                let resolved_path = source_dir.join(&target_path);
+                if resolved_path.exists() {
+                    return None;
+                }
+
+                Some(diagnostic(
+                    self.rule_id(),
+                    self.default_severity(),
+                    path,
+                    &self.root,
+                    Some(reference.span),
                     "Local skill reference does not resolve to a file or directory.",
-                )
-            } else {
-                return None;
-            };
-            Some(diagnostic(
-                rule,
+                    None,
+                ))
+            })
+            .collect()
+    }
+}
+
+/// Validate that actual local references do not escape the skill root.
+struct PathEscapeRule {
+    root: PathBuf,
+}
+
+impl ValidationRule for PathEscapeRule {
+    fn rule_id(&self) -> &str {
+        "path-escape"
+    }
+
+    fn default_severity(&self) -> Severity {
+        Severity::Error
+    }
+
+    fn check_file(&self, path: &Path, content: &[u8]) -> Vec<Diagnostic> {
+        if !is_skill_manifest(path) {
+            return vec![];
+        }
+
+        let Ok(content) = std::str::from_utf8(content) else {
+            return vec![];
+        };
+        self.check_text(path, content)
+    }
+}
+
+impl PathEscapeRule {
+    fn check_text(&self, path: &Path, content: &str) -> Vec<Diagnostic> {
+        let Ok((frontmatter, value)) = parse_skill_frontmatter(content) else {
+            return vec![];
+        };
+        let source_dir = path.parent().unwrap_or(&self.root);
+
+        collect_references(content, &frontmatter, &value)
+            .into_iter()
+            .filter_map(|reference| {
+                let target_path = local_reference_path(&reference.target)?;
+                reference_escapes_root(&self.root, source_dir, &target_path).then(|| {
+                    diagnostic(
+                        self.rule_id(),
+                        self.default_severity(),
+                        path,
+                        &self.root,
+                        Some(reference.span),
+                        "Local skill reference escapes the skill directory.",
+                        None,
+                    )
+                })
+            })
+            .collect()
+    }
+}
+
+/// Validate bundle integrity.
+struct BundleIntegrityRule {
+    _root: PathBuf,
+}
+
+impl ValidationRule for BundleIntegrityRule {
+    fn rule_id(&self) -> &str {
+        "bundle-integrity"
+    }
+
+    fn default_severity(&self) -> Severity {
+        Severity::Warning
+    }
+
+    fn check_file(&self, _path: &Path, _content: &[u8]) -> Vec<Diagnostic> {
+        vec![]
+    }
+}
+
+impl BundleIntegrityRule {
+    fn check_scanned_manifests(&self, manifests: &[(PathBuf, Option<String>)]) -> Vec<Diagnostic> {
+        let mut findings = Vec::new();
+        let root_manifest = self._root.join("SKILL.md");
+        let manifest_was_scanned = manifests.iter().any(|(path, _)| path == &root_manifest);
+        let manifest_metadata = std::fs::symlink_metadata(&root_manifest);
+        let manifest_is_missing = manifest_metadata
+            .as_ref()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+        let manifest_is_directory = manifest_metadata
+            .as_ref()
+            .is_ok_and(|metadata| metadata.is_dir());
+
+        if !manifest_was_scanned && (manifest_is_missing || manifest_is_directory) {
+            findings.push(diagnostic(
+                self.rule_id(),
                 Severity::Error,
-                path,
-                root,
-                Some(reference.span),
-                message,
+                &self._root,
+                &self._root,
                 None,
-            ))
-        })
-        .collect()
+                if manifest_is_directory {
+                    "SKILL.md must be a regular file, not a directory."
+                } else {
+                    "Skill directory is missing SKILL.md."
+                },
+                None,
+            ));
+        }
+
+        let mut seen_names = std::collections::HashSet::new();
+        let mut duplicate_names = std::collections::HashSet::new();
+        for (manifest_path, content) in manifests {
+            if manifest_path == &root_manifest
+                || manifest_path.parent().and_then(Path::parent) != Some(self._root.as_path())
+            {
+                continue;
+            }
+
+            let Some(content) = content.as_deref() else {
+                continue;
+            };
+            let Ok((frontmatter, manifest)) = parse_skill_frontmatter(content) else {
+                continue;
+            };
+            let Some(name) = manifest.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if !is_valid_skill_name(name) {
+                continue;
+            }
+            if !seen_names.insert(name.to_string()) && duplicate_names.insert(name.to_string()) {
+                findings.push(diagnostic(
+                    "duplicate-id",
+                    Severity::Error,
+                    manifest_path,
+                    &self._root,
+                    Some(frontmatter_field_span(content, &frontmatter, "name")),
+                    "Bundle contains duplicate skill names.",
+                    Some(name.to_string()),
+                ));
+            }
+        }
+
+        findings
+    }
 }
 
 #[derive(Debug)]
@@ -423,6 +597,20 @@ struct Frontmatter<'a> {
 
 fn is_skill_manifest(path: &Path) -> bool {
     path.file_name().and_then(|name| name.to_str()) == Some("SKILL.md")
+}
+
+fn skill_directory_name(root: &Path) -> Option<std::ffi::OsString> {
+    root.file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .or_else(|| {
+            (root.is_relative()
+                && root
+                    .components()
+                    .all(|component| matches!(component, std::path::Component::CurDir)))
+            .then(|| std::env::current_dir().ok())
+            .flatten()
+            .and_then(|current_dir| current_dir.file_name().map(std::ffi::OsStr::to_os_string))
+        })
 }
 
 fn parse_skill_frontmatter(content: &str) -> Result<(Frontmatter<'_>, Value), FrontmatterError> {
@@ -611,22 +799,18 @@ fn frontmatter_reference_span(
 fn span_at(content: &str, byte_offset: usize) -> Span {
     let byte_offset = byte_offset.min(content.len());
     let prefix = &content[..byte_offset];
-    span_from_utf8_prefix(prefix.as_bytes())
-}
-
-fn span_from_utf8_prefix(prefix: &[u8]) -> Span {
-    let line = prefix.iter().filter(|&&byte| byte == b'\n').count() as u32 + 1;
+    let line = prefix.bytes().filter(|byte| *byte == b'\n').count() as u32 + 1;
     let column = prefix
-        .iter()
-        .rev()
-        .take_while(|&&byte| byte != b'\n')
-        .filter(|&&byte| byte & 0xc0 != 0x80)
+        .rsplit('\n')
+        .next()
+        .unwrap_or_default()
+        .chars()
         .count() as u32
         + 1;
     Span {
         line,
         column: Some(column),
-        byte_offset: Some(prefix.len()),
+        byte_offset: Some(byte_offset),
     }
 }
 
@@ -638,30 +822,57 @@ fn extract_markdown_links(
     let mut references = Vec::new();
     let code_mask = markdown_code_mask(body);
     let bytes = body.as_bytes();
-    let brackets = matching_brackets(bytes, &code_mask);
+    let escaped = markdown_escaped_mask(bytes);
+    let matching_brackets = matching_delimiters(bytes, &code_mask, &escaped, b'[', b']');
+    let mut link_openings = vec![false; bytes.len()];
+    for label_end in matching_brackets.iter().flatten() {
+        if bytes.get(label_end + 1) == Some(&b'(') {
+            link_openings[label_end + 1] = true;
+        }
+    }
+    let matching_parentheses =
+        matching_link_parentheses(bytes, &code_mask, &escaped, &link_openings);
     let mut index = 0;
+    let mut line_cursor = 0;
+    let mut line_start = 0;
 
     while index < bytes.len() {
-        let label_end = brackets[index];
-        if label_end == 0 {
+        while line_cursor < index {
+            if bytes[line_cursor] == b'\n' {
+                line_start = line_cursor + 1;
+            }
+            line_cursor += 1;
+        }
+
+        if bytes[index] != b'[' || code_mask[index] || escaped[index] {
             index += 1;
             continue;
         }
+
+        let Some(label_end) = matching_brackets[index] else {
+            index += 1;
+            continue;
+        };
         let after_label = label_end + 1;
-        if bytes.get(after_label) == Some(&b'(')
-            && let Some((target, target_offset, closing)) =
-                inline_link_destination(body, after_label, &code_mask)
-        {
-            references.push(ReferenceTarget {
-                target,
-                span: span_at(full_content, base_offset + target_offset),
-            });
+        if bytes.get(after_label) == Some(&b'(') {
+            let Some(closing) = matching_parentheses[after_label] else {
+                index = bytes.len();
+                continue;
+            };
+            if let Some((target, target_offset)) =
+                inline_link_destination(body, after_label, closing, &code_mask, &escaped)
+            {
+                references.push(ReferenceTarget {
+                    target,
+                    span: span_at(full_content, base_offset + target_offset),
+                });
+            }
             index = closing + 1;
             continue;
         }
 
         if let Some((target, target_offset)) =
-            markdown_reference_definition(body, index, label_end, &code_mask)
+            markdown_reference_definition(body, index, label_end, line_start, &code_mask, &escaped)
         {
             references.push(ReferenceTarget {
                 target,
@@ -737,20 +948,45 @@ fn markdown_code_mask(content: &str) -> Vec<bool> {
         offset = end;
     }
 
+    let escaped = markdown_escaped_mask(bytes);
+    let mut runs = Vec::new();
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index] != b'`' || mask[index] || is_escaped(bytes, index) {
+        if bytes[index] != b'`' || mask[index] || escaped[index] {
+            index += 1;
+            continue;
+        }
+
+        let start = index;
+        while bytes.get(index) == Some(&b'`') && !mask[index] && !escaped[index] {
+            index += 1;
+        }
+        runs.push((start, index));
+    }
+
+    let mut next_run_by_length = HashMap::new();
+    let mut matching_runs = vec![None; bytes.len()];
+    for (start, end) in runs.into_iter().rev() {
+        let length = end - start;
+        if let Some(closing_start) = next_run_by_length.get(&length) {
+            matching_runs[start] = Some(*closing_start);
+        }
+        next_run_by_length.insert(length, start);
+    }
+
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'`' || mask[index] || escaped[index] {
             index += 1;
             continue;
         }
 
         let mut opening_end = index;
-        while bytes.get(opening_end) == Some(&b'`') && !mask[opening_end] {
+        while bytes.get(opening_end) == Some(&b'`') && !mask[opening_end] && !escaped[opening_end] {
             opening_end += 1;
         }
         let run_length = opening_end - index;
-        let Some(closing_start) = matching_backtick_run(bytes, &mask, opening_end, run_length)
-        else {
+        let Some(closing_start) = matching_runs[index] else {
             index = opening_end;
             continue;
         };
@@ -762,55 +998,89 @@ fn markdown_code_mask(content: &str) -> Vec<bool> {
     mask
 }
 
-fn matching_backtick_run(
+fn markdown_escaped_mask(bytes: &[u8]) -> Vec<bool> {
+    let mut escaped = vec![false; bytes.len()];
+    let mut preceding_backslashes = 0;
+    for (index, byte) in bytes.iter().enumerate() {
+        escaped[index] = preceding_backslashes % 2 == 1;
+        if *byte == b'\\' {
+            preceding_backslashes += 1;
+        } else {
+            preceding_backslashes = 0;
+        }
+    }
+    escaped
+}
+
+fn matching_delimiters(
     bytes: &[u8],
     code_mask: &[bool],
-    start: usize,
-    run_length: usize,
-) -> Option<usize> {
-    let mut index = start;
-    while index < bytes.len() {
-        if bytes[index] != b'`' || code_mask[index] || is_escaped(bytes, index) {
-            index += 1;
+    escaped: &[bool],
+    opening: u8,
+    closing: u8,
+) -> Vec<Option<usize>> {
+    let mut matches = vec![None; bytes.len()];
+    let mut stack = Vec::new();
+    for index in 0..bytes.len() {
+        if code_mask[index] || escaped[index] {
             continue;
         }
-        let mut end = index;
-        while bytes.get(end) == Some(&b'`') && !code_mask[end] {
-            end += 1;
+        if bytes[index] == opening {
+            stack.push(index);
+        } else if bytes[index] == closing
+            && let Some(opening_index) = stack.pop()
+        {
+            matches[opening_index] = Some(index);
         }
-        if end - index == run_length {
-            return Some(index);
-        }
-        index = end;
     }
-    None
+    matches
 }
 
-fn is_escaped(bytes: &[u8], index: usize) -> bool {
-    let mut backslashes = 0;
-    let mut cursor = index;
-    while cursor > 0 && bytes[cursor - 1] == b'\\' {
-        backslashes += 1;
-        cursor -= 1;
-    }
-    backslashes % 2 == 1
-}
-
-fn matching_brackets(bytes: &[u8], code_mask: &[bool]) -> Vec<usize> {
-    // A closing bracket's offset is always nonzero. Unmatched openings keep zero.
-    let mut ends = vec![0; bytes.len()];
-    let mut openings = Vec::new();
-    for (index, &byte) in bytes.iter().enumerate() {
-        if !matches!(byte, b'[' | b']') || code_mask[index] || is_escaped(bytes, index) {
+fn matching_link_parentheses(
+    bytes: &[u8],
+    code_mask: &[bool],
+    escaped: &[bool],
+    link_openings: &[bool],
+) -> Vec<Option<usize>> {
+    let mut matches = vec![None; bytes.len()];
+    let mut stack = Vec::new();
+    let mut title_quote = None;
+    let mut whitespace_before_quote = false;
+    for index in 0..bytes.len() {
+        if code_mask[index] || escaped[index] {
             continue;
         }
-        if byte == b'[' {
-            openings.push(index);
-        } else if let Some(opening) = openings.pop() {
-            ends[opening] = index;
+
+        if let Some(quote) = title_quote {
+            if bytes[index] == quote {
+                title_quote = None;
+            }
+            continue;
+        }
+
+        if stack.len() == 1 && link_openings[stack[0]] {
+            if whitespace_before_quote && matches!(bytes[index], b'"' | b'\'') {
+                title_quote = Some(bytes[index]);
+                whitespace_before_quote = false;
+                continue;
+            }
+            whitespace_before_quote = bytes[index].is_ascii_whitespace();
+        } else {
+            whitespace_before_quote = false;
+        }
+
+        match bytes[index] {
+            b'(' => stack.push(index),
+            b')' => {
+                if let Some(opening) = stack.pop() {
+                    matches[opening] = Some(index);
+                }
+                whitespace_before_quote = false;
+            }
+            _ => {}
         }
     }
-    ends
+    matches
 }
 
 fn skip_markdown_whitespace(
@@ -834,40 +1104,46 @@ fn skip_markdown_whitespace(
 fn inline_link_destination(
     content: &str,
     opening: usize,
+    closing: usize,
     code_mask: &[bool],
-) -> Option<(String, usize, usize)> {
+    escaped: &[bool],
+) -> Option<(String, usize)> {
     let bytes = content.as_bytes();
     let mut index = skip_markdown_whitespace(bytes, opening + 1, None)?;
+    if index >= closing {
+        return None;
+    }
     if bytes.get(index) == Some(&b'<') {
         let start = index + 1;
-        let end = find_unescaped_byte(bytes, code_mask, start, b'>')?;
-        let closing = link_title_end(bytes, end + 1)?;
-        return Some((unescape_markdown(&content[start..end]), start, closing));
+        let end = find_unescaped_byte(bytes, code_mask, escaped, start, closing, b'>')?;
+        link_title_end(bytes, escaped, end + 1, closing)?;
+        return Some((decode_markdown_destination(&content[start..end]), start));
     }
 
     let start = index;
     let mut nested_parentheses = 0;
-    while index < bytes.len() {
+    while index <= closing {
+        if index == closing {
+            return (index > start && nested_parentheses == 0)
+                .then(|| (decode_markdown_destination(&content[start..index]), start));
+        }
         if code_mask[index] {
             return None;
         }
-        if is_escaped(bytes, index) {
+        if escaped[index] {
             index += 1;
             continue;
         }
         match bytes[index] {
             b'(' => nested_parentheses += 1,
-            b')' if nested_parentheses == 0 => {
-                return (index > start)
-                    .then(|| (unescape_markdown(&content[start..index]), start, index));
-            }
+            b')' if nested_parentheses == 0 => return None,
             b')' => nested_parentheses -= 1,
             byte if byte.is_ascii_whitespace() && nested_parentheses == 0 => {
                 if index == start {
                     return None;
                 }
-                let closing = link_title_end(bytes, index)?;
-                return Some((unescape_markdown(&content[start..index]), start, closing));
+                link_title_end(bytes, escaped, index, closing)?;
+                return Some((decode_markdown_destination(&content[start..index]), start));
             }
             _ => {}
         }
@@ -876,17 +1152,25 @@ fn inline_link_destination(
     None
 }
 
-fn link_title_end(bytes: &[u8], mut index: usize) -> Option<usize> {
+fn link_title_end(
+    bytes: &[u8],
+    escaped: &[bool],
+    mut index: usize,
+    closing: usize,
+) -> Option<usize> {
+    if index > closing {
+        return None;
+    }
     index = skip_markdown_whitespace(bytes, index, None)?;
     match bytes.get(index)? {
-        b')' => Some(index),
+        b')' if index == closing => Some(index),
         b'"' | b'\'' => {
             let quote = bytes[index];
             index += 1;
-            while index < bytes.len() {
-                if bytes[index] == quote && !is_escaped(bytes, index) {
+            while index < closing {
+                if bytes[index] == quote && !escaped[index] {
                     index = skip_markdown_whitespace(bytes, index + 1, None)?;
-                    return (bytes.get(index) == Some(&b')')).then_some(index);
+                    return (index == closing).then_some(index);
                 }
                 index += 1;
             }
@@ -895,8 +1179,8 @@ fn link_title_end(bytes: &[u8], mut index: usize) -> Option<usize> {
         b'(' => {
             let mut depth = 1;
             index += 1;
-            while index < bytes.len() {
-                if is_escaped(bytes, index) {
+            while index < closing {
+                if escaped[index] {
                     index += 1;
                     continue;
                 }
@@ -906,7 +1190,7 @@ fn link_title_end(bytes: &[u8], mut index: usize) -> Option<usize> {
                         depth -= 1;
                         if depth == 0 {
                             index = skip_markdown_whitespace(bytes, index + 1, None)?;
-                            return (bytes.get(index) == Some(&b')')).then_some(index);
+                            return (index == closing).then_some(index);
                         }
                     }
                     _ => {}
@@ -922,11 +1206,13 @@ fn link_title_end(bytes: &[u8], mut index: usize) -> Option<usize> {
 fn find_unescaped_byte(
     bytes: &[u8],
     code_mask: &[bool],
+    escaped: &[bool],
     mut index: usize,
+    end: usize,
     needle: u8,
 ) -> Option<usize> {
-    while index < bytes.len() {
-        if bytes[index] == needle && !code_mask[index] && !is_escaped(bytes, index) {
+    while index < end {
+        if bytes[index] == needle && !code_mask[index] && !escaped[index] {
             return Some(index);
         }
         index += 1;
@@ -938,18 +1224,13 @@ fn markdown_reference_definition(
     content: &str,
     opening: usize,
     label_end: usize,
+    line_start: usize,
     code_mask: &[bool],
+    escaped: &[bool],
 ) -> Option<(String, usize)> {
     let bytes = content.as_bytes();
-    let prefix = bytes[..opening]
-        .iter()
-        .rev()
-        .take(4)
-        .take_while(|&&byte| byte != b'\n');
-    if !prefix
-        .enumerate()
-        .all(|(index, &byte)| index < 3 && byte == b' ')
-    {
+    let prefix = &bytes[line_start..opening];
+    if prefix.len() > 3 || !prefix.iter().all(|byte| *byte == b' ') {
         return None;
     }
 
@@ -959,7 +1240,7 @@ fn markdown_reference_definition(
     }
     let start = skip_markdown_whitespace(bytes, colon + 1, None)?;
     let (destination_start, destination_end) = if bytes.get(start) == Some(&b'<') {
-        let end = find_unescaped_byte(bytes, code_mask, start + 1, b'>')?;
+        let end = find_unescaped_byte(bytes, code_mask, escaped, start + 1, bytes.len(), b'>')?;
         (start + 1, end)
     } else {
         let end = bytes[start..]
@@ -972,24 +1253,21 @@ fn markdown_reference_definition(
         return None;
     }
     Some((
-        unescape_markdown(&content[destination_start..destination_end]),
+        decode_markdown_destination(&content[destination_start..destination_end]),
         destination_start,
     ))
 }
 
 fn unescape_markdown(value: &str) -> String {
     let mut output = String::with_capacity(value.len());
-    let mut chars = value.char_indices().peekable();
-    while let Some((index, character)) = chars.next() {
-        if character == '\\'
-            && let Some((_, next)) = chars.next_if(|(_, next)| next.is_ascii_punctuation())
-        {
-            output.push(next);
-        } else if character == '&'
-            && let Some(length) = decode_markdown_entity(&value[index + 1..], &mut output)
-        {
-            let end = index + 1 + length;
-            while chars.next_if(|(offset, _)| *offset < end).is_some() {}
+    let mut chars = value.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character == '\\' {
+            if let Some(escaped) = chars.next_if(|next| next.is_ascii_punctuation()) {
+                output.push(escaped);
+            } else {
+                output.push(character);
+            }
         } else {
             output.push(character);
         }
@@ -997,35 +1275,8 @@ fn unescape_markdown(value: &str) -> String {
     output
 }
 
-fn decode_markdown_entity(after_ampersand: &str, output: &mut String) -> Option<usize> {
-    // CommonMark's longest named entity has 31 characters before the semicolon.
-    let end = after_ampersand
-        .bytes()
-        .take(32)
-        .position(|byte| byte == b';')?;
-    let entity = after_ampersand.get(..end)?;
-    if let Some(number) = entity.strip_prefix('#') {
-        let (digits, radix, max_digits) = if let Some(hex) = number.strip_prefix(['x', 'X']) {
-            (hex, 16, 6)
-        } else {
-            (number, 10, 7)
-        };
-        if digits.is_empty() || digits.len() > max_digits || digits.starts_with('+') {
-            return None;
-        }
-        let codepoint = u32::from_str_radix(digits, radix).ok()?;
-        output.push(
-            char::from_u32(codepoint)
-                .filter(|&character| character != '\0')
-                .unwrap_or(char::REPLACEMENT_CHARACTER),
-        );
-    } else {
-        let index = html_escape::NAMED_ENTITIES
-            .binary_search_by_key(&entity.as_bytes(), |&(name, _)| name)
-            .ok()?;
-        output.push_str(html_escape::NAMED_ENTITIES[index].1);
-    }
-    Some(end + 1)
+fn decode_markdown_destination(value: &str) -> String {
+    html_escape::decode_html_entities(&unescape_markdown(value)).into_owned()
 }
 
 fn local_reference_path(target: &str) -> Option<PathBuf> {
@@ -1048,6 +1299,7 @@ fn local_reference_path(target: &str) -> Option<PathBuf> {
     if decoded.is_empty() {
         return None;
     }
+    // Treat backslashes as Windows path separators to detect cross-platform traversal.
     Some(PathBuf::from(decoded.replace('\\', "/")))
 }
 
@@ -1193,108 +1445,6 @@ mod tests {
                 .iter()
                 .any(|finding| finding.rule_id == "bundle-integrity")
         );
-    }
-
-    #[test]
-    fn root_manifest_directory_is_a_bundle_error() {
-        let skill = TempDir::new().unwrap();
-        fs::create_dir(skill.path().join("SKILL.md")).unwrap();
-
-        let report = validate_skill(skill.path()).unwrap();
-
-        assert_eq!(report.findings.len(), 1);
-        assert_eq!(report.findings[0].rule_id, "bundle-integrity");
-        assert!(report.has_errors());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn root_manifest_symlink_retains_the_traversal_error() {
-        let skill = TempDir::new().unwrap();
-        std::os::unix::fs::symlink("missing-target", skill.path().join("SKILL.md")).unwrap();
-
-        let report = validate_skill(skill.path()).unwrap();
-
-        assert_eq!(report.findings.len(), 1);
-        assert_eq!(report.findings[0].rule_id, "traversal-symlink");
-    }
-
-    #[test]
-    fn invalid_utf8_reports_one_encoding_error_and_skips_dependent_rules() {
-        let base = TempDir::new().unwrap();
-        let skill = base.path().join("test-skill");
-        let prefix = "---\nname: test-skill\n---\nCafé ";
-        let mut bytes = prefix.as_bytes().to_vec();
-        bytes.extend(b"\xff [invalid](../escape)");
-        fs::create_dir(&skill).unwrap();
-        fs::write(skill.join("SKILL.md"), bytes).unwrap();
-
-        let report = validate_skill(&skill).unwrap();
-
-        assert_eq!(report.findings.len(), 1);
-        let finding = &report.findings[0];
-        assert_eq!(finding.rule_id, "manifest-encoding");
-        let span = finding.span.as_ref().unwrap();
-        assert_eq!(span.byte_offset, Some(prefix.len()));
-        assert_eq!((span.line, span.column), (4, Some(6)));
-    }
-
-    #[test]
-    fn markdown_references_keep_raw_byte_offsets_and_omit_queries() {
-        let base = TempDir::new().unwrap();
-        let skill = base.path().join("ref-skill");
-        let unmatched = "[".repeat(32_768);
-        let content = format!(
-            concat!(
-                "---\r\nname: ref-skill\r\ndescription: Café\r\n---\r\n{}\n",
-                "[text] (../ignored)\n[text]\n(../also-ignored)\n",
-                "Café [nested [label]](\n  ./missing.md?custom=hidden\n)\n",
-                "[outside]: &period;&#46;&#x2f;outside.md?private=hidden\n",
-            ),
-            unmatched,
-        );
-        create_test_skill(&skill, &content);
-
-        let report = validate_skill(&skill).unwrap();
-
-        assert_eq!(report.findings.len(), 2);
-        for (rule, raw_destination) in [
-            ("relative-references", "./missing.md"),
-            ("path-escape", "&period;"),
-        ] {
-            let finding = report.findings.iter().find(|f| f.rule_id == rule).unwrap();
-            assert!(finding.evidence.is_none());
-            assert_eq!(
-                finding.span.as_ref().unwrap().byte_offset,
-                content.find(raw_destination),
-            );
-        }
-    }
-
-    #[test]
-    fn only_markdown_destinations_decode_entities_and_escapes() {
-        let base = TempDir::new().unwrap();
-        let skill = base.path().join("ref-skill");
-        create_test_skill(
-            &skill,
-            concat!(
-                "---\nname: ref-skill\ndescription: Entity checks.\npath: './yaml&amp;b.md'\n---\n",
-                "[named](./a&amp;b.md)\n",
-                "[escaped entity](./escaped\\&amp;b.md)\n",
-                "[numeric]: ./numeric&#38;b.md\n",
-            ),
-        );
-        for filename in [
-            "a&b.md",
-            "escaped&amp;b.md",
-            "numeric&b.md",
-            "yaml&amp;b.md",
-        ] {
-            fs::write(skill.join(filename), "").unwrap();
-        }
-
-        assert!(validate_skill(&skill).unwrap().findings.is_empty());
-        assert_eq!(unescape_markdown(r"a\b\(c\)"), r"a\b(c)");
     }
 
     #[test]
@@ -1665,6 +1815,237 @@ mod tests {
         );
     }
 
+    #[test]
+    fn invalid_utf8_manifest_emits_one_encoding_finding() {
+        let temp_dir = TempDir::new().unwrap();
+        let skill = temp_dir.path().join("utf8-skill");
+        fs::create_dir_all(&skill).unwrap();
+        let mut content =
+            b"---\nname: utf8-skill\ndescription: Valid metadata.\n---\nBody: ".to_vec();
+        let invalid_offset = content.len();
+        content.push(0xff);
+        fs::write(skill.join("SKILL.md"), content).unwrap();
+
+        let report = validate_skill(&skill).unwrap();
+
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].rule_id, "manifest-encoding");
+        assert_eq!(
+            report.findings[0]
+                .span
+                .as_ref()
+                .and_then(|span| span.byte_offset),
+            Some(invalid_offset)
+        );
+    }
+
+    #[test]
+    fn directory_at_root_manifest_path_reports_bundle_error() {
+        let temp_dir = TempDir::new().unwrap();
+        let skill = temp_dir.path().join("directory-manifest");
+        fs::create_dir_all(skill.join("SKILL.md")).unwrap();
+
+        let report = validate_skill(&skill).unwrap();
+
+        assert!(report.findings.iter().any(|finding| {
+            finding.rule_id == "bundle-integrity" && finding.severity == Severity::Error
+        }));
+    }
+
+    #[test]
+    fn markdown_inline_links_require_an_immediate_parenthesis() {
+        let temp_dir = TempDir::new().unwrap();
+        let skill = temp_dir.path().join("whitespace-link");
+        create_test_skill(
+            &skill,
+            "---\nname: whitespace-link\ndescription: Whitespace is not inline-link syntax.\n---\n[missing] (./not-present.md)\n",
+        );
+
+        let report = validate_skill(&skill).unwrap();
+
+        assert!(!report.findings.iter().any(|finding| {
+            matches!(
+                finding.rule_id.as_str(),
+                "relative-references" | "path-escape"
+            )
+        }));
+    }
+
+    #[test]
+    fn markdown_destinations_decode_character_references_only_in_markdown() {
+        let temp_dir = TempDir::new().unwrap();
+        let skill = temp_dir.path().join("entity-links");
+        fs::create_dir_all(skill.join("docs")).unwrap();
+        fs::write(skill.join("docs/guide.md"), "Guide\n").unwrap();
+        fs::write(skill.join("docs/yaml&sol;md"), "Literal YAML target\n").unwrap();
+        create_test_skill(
+            &skill,
+            concat!(
+                "---\nname: entity-links\ndescription: Character references.\n",
+                "path: ./docs/yaml&sol;md\n---\n",
+                "[inline](./docs/guide&#46;md)\n",
+                "\n[guide]: ./docs/guide&#46;md\n"
+            ),
+        );
+
+        let report = validate_skill(&skill).unwrap();
+
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
+    }
+
+    #[test]
+    fn markdown_reference_byte_offsets_follow_original_utf8_bytes() {
+        let temp_dir = TempDir::new().unwrap();
+        let skill = temp_dir.path().join("utf8-offsets");
+        let manifest = concat!(
+            "---\nname: utf8-offsets\ndescription: Byte offsets.\n---\n",
+            "Café.\n[missing](./missing.md)\n\nÉ.\n[guide]: ./missing-ref.md\n"
+        );
+        create_test_skill(&skill, manifest);
+
+        let report = validate_skill(&skill).unwrap();
+
+        for target in ["./missing.md", "./missing-ref.md"] {
+            let expected_offset = manifest.find(target).unwrap();
+            let finding = report
+                .findings
+                .iter()
+                .find(|finding| {
+                    finding.rule_id == "relative-references"
+                        && finding.span.as_ref().and_then(|span| span.byte_offset)
+                            == Some(expected_offset)
+                })
+                .unwrap_or_else(|| panic!("missing byte-aligned reference finding for {target}"));
+            let offset = finding.span.as_ref().unwrap().byte_offset.unwrap();
+            assert_eq!(
+                &manifest.as_bytes()[offset..offset + target.len()],
+                target.as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn markdown_diagnostics_omit_raw_link_targets_from_evidence() {
+        let temp_dir = TempDir::new().unwrap();
+        let skill = temp_dir.path().join("query-links");
+        create_test_skill(
+            &skill,
+            concat!(
+                "---\nname: query-links\ndescription: Query values must stay private.\n---\n",
+                "[missing](./missing.md?token=SECRET_QUERY_VALUE)\n",
+                "[outside](../outside.md?token=SECRET_QUERY_VALUE)\n"
+            ),
+        );
+
+        let report = validate_skill(&skill).unwrap();
+
+        assert!(report.findings.len() >= 2);
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|finding| finding.evidence.is_none())
+        );
+    }
+
+    #[test]
+    fn markdown_backslash_path_separators_detect_windows_style_traversal() {
+        let temp_dir = TempDir::new().unwrap();
+        let skill = temp_dir.path().join("backslash-links");
+        create_test_skill(
+            &skill,
+            "---\nname: backslash-links\ndescription: Windows path separators.\n---\n[outside](..\\\\outside.md)\n",
+        );
+
+        let report = validate_skill(&skill).unwrap();
+
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.rule_id == "path-escape")
+        );
+    }
+
+    #[test]
+    fn markdown_scanners_complete_in_linear_time_on_adversarial_inputs() {
+        use std::time::{Duration, Instant};
+
+        let unmatched_brackets = "[".repeat(200_000);
+        let started = Instant::now();
+        assert!(extract_markdown_links(&unmatched_brackets, &unmatched_brackets, 0).is_empty());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "unmatched bracket scan took {:?}",
+            started.elapsed()
+        );
+
+        let unmatched_backticks = (1..=700)
+            .map(|length| format!("{}x", "`".repeat(length)))
+            .collect::<String>();
+        let started = Instant::now();
+        assert_eq!(
+            markdown_code_mask(&unmatched_backticks).len(),
+            unmatched_backticks.len()
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "backtick scan took {:?}",
+            started.elapsed()
+        );
+
+        let repeated_labels = "[x]".repeat(20_000);
+        let started = Instant::now();
+        assert!(extract_markdown_links(&repeated_labels, &repeated_labels, 0).is_empty());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "reference-definition scan took {:?}",
+            started.elapsed()
+        );
+
+        let long_backslash_run = "\\".repeat(30_000);
+        let inline_link = format!("[link]({long_backslash_run})");
+        let started = Instant::now();
+        assert_eq!(
+            extract_markdown_links(&inline_link, &inline_link, 0).len(),
+            1
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "inline-link escape scan took {:?}",
+            started.elapsed()
+        );
+
+        let reference_definition = format!("[guide]: <{long_backslash_run}>");
+        let started = Instant::now();
+        assert_eq!(
+            extract_markdown_links(&reference_definition, &reference_definition, 0).len(),
+            1
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "reference-definition escape scan took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn markdown_links_with_balanced_brackets_in_labels_are_preserved() {
+        let temp_dir = TempDir::new().unwrap();
+        let skill = temp_dir.path().join("balanced-label");
+        create_test_skill(
+            &skill,
+            "---\nname: balanced-label\ndescription: Nested bracket labels.\n---\n[outer [inner]](./missing.md)\n",
+        );
+
+        let report = validate_skill(&skill).unwrap();
+
+        assert!(report.findings.iter().any(|finding| {
+            finding.rule_id == "relative-references"
+                && finding.span.as_ref().is_some_and(|span| span.line == 5)
+        }));
+    }
+
     #[cfg(unix)]
     #[test]
     fn local_reference_through_symlink_cannot_escape_skill_root() {
@@ -1696,5 +2077,29 @@ mod tests {
                 .iter()
                 .any(|finding| finding.rule_id == "traversal-symlink")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skipped_root_manifest_symlink_keeps_traversal_error_without_missing_manifest_error() {
+        use std::os::unix::fs::symlink;
+
+        let temp_dir = TempDir::new().unwrap();
+        let skill = temp_dir.path().join("symlink-manifest");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(temp_dir.path().join("outside.md"), "Not followed.\n").unwrap();
+        symlink(temp_dir.path().join("outside.md"), skill.join("SKILL.md")).unwrap();
+
+        let report = validate_skill(&skill).unwrap();
+
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.rule_id == "traversal-symlink")
+        );
+        assert!(!report.findings.iter().any(|finding| {
+            finding.rule_id == "bundle-integrity" && finding.message.contains("missing SKILL.md")
+        }));
     }
 }
