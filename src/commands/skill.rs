@@ -1,4 +1,5 @@
 use crate::output::{self, HumanFormatter, LabelKind, OutputMode};
+use agentsync::diagnostics::{Diagnostic, DiagnosticReport, Severity};
 use agentsync::skills::catalog::EmbeddedSkillCatalog;
 use agentsync::skills::provider::{Provider, SkillsShProvider, resolve_catalog_install_source};
 use agentsync::skills::registry;
@@ -7,6 +8,7 @@ use agentsync::skills::suggest::{
     SuggestInstallProgressEvent, SuggestInstallProgressReporter, SuggestInstallStatus,
     SuggestResponse, SuggestionService,
 };
+use agentsync::skills::validation::{ValidationError, validate_skill};
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use dialoguer::{MultiSelect, theme::ColorfulTheme};
@@ -605,6 +607,8 @@ pub enum SkillCommand {
     Uninstall(SkillUninstallArgs),
     /// Suggest repo-aware skills without installing them
     Suggest(SkillSuggestArgs),
+    /// Validate a skill directory or installed skill ID without network access
+    Test(SkillTestArgs),
     /// List installed skills
     List {
         /// Output JSON instead of human-friendly
@@ -683,6 +687,58 @@ pub struct SkillSuggestArgs {
     #[arg(long, requires = "install")]
     pub all: bool,
 }
+
+/// Arguments for validating a skill offline.
+#[derive(Args, Debug)]
+pub struct SkillTestArgs {
+    /// Skill directory path or installed skill ID in .agents/skills
+    pub target: String,
+    /// Output the diagnostic report as JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// A validation result that must be reflected in the process exit status.
+#[derive(Debug)]
+pub struct SkillTestExitError {
+    code: i32,
+    message: &'static str,
+}
+
+impl SkillTestExitError {
+    fn findings() -> Self {
+        Self {
+            code: 1,
+            message: "skill validation found errors",
+        }
+    }
+
+    fn incomplete() -> Self {
+        Self {
+            code: 2,
+            message: "skill validation was incomplete",
+        }
+    }
+
+    fn operational() -> Self {
+        Self {
+            code: 2,
+            message: "skill could not be validated",
+        }
+    }
+
+    pub fn exit_code(&self) -> i32 {
+        self.code
+    }
+}
+
+impl std::fmt::Display for SkillTestExitError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.message)
+    }
+}
+
+impl std::error::Error for SkillTestExitError {}
 
 pub fn run_update(args: SkillUpdateArgs, project_root: PathBuf) -> Result<()> {
     let skill_id = args.skill_id.clone();
@@ -1049,6 +1105,7 @@ pub fn run_skill(cmd: SkillCommand, project_root: PathBuf) -> Result<()> {
         SkillCommand::Update(args) => run_update(args, project_root),
         SkillCommand::Uninstall(args) => run_uninstall(args, project_root),
         SkillCommand::Suggest(args) => run_suggest(args, project_root),
+        SkillCommand::Test(args) => run_skill_test(args, project_root),
         SkillCommand::List { json } => {
             let inventory = match skill_inventory(&project_root) {
                 Ok(inventory) => inventory,
@@ -1129,6 +1186,108 @@ pub fn run_skill(cmd: SkillCommand, project_root: PathBuf) -> Result<()> {
         }
         SkillCommand::Registry { command } => run_registry_command(command),
     }
+}
+
+fn run_skill_test(args: SkillTestArgs, project_root: PathBuf) -> Result<()> {
+    let skill_path = match resolve_skill_test_target(&args.target, &project_root) {
+        Ok(path) => path,
+        Err(_) => {
+            let report = skill_test_error_report(
+                Path::new(&args.target),
+                "invalid-target",
+                "Skill target must be a directory path or a valid installed skill ID.",
+            );
+            print_skill_test_report(&report, args.json, false)?;
+            return Err(SkillTestExitError::operational().into());
+        }
+    };
+
+    let report = match validate_skill(&skill_path) {
+        Ok(report) => report,
+        Err(error) => {
+            let (rule_id, message) = match error {
+                ValidationError::NotFound(_) => ("target-not-found", "Skill target was not found."),
+                ValidationError::NotADirectory(_) => {
+                    ("target-not-directory", "Skill target is not a directory.")
+                }
+                ValidationError::IoError(_) => {
+                    ("validation-io-error", "Skill target could not be read.")
+                }
+            };
+            let report = skill_test_error_report(&skill_path, rule_id, message);
+            print_skill_test_report(&report, args.json, false)?;
+            return Err(SkillTestExitError::operational().into());
+        }
+    };
+
+    let incomplete = report
+        .findings
+        .iter()
+        .any(|finding| finding.rule_id.starts_with("traversal-"));
+    print_skill_test_report(&report, args.json, incomplete)?;
+
+    if incomplete {
+        return Err(SkillTestExitError::incomplete().into());
+    }
+    if report.has_errors() {
+        return Err(SkillTestExitError::findings().into());
+    }
+
+    Ok(())
+}
+
+fn resolve_skill_test_target(target: &str, project_root: &Path) -> Result<PathBuf> {
+    let target_path = Path::new(target);
+    if target_path.is_absolute()
+        || target.contains('/')
+        || target.contains('\\')
+        || target_path.exists()
+    {
+        return Ok(target_path.to_path_buf());
+    }
+
+    validate_skill_id(target)?;
+    Ok(project_root.join(".agents/skills").join(target))
+}
+
+fn skill_test_error_report(path: &Path, rule_id: &str, message: &str) -> DiagnosticReport {
+    let source_path = path.to_string_lossy().into_owned();
+    let fingerprint = agentsync::diagnostics::fingerprint(rule_id, &source_path, &None);
+    DiagnosticReport::new(vec![Diagnostic {
+        rule_id: rule_id.into(),
+        target: None,
+        severity: Severity::Error,
+        source_path,
+        span: None,
+        message: message.into(),
+        evidence: None,
+        fingerprint,
+    }])
+}
+
+fn print_skill_test_report(report: &DiagnosticReport, json: bool, incomplete: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string(report)?);
+        return Ok(());
+    }
+
+    println!(
+        "Skill validation: {} error(s), {} warning(s), {} info finding(s)",
+        report.summary.error, report.summary.warning, report.summary.info
+    );
+    if incomplete {
+        println!("Scan incomplete; results may be partial.");
+    }
+    for finding in &report.findings {
+        println!(
+            "{} [{}] {}: {}",
+            finding.severity, finding.rule_id, finding.source_path, finding.message
+        );
+    }
+    if report.findings.is_empty() {
+        println!("No findings detected.");
+    }
+    Ok(())
 }
 
 fn run_registry_command(command: SkillRegistryCommand) -> Result<()> {

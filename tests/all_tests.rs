@@ -7,4 +7,6 @@ mod real_world_skills;
 mod security_repro;
 #[path = "contracts/test_skill_list_output.rs"]
 mod skill_list_output_contract;
+#[path = "contracts/test_skill_test_output.rs"]
+mod skill_test_output_contract;
 mod unit;
