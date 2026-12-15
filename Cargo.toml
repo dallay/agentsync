@@ -69,6 +69,7 @@ is-terminal = "0.4"
 
 # Temp directories for skill archive extraction
 tempfile = "3.15"
+html-escape = "0.2.13"
 urlencoding = "2.1"
 url = "2.5"
 ratatui = { version = "0.30.0", default-features = false, features = ["crossterm"] }

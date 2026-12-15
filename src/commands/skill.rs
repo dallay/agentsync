@@ -1279,9 +1279,17 @@ fn print_skill_test_report(report: &DiagnosticReport, json: bool, incomplete: bo
         println!("Scan incomplete; results may be partial.");
     }
     for finding in &report.findings {
+        let location = finding
+            .span
+            .as_ref()
+            .and_then(|span| span.column.map(|column| (span.line, column)))
+            .map_or_else(
+                || finding.source_path.clone(),
+                |(line, column)| format!("{}:{line}:{column}", finding.source_path),
+            );
         println!(
             "{} [{}] {}: {}",
-            finding.severity, finding.rule_id, finding.source_path, finding.message
+            finding.severity, finding.rule_id, location, finding.message
         );
     }
     if report.findings.is_empty() {

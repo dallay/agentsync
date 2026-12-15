@@ -204,6 +204,7 @@ fn skill_test_json_accepts_skill_id_and_passes_clean_skill() {
     );
 
     let output = Command::new(binary())
+        .current_dir(project.path())
         .args(["skill", "--project-root"])
         .arg(project.path())
         .args(["test", "example-skill", "--json"])
@@ -220,13 +221,68 @@ fn skill_test_json_accepts_skill_id_and_passes_clean_skill() {
 }
 
 #[test]
+fn skill_test_accepts_dot_from_inside_a_skill() {
+    let project = TempDir::new().unwrap();
+    let skill = project.path().join("example-skill");
+    write_skill(
+        &skill,
+        "---\nname: example-skill\ndescription: An example skill.\n---\n",
+    );
+
+    let output = Command::new(binary())
+        .current_dir(&skill)
+        .args(["skill", "test", ".", "--json"])
+        .output()
+        .expect("run agentsync skill test");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["findings"], serde_json::json!([]));
+}
+
+#[test]
+fn skill_test_human_output_includes_location_when_column_is_known() {
+    let project = TempDir::new().unwrap();
+    let skill = project.path().join("example-skill");
+    write_skill(
+        &skill,
+        "---\nname: wrong-name\ndescription: ''\n---\n[missing](./missing.md)\n",
+    );
+
+    let output = Command::new(binary())
+        .current_dir(&skill)
+        .args(["skill", "test", "."])
+        .output()
+        .expect("run agentsync skill test");
+
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let path = std::path::Path::new(".").join("SKILL.md");
+    assert!(stdout.contains(&format!("[required-fields] {}:2:1: ", path.display())));
+    assert!(stdout.contains(&format!("[relative-references] {}:5:11: ", path.display())));
+
+    std::fs::write(skill.join("SKILL.md"), "No frontmatter.").unwrap();
+    let output = Command::new(binary())
+        .current_dir(&skill)
+        .args(["skill", "test", "."])
+        .output()
+        .expect("run agentsync skill test");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains(&format!("[manifest-frontmatter] {}: ", path.display())));
+}
+
+#[test]
 fn skill_test_json_reports_validation_errors_and_uses_exit_code_one() {
     let project = TempDir::new().unwrap();
     let skill = project.path().join("skill-without-frontmatter");
     write_skill(&skill, "This is missing frontmatter.\n");
 
     let output = Command::new(binary())
-        .args(["skill", "test"])
+        .args(["--log-level", "error", "skill", "test"])
         .arg(&skill)
         .arg("--json")
         .output()
@@ -244,6 +300,7 @@ fn skill_test_json_reports_validation_errors_and_uses_exit_code_one() {
 fn skill_test_json_reports_missing_target_and_uses_exit_code_two() {
     let project = TempDir::new().unwrap();
     let output = Command::new(binary())
+        .current_dir(project.path())
         .args(["skill", "--project-root"])
         .arg(project.path())
         .args(["test", "missing-skill", "--json"])
@@ -262,10 +319,7 @@ fn skill_test_json_reports_missing_target_and_uses_exit_code_two() {
 fn skill_test_json_preserves_partial_findings_and_uses_exit_code_two() {
     let project = TempDir::new().unwrap();
     let skill = project.path().join("skill-with-link");
-    write_skill(
-        &skill,
-        "---\nname: skill-with-link\ndescription: Tests a partial traversal.\n---\n",
-    );
+    write_skill(&skill, "---\nname: skill-with-link\n---\n");
     std::os::unix::fs::symlink("missing-target", skill.join("linked-file")).unwrap();
 
     let output = Command::new(binary())
@@ -278,6 +332,13 @@ fn skill_test_json_preserves_partial_findings_and_uses_exit_code_two() {
     assert_eq!(output.status.code(), Some(2));
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_skill_test_report_contract(&value, "partial findings");
-    assert_eq!(value["findings"][0]["rule_id"], "traversal-symlink");
-    assert_eq!(value["summary"]["error"], 1);
+    let mut rules: Vec<_> = value["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|finding| finding["rule_id"].as_str().unwrap())
+        .collect();
+    rules.sort_unstable();
+    assert_eq!(rules, ["required-fields", "traversal-symlink"]);
+    assert_eq!(value["summary"]["error"], 2);
 }
