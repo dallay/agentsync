@@ -27,7 +27,7 @@ clap = { version = "4.5", features = ["derive", "env"] }
 # Config parsing
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
-jsonc-parser = { version = "0.33.1", features = ["cst", "serde"] }
+jsonc-parser = { version = "0.34.0", features = ["cst", "serde"] }
 toml = "1.0"
 toml_edit = "0.25.0"
 serde-saphyr = { version = "2", default-features = false, features = ["deserialize"] }
@@ -69,7 +69,7 @@ is-terminal = "0.4"
 
 # Temp directories for skill archive extraction
 tempfile = "3.15"
-html-escape = "0.2.13"
+html-escape = "0.3.0"
 urlencoding = "2.1"
 url = "2.5"
 ratatui = { version = "0.30.0", default-features = false, features = ["crossterm"] }
