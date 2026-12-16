@@ -546,14 +546,6 @@ pub fn redact_url(value: &str) -> String {
         "<redacted>".to_string()
     } else if let Some((_, host)) = authority.rsplit_once('@') {
         format!("<redacted>@{host}")
-    } else if authority.starts_with('[') {
-        authority.to_string()
-    } else if let Some((host, port)) = authority.rsplit_once(':') {
-        if is_sensitive_key(host) {
-            format!("<redacted>:{port}")
-        } else {
-            authority.to_string()
-        }
     } else {
         authority.to_string()
     };
@@ -1087,6 +1079,21 @@ mod tests {
         let redacted = redact_url(url);
         assert!(redacted.contains("//<redacted>@api.example.com"));
         assert!(!redacted.contains("password"));
+    }
+
+    #[test]
+    fn test_redact_url_preserves_sensitive_looking_host_names_in_hashes() {
+        let first = "https://auth-a.example.invalid:443/mcp";
+        let second = "https://auth-b.example.invalid:443/mcp";
+
+        assert_eq!(
+            redact_url(first),
+            "https://auth-a.example.invalid:443/<redacted>"
+        );
+        assert_ne!(
+            redact_args_for_hash(&[first.to_string()]),
+            redact_args_for_hash(&[second.to_string()])
+        );
     }
 
     #[test]
