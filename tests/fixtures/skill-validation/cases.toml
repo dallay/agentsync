@@ -1,0 +1,277 @@
+[[cases]]
+name = "valid-without-version"
+manifest = """
+---
+name: valid-without-version
+description: A valid skill without a version.
+---
+Skill content.
+"""
+expected_exit_code = 0
+expected_errors = 0
+expected_warnings = 0
+expected_rules = []
+
+[[cases]]
+name = "valid-with-version"
+manifest = """
+---
+name: valid-with-version
+version: 1.2.3
+description: A valid skill with a version.
+---
+Skill content.
+"""
+expected_exit_code = 0
+expected_errors = 0
+expected_warnings = 0
+expected_rules = []
+
+[[cases]]
+name = "missing-frontmatter"
+manifest = "Skill content without frontmatter.\n"
+expected_exit_code = 1
+expected_errors = 1
+expected_warnings = 0
+expected_rules = ["manifest-frontmatter"]
+
+[[cases]]
+name = "missing-name"
+manifest = """
+---
+description: Missing the required name field.
+---
+Skill content.
+"""
+expected_exit_code = 1
+expected_errors = 1
+expected_warnings = 0
+expected_rules = ["required-fields"]
+
+[[cases]]
+name = "missing-relative-reference"
+manifest = """
+---
+name: missing-relative-reference
+description: References a file that does not exist.
+reference: ./docs/missing.md
+---
+Skill content.
+"""
+expected_exit_code = 1
+expected_errors = 1
+expected_warnings = 0
+expected_rules = ["relative-references"]
+
+[[cases]]
+name = "malformed-yaml"
+manifest = """
+---
+name: [unterminated
+description: Invalid YAML.
+---
+Skill content.
+"""
+expected_exit_code = 1
+expected_errors = 1
+expected_warnings = 0
+expected_rules = ["manifest-frontmatter"]
+
+[[cases]]
+name = "missing-description"
+manifest = """
+---
+name: missing-description
+---
+Skill content.
+"""
+expected_exit_code = 1
+expected_errors = 1
+expected_warnings = 0
+expected_rules = ["required-fields"]
+
+[[cases]]
+name = "invalid-name"
+manifest = """
+---
+name: Bad--Name
+description: The name violates the skill naming rules.
+---
+Skill content.
+"""
+expected_exit_code = 1
+expected_errors = 1
+expected_warnings = 0
+expected_rules = ["required-fields"]
+
+[[cases]]
+name = "directory-name-mismatch"
+manifest = """
+---
+name: another-skill
+description: The skill name does not match the directory.
+---
+Skill content.
+"""
+expected_exit_code = 1
+expected_errors = 1
+expected_warnings = 0
+expected_rules = ["required-fields"]
+
+[[cases]]
+name = "absolute-markdown-path"
+manifest = """
+---
+name: absolute-markdown-path
+description: Links to an absolute path.
+---
+See [outside](/etc/passwd).
+"""
+expected_exit_code = 1
+expected_errors = 1
+expected_warnings = 0
+expected_rules = ["path-escape"]
+
+[[cases]]
+name = "file-uri-path"
+manifest = """
+---
+name: file-uri-path
+description: Links through a local file URI.
+---
+See [outside](file:///etc/passwd).
+"""
+expected_exit_code = 1
+expected_errors = 1
+expected_warnings = 0
+expected_rules = ["path-escape"]
+
+[[cases]]
+name = "windows-absolute-path"
+manifest = """
+---
+name: windows-absolute-path
+description: Links through an absolute Windows path.
+---
+See [outside](C:/Windows/win.ini).
+"""
+expected_exit_code = 1
+expected_errors = 1
+expected_warnings = 0
+expected_rules = ["path-escape"]
+
+[[cases]]
+name = "multiline-inline-path-traversal"
+manifest = """
+---
+name: multiline-inline-path-traversal
+description: Uses a link split across lines.
+---
+See [outside
+](
+  ../outside.md
+  "title ("
+).
+"""
+expected_exit_code = 1
+expected_errors = 1
+expected_warnings = 0
+expected_rules = ["path-escape"]
+
+[[cases]]
+name = "multiline-reference-path-traversal"
+manifest = """
+---
+name: multiline-reference-path-traversal
+description: Uses a reference definition split across lines.
+---
+See [outside][target].
+
+[target]:
+  ../outside.md
+"""
+expected_exit_code = 1
+expected_errors = 1
+expected_warnings = 0
+expected_rules = ["path-escape"]
+
+[[cases]]
+name = "valid-markdown-reference"
+manifest = """
+---
+name: valid-markdown-reference
+description: Links to an existing local file.
+---
+See [the guide][guide].
+
+[guide]: ./docs/guide.md "Guide"
+"""
+files = [{ path = "docs/guide.md", content = "Guide content.\n" }]
+expected_exit_code = 0
+expected_errors = 0
+expected_warnings = 0
+expected_rules = []
+
+[[cases]]
+name = "missing-markdown-reference"
+manifest = """
+---
+name: missing-markdown-reference
+description: Links to a file that is not present.
+---
+See [the guide](./docs/missing.md).
+"""
+expected_exit_code = 1
+expected_errors = 1
+expected_warnings = 0
+expected_rules = ["relative-references"]
+
+[[cases]]
+name = "markdown-path-traversal"
+manifest = """
+---
+name: markdown-path-traversal
+description: Links outside the skill directory.
+---
+See [outside](../outside.md).
+"""
+expected_exit_code = 1
+expected_errors = 1
+expected_warnings = 0
+expected_rules = ["path-escape"]
+
+[[cases]]
+name = "traversal-text-is-not-a-reference"
+manifest = """
+---
+name: traversal-text-is-not-a-reference
+description: The text ../outside.md is not a link.
+---
+The literal text `../outside.md` is only an example.
+"""
+expected_exit_code = 0
+expected_errors = 0
+expected_warnings = 0
+expected_rules = []
+
+[[cases]]
+name = "path-traversal"
+manifest = """
+---
+name: path-traversal
+description: Contains a path traversal pattern.
+path: ../outside.md
+---
+Skill content.
+"""
+expected_exit_code = 1
+expected_errors = 1
+expected_warnings = 0
+expected_rules = ["path-escape"]
+
+[[cases]]
+name = "missing-skill-manifest"
+expected_exit_code = 1
+expected_errors = 1
+expected_warnings = 0
+expected_rules = ["bundle-integrity"]

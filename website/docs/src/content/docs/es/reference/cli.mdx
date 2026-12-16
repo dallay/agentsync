@@ -282,6 +282,24 @@ agentsync skill list --json
 
 `--json` escribe en stdout un objeto JSON estable con `schema_version: 1`, `skills` y `diagnostics`. Cada skill informa `id`, `path`, `source_kind` (`direct`, `plugin`, `manual/untracked` o `unknown`), `version` y `provenance` anulables, y `state` (`installed`, `missing`, `missing_manifest`, `malformed`, `duplicate_id` o `broken_symlink`). Los diagnósticos se separan de las entradas del inventario. Una skill individual mal formada o ausente no hace fallar el comando. Si `registry.json` existe, pero no se puede leer o no es válido, el comando devuelve código `1`; con `--json`, stdout contiene la misma estructura de nivel superior e incluye un diagnóstico `registry_invalid` redactado, mientras que los detalles del error se escriben en stderr. Los errores de lectura del sistema de archivos usan el diagnóstico distinto `inventory_unreadable` y también devuelven código `1`. Si no existe el registro, la situación se puede recuperar y los directorios de skills sin registrar aparecen como `manual/untracked`. Si el directorio de skills no existe o está vacío, el comando devuelve código `0` y una lista vacía. Las advertencias legibles por personas se escriben en stderr. Los IDs de manifiesto duplicados reciben el estado `duplicate_id` y un diagnóstico; los symlinks rotos reciben `broken_symlink`; los directorios sin `SKILL.md` reciben `missing_manifest`.
 
+#### `test`
+
+Valida una skill local o un ID instalado sin acceder a la red ni modificar archivos.
+
+```bash
+agentsync skill test <PATH|ID> [--json]
+```
+
+- `--json`: escribe un informe de diagnósticos con `schema_version: 1`.
+- Código `0`: no hay errores de validación (puede haber advertencias).
+- Código `1`: la validación terminó y encontró errores.
+- Código `2`: no se pudo validar el destino o el recorrido acotado quedó incompleto.
+
+Comprueba el frontmatter YAML, los campos requeridos `name` y `description`, los enlaces Markdown
+locales y los escapes de ruta. El escaneo tiene límites y no sigue symlinks. La guía de
+<BaseLink href="/guides/skills/">skills</BaseLink> describe los requisitos de metadatos y las reglas
+de referencias.
+
 #### `registry`
 
 Valida y actualiza el registro curado por los mantenedores.
