@@ -5,7 +5,7 @@ description: "Defines the contract for secret references, redaction, and reprodu
 
 # ADR-002: Secret Reference, Redaction, and Reproducibility Contract
 
-**Status:** Accepted — maintainer ratification received 2026-12-14; independent security sign-off completed 2026-12-16.  
+**Status:** Accepted — maintainer ratification received 2026-12-14; independent security sign-off pending.<br />
 **Date:** 2026-11-23  
 **Issue:** #702  
 **Epic:** #686  
@@ -150,10 +150,10 @@ The following implementation and regression coverage were checked on 2026-12-16:
   this change does not add secret-manager integration or alter provider configuration semantics.
 - Canary coverage includes inspect JSON/stdout/stderr, import JSON and `Debug`, generic plaintext
   warnings, redacted `McpServerConfig::Debug`, configuration/MCP lock hashing, profile replacement
-  errors, logging, audit output, and plugin snapshot aggregation. An independent security review
-  completed on 2026-12-16 against the current implementation and regression tests; no unresolved
-  policy findings remain. The maintainer explicitly accepted deterministic SHA-256 content
-  fingerprints for plugin trees and all regular files under `.agents/skills`, including locally
+  errors, logging, audit output, and plugin snapshot aggregation. Implementation and regression
+  evidence were gathered on 2026-12-16, but no independent reviewer, review record, or reviewed
+  commit is recorded; independent sign-off remains pending. The maintainer explicitly accepted
+  deterministic SHA-256 content fingerprints for plugin trees and all regular files under `.agents/skills`, including locally
   authored skills. These hashes are integrity metadata, not redaction, and may support offline
   guesses; users must not store secrets in plugin or skill files. The reviewed implementation also
   uses a redacted URL identity in environment locks and streams plugin hashing with globally bounded
@@ -211,8 +211,9 @@ this policy. That protection and its regression coverage remain pending.
 ### Required Test Coverage and Review Evidence
 
 The following are acceptance criteria for coverage and review. The evidence above covers the listed
-cases for the current implementation where tests exist; the independent review completed on
-2026-12-16 confirmed the controls and accepted residual risks described in this ADR.
+cases for the current implementation where tests exist; this evidence does not establish an
+independent review. Sign-off remains pending until a reviewer, review record, and reviewed commit
+are documented.
 
 **Secret Canaries:**
 - Use distinct, non-functional test values: `TEST_SECRET_CANARY_12345`
@@ -252,8 +253,9 @@ corresponding protections can be considered verified.
 
 ## Consequences
 
-This ADR records the ratified policy and completed independent security sign-off. The historical
-PR-base gaps above are not all current: identifier redaction,
+This ADR records the maintainer-ratified policy; independent security sign-off remains pending
+because no verifiable review record or reviewed commit is available. The historical PR-base gaps
+above are not all current: identifier redaction,
 import/debug redaction, profile reference preservation, secret-safe configuration/MCP lock hashing,
 and the non-serializable resolved-value wrapper are implemented and covered by tests. Plugin source
 trees and all regular files under `.agents/skills` (including locally authored skills) have
@@ -263,8 +265,8 @@ non-sensitive query values, and reference identity while omitting paths, fragmen
 sensitive query values, so path-only changes do not produce drift. Symlinked content is excluded, and
 the path-based checks are not race-proof against concurrent local replacement. Generated MCP files
 can still contain authored plaintext values and must be treated as sensitive; read-only flows do not
-resolve references. Independent security sign-off completed on 2026-12-16; the residual risks above
-are accepted and documented.
+resolve references. The residual risks are documented and maintainer-accepted; independent security
+sign-off remains pending.
 
 ### Positive
 - Provides consistent rules intended to prevent secrets leaking through output channels
@@ -284,16 +286,17 @@ are accepted and documented.
 
 ## Ratification and Follow-ups
 
-**Ratification:** policy approved by the maintainer on 2026-12-14; independent security sign-off
-completed on 2026-12-16 against the current implementation and regression evidence. The review
-covered the reference syntax, channel-specific redaction, profile merge restrictions, lock hashing,
-and the reference-only processing boundary. The accepted residual risks are documented above.
+**Ratification:** policy approved by the maintainer on 2026-12-14; independent security sign-off is
+pending. No reviewer identity, review record, or reviewed commit has been recorded. The accepted
+residual risks are documented above, but must be verified by an independent review before the
+security prerequisite of #702 is complete.
 
 Before closing #702, maintainers should:
 
 - [x] Review and ratify the policy, including compatibility for legacy `$ENV_NAME` references.
-- [x] Complete the formal security review required by #702, checking the listed output channels and
-  threat examples against the implementation; independent sign-off completed on 2026-12-16.
+- [ ] Complete the formal security review required by #702, checking the listed output channels and
+  threat examples against the implementation; record the reviewer, date, and reviewed commit before
+  marking independent sign-off complete.
 - [x] Confirm the shared-interface decision: #688 and #689 are closed; #690 and #691 remain open.
   The URL identity and content-hash policies that blocked ADR-002 are resolved; the broader #691
   environment-lock scope remains open.

@@ -911,7 +911,13 @@ fn skill_inventory(
             Some(registry::read_registry(&registry_path).map_err(SkillInventoryError::Registry)?)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(SkillInventoryError::Registry(error.into())),
+        Err(error) => {
+            let error = anyhow::Error::new(error).context(format!(
+                "failed to inspect registry metadata {}",
+                registry_path.display()
+            ));
+            return Err(SkillInventoryError::Registry(error));
+        }
     };
     let entries = registry_data.as_ref().and_then(|reg| reg.skills.as_ref());
     let mut found = std::collections::BTreeMap::<String, InventorySkill>::new();
@@ -1281,9 +1287,18 @@ fn print_skill_test_report(report: &DiagnosticReport, json: bool, incomplete: bo
         println!("Scan incomplete; results may be partial.");
     }
     for finding in &report.findings {
+        let location = match &finding.span {
+            Some(span) => match span.column {
+                Some(column) => {
+                    format!("{}:{}:{column}", finding.source_path, span.line)
+                }
+                None => format!("{}:{}", finding.source_path, span.line),
+            },
+            None => finding.source_path.clone(),
+        };
         println!(
             "{} [{}] {}: {}",
-            finding.severity, finding.rule_id, finding.source_path, finding.message
+            finding.severity, finding.rule_id, location, finding.message
         );
     }
     if report.findings.is_empty() {

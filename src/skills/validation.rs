@@ -32,10 +32,7 @@ pub fn validate_skill(skill_path: &Path) -> Result<DiagnosticReport, ValidationE
         Box::new(RequiredFieldsRule {
             root: skill_path.to_path_buf(),
         }),
-        Box::new(RelativeReferencesRule {
-            root: skill_path.to_path_buf(),
-        }),
-        Box::new(PathEscapeRule {
+        Box::new(ReferenceRules {
             root: skill_path.to_path_buf(),
         }),
     ];
@@ -171,8 +168,21 @@ impl ValidationRule for ManifestFrontmatterRule {
             return vec![];
         }
 
-        let content = String::from_utf8_lossy(content);
-        let Err(error) = parse_skill_frontmatter(&content) else {
+        let content = match std::str::from_utf8(content) {
+            Ok(content) => content,
+            Err(_) => {
+                return vec![diagnostic(
+                    self.rule_id(),
+                    self.default_severity(),
+                    path,
+                    &self.root,
+                    None,
+                    "SKILL.md is not valid UTF-8.",
+                    None,
+                )];
+            }
+        };
+        let Err(error) = parse_skill_frontmatter(content) else {
             return vec![];
         };
         let (span, message) = match error {
@@ -224,8 +234,10 @@ impl ValidationRule for RequiredFieldsRule {
             return vec![];
         }
 
-        let content = String::from_utf8_lossy(content);
-        let Ok((frontmatter, value)) = parse_skill_frontmatter(&content) else {
+        let Ok(content) = std::str::from_utf8(content) else {
+            return vec![];
+        };
+        let Ok((frontmatter, value)) = parse_skill_frontmatter(content) else {
             return vec![];
         };
         let Some(fields) = value.as_object() else {
@@ -236,15 +248,21 @@ impl ValidationRule for RequiredFieldsRule {
         let directory_name = path
             .parent()
             .and_then(Path::file_name)
-            .and_then(|name| name.to_str());
+            .and_then(|name| name.to_str().map(str::to_string))
+            .or_else(|| {
+                self.root
+                    .canonicalize()
+                    .ok()
+                    .and_then(|root| root.file_name()?.to_str().map(str::to_string))
+            });
         match fields.get("name").and_then(Value::as_str) {
-            Some(name) if is_valid_skill_name(name) && directory_name == Some(name) => {}
+            Some(name) if is_valid_skill_name(name) && directory_name.as_deref() == Some(name) => {}
             Some(_) => findings.push(diagnostic(
                 self.rule_id(),
                 self.default_severity(),
                 path,
                 &self.root,
-                Some(frontmatter_field_span(&content, &frontmatter, "name")),
+                Some(frontmatter_field_span(content, &frontmatter, "name")),
                 if fields
                     .get("name")
                     .and_then(Value::as_str)
@@ -261,7 +279,7 @@ impl ValidationRule for RequiredFieldsRule {
                 self.default_severity(),
                 path,
                 &self.root,
-                Some(frontmatter_field_span(&content, &frontmatter, "name")),
+                Some(frontmatter_field_span(content, &frontmatter, "name")),
                 "SKILL.md frontmatter is missing required string field 'name'.",
                 None,
             )),
@@ -275,11 +293,7 @@ impl ValidationRule for RequiredFieldsRule {
                 self.default_severity(),
                 path,
                 &self.root,
-                Some(frontmatter_field_span(
-                    &content,
-                    &frontmatter,
-                    "description",
-                )),
+                Some(frontmatter_field_span(content, &frontmatter, "description")),
                 "SKILL.md 'description' must be a non-empty string of at most 1024 characters.",
                 None,
             )),
@@ -288,11 +302,7 @@ impl ValidationRule for RequiredFieldsRule {
                 self.default_severity(),
                 path,
                 &self.root,
-                Some(frontmatter_field_span(
-                    &content,
-                    &frontmatter,
-                    "description",
-                )),
+                Some(frontmatter_field_span(content, &frontmatter, "description")),
                 "SKILL.md frontmatter is missing required string field 'description'.",
                 None,
             )),
@@ -312,7 +322,7 @@ impl ValidationRule for RequiredFieldsRule {
                     self.default_severity(),
                     path,
                     &self.root,
-                    Some(frontmatter_field_span(&content, &frontmatter, field)),
+                    Some(frontmatter_field_span(content, &frontmatter, field)),
                     &format!("SKILL.md '{field}' must be a string."),
                     None,
                 ));
@@ -325,7 +335,7 @@ impl ValidationRule for RequiredFieldsRule {
                     self.default_severity(),
                     path,
                     &self.root,
-                    Some(frontmatter_field_span(&content, &frontmatter, field)),
+                    Some(frontmatter_field_span(content, &frontmatter, field)),
                     &format!("SKILL.md '{field}' must contain 1-500 characters."),
                     None,
                 ));
@@ -342,7 +352,7 @@ impl ValidationRule for RequiredFieldsRule {
                 self.default_severity(),
                 path,
                 &self.root,
-                Some(frontmatter_field_span(&content, &frontmatter, "metadata")),
+                Some(frontmatter_field_span(content, &frontmatter, "metadata")),
                 "SKILL.md 'metadata' must be a mapping of string keys to string values.",
                 None,
             ));
@@ -352,12 +362,12 @@ impl ValidationRule for RequiredFieldsRule {
     }
 }
 
-/// Validate that local references exist.
-struct RelativeReferencesRule {
+/// Validate local references and ensure they stay within the skill root.
+struct ReferenceRules {
     root: PathBuf,
 }
 
-impl ValidationRule for RelativeReferencesRule {
+impl ValidationRule for ReferenceRules {
     fn rule_id(&self) -> &str {
         "relative-references"
     }
@@ -371,77 +381,40 @@ impl ValidationRule for RelativeReferencesRule {
             return vec![];
         }
 
-        let content = String::from_utf8_lossy(content);
-        let Ok((frontmatter, value)) = parse_skill_frontmatter(&content) else {
+        let Ok(content) = std::str::from_utf8(content) else {
+            return vec![];
+        };
+        let Ok((frontmatter, value)) = parse_skill_frontmatter(content) else {
             return vec![];
         };
         let source_dir = path.parent().unwrap_or(&self.root);
 
-        collect_references(&content, &frontmatter, &value)
+        collect_references(content, &frontmatter, &value)
             .into_iter()
             .filter_map(|reference| {
                 let target_path = local_reference_path(&reference.target)?;
                 if reference_escapes_root(&self.root, source_dir, &target_path) {
-                    return None;
+                    return Some(diagnostic(
+                        "path-escape",
+                        self.default_severity(),
+                        path,
+                        &self.root,
+                        Some(reference.span),
+                        "Local skill reference escapes the skill directory.",
+                        None,
+                    ));
                 }
 
                 let resolved_path = source_dir.join(&target_path);
-                if resolved_path.exists() {
-                    return None;
-                }
-
-                Some(diagnostic(
-                    self.rule_id(),
-                    self.default_severity(),
-                    path,
-                    &self.root,
-                    Some(reference.span),
-                    "Local skill reference does not resolve to a file or directory.",
-                    Some(reference.target),
-                ))
-            })
-            .collect()
-    }
-}
-
-/// Validate that actual local references do not escape the skill root.
-struct PathEscapeRule {
-    root: PathBuf,
-}
-
-impl ValidationRule for PathEscapeRule {
-    fn rule_id(&self) -> &str {
-        "path-escape"
-    }
-
-    fn default_severity(&self) -> Severity {
-        Severity::Error
-    }
-
-    fn check_file(&self, path: &Path, content: &[u8]) -> Vec<Diagnostic> {
-        if !is_skill_manifest(path) {
-            return vec![];
-        }
-
-        let content = String::from_utf8_lossy(content);
-        let Ok((frontmatter, value)) = parse_skill_frontmatter(&content) else {
-            return vec![];
-        };
-        let source_dir = path.parent().unwrap_or(&self.root);
-
-        collect_references(&content, &frontmatter, &value)
-            .into_iter()
-            .filter_map(|reference| {
-                let target_path = local_reference_path(&reference.target)?;
-                reference_escapes_root(&self.root, source_dir, &target_path).then(|| {
+                (!resolved_path.exists()).then(|| {
                     diagnostic(
                         self.rule_id(),
                         self.default_severity(),
                         path,
                         &self.root,
                         Some(reference.span),
-                        "Local skill reference escapes the skill directory.",
-                        Some(reference.target),
+                        "Local skill reference does not resolve to a file or directory.",
+                        None,
                     )
                 })
             })
@@ -669,13 +642,45 @@ struct ReferenceTarget {
     span: Span,
 }
 
+struct LineIndex {
+    line_starts: Vec<usize>,
+}
+
+impl LineIndex {
+    fn new(content: &str) -> Self {
+        let mut line_starts = vec![0];
+        line_starts.extend(content.match_indices('\n').map(|(offset, _)| offset + 1));
+        Self { line_starts }
+    }
+
+    fn span_at(&self, content: &str, byte_offset: usize) -> Span {
+        let byte_offset = byte_offset.min(content.len());
+        let line_index = self
+            .line_starts
+            .partition_point(|line_start| *line_start <= byte_offset)
+            .saturating_sub(1);
+        let line_start = self.line_starts[line_index];
+        Span {
+            line: line_index as u32 + 1,
+            column: Some(content[line_start..byte_offset].chars().count() as u32 + 1),
+            byte_offset: Some(byte_offset),
+        }
+    }
+}
+
 fn collect_references(
     content: &str,
     frontmatter: &Frontmatter<'_>,
     manifest: &Value,
 ) -> Vec<ReferenceTarget> {
-    let mut references = extract_markdown_links(content, frontmatter.body, frontmatter.body_offset);
-    collect_frontmatter_references(content, frontmatter, manifest, &mut references);
+    let line_index = LineIndex::new(content);
+    let mut references = extract_markdown_links(
+        content,
+        frontmatter.body,
+        frontmatter.body_offset,
+        &line_index,
+    );
+    collect_frontmatter_references(content, frontmatter, manifest, &line_index, &mut references);
     references
 }
 
@@ -683,12 +688,13 @@ fn collect_frontmatter_references(
     content: &str,
     frontmatter: &Frontmatter<'_>,
     value: &Value,
+    line_index: &LineIndex,
     references: &mut Vec<ReferenceTarget>,
 ) {
     if let Some(fields) = value.as_object() {
         for (key, value) in fields {
             if matches!(key.as_str(), "reference" | "file" | "path") {
-                collect_reference_values(content, frontmatter, key, value, references);
+                collect_reference_values(content, frontmatter, key, value, line_index, references);
             }
         }
     }
@@ -699,13 +705,14 @@ fn collect_reference_values(
     frontmatter: &Frontmatter<'_>,
     key: &str,
     value: &Value,
+    line_index: &LineIndex,
     references: &mut Vec<ReferenceTarget>,
 ) {
     match value {
         Value::String(target) if !target.trim().is_empty() => {
             references.push(ReferenceTarget {
                 target: target.clone(),
-                span: frontmatter_reference_span(content, frontmatter, key, target),
+                span: frontmatter_reference_span(content, frontmatter, key, target, line_index),
             });
         }
         _ => {}
@@ -717,6 +724,7 @@ fn frontmatter_reference_span(
     frontmatter: &Frontmatter<'_>,
     key: &str,
     target: &str,
+    line_index: &LineIndex,
 ) -> Span {
     let mut offset = frontmatter.yaml_offset;
     for line in frontmatter.yaml.split_inclusive('\n') {
@@ -724,7 +732,7 @@ fn frontmatter_reference_span(
             && let Some((_, value)) = line.split_once(':')
             && let Some(target_offset) = value.find(target)
         {
-            return span_at(content, offset + line.len() - value.len() + target_offset);
+            return line_index.span_at(content, offset + line.len() - value.len() + target_offset);
         }
         offset += line.len();
     }
@@ -753,22 +761,26 @@ fn extract_markdown_links(
     full_content: &str,
     body: &str,
     base_offset: usize,
+    line_index: &LineIndex,
 ) -> Vec<ReferenceTarget> {
     let mut references = Vec::new();
     let code_mask = markdown_code_mask(body);
     let bytes = body.as_bytes();
+    let bracket_matches = matching_brackets(bytes, &code_mask);
     let mut index = 0;
 
     while index < bytes.len() {
-        if bytes[index] != b'[' || code_mask[index] || is_escaped(bytes, index) {
+        if bytes[index] != b'[' || code_mask[index] {
             index += 1;
             continue;
         }
 
-        let Some(label_end) = matching_bracket(bytes, &code_mask, index) else {
+        let label_end = bracket_matches[index];
+        if label_end == u32::MAX {
             index += 1;
             continue;
-        };
+        }
+        let label_end = label_end as usize;
         let after_label = skip_markdown_whitespace(bytes, label_end + 1, Some(1));
         if after_label.is_some_and(|after_label| after_label < bytes.len())
             && let Some(after_label) = after_label
@@ -778,7 +790,7 @@ fn extract_markdown_links(
         {
             references.push(ReferenceTarget {
                 target,
-                span: span_at(full_content, base_offset + target_offset),
+                span: line_index.span_at(full_content, base_offset + target_offset),
             });
             index = closing + 1;
             continue;
@@ -789,7 +801,7 @@ fn extract_markdown_links(
         {
             references.push(ReferenceTarget {
                 target,
-                span: span_at(full_content, base_offset + target_offset),
+                span: line_index.span_at(full_content, base_offset + target_offset),
             });
         }
         index = label_end + 1;
@@ -883,6 +895,26 @@ fn markdown_code_mask(content: &str) -> Vec<bool> {
         index = closing_end;
     }
 
+    let mut index = 0;
+    while index + 4 <= bytes.len() {
+        if mask[index] || &bytes[index..index + 4] != b"<!--" {
+            index += 1;
+            continue;
+        }
+
+        let start = index;
+        index += 4;
+        while index + 3 <= bytes.len() && &bytes[index..index + 3] != b"-->" {
+            index += 1;
+        }
+        if index + 3 <= bytes.len() {
+            index += 3;
+        } else {
+            index = bytes.len();
+        }
+        mask[start..index].fill(true);
+    }
+
     mask
 }
 
@@ -920,24 +952,40 @@ fn is_escaped(bytes: &[u8], index: usize) -> bool {
     backslashes % 2 == 1
 }
 
-fn matching_bracket(bytes: &[u8], code_mask: &[bool], opening: usize) -> Option<usize> {
-    let mut depth = 0;
-    for index in opening..bytes.len() {
-        if code_mask[index] || is_escaped(bytes, index) {
+fn matching_brackets(bytes: &[u8], code_mask: &[bool]) -> Vec<u32> {
+    let mut matches = vec![u32::MAX; bytes.len()];
+    let mut openings = Vec::new();
+    let mut backslash_run = 0;
+
+    for (index, byte) in bytes.iter().enumerate() {
+        if code_mask[index] {
+            backslash_run = 0;
             continue;
         }
-        match bytes[index] {
-            b'[' => depth += 1,
+
+        if *byte == b'\\' {
+            backslash_run += 1;
+            continue;
+        }
+
+        let escaped = backslash_run % 2 == 1;
+        backslash_run = 0;
+        if escaped {
+            continue;
+        }
+
+        match byte {
+            b'[' => openings.push(index),
             b']' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(index);
+                if let Some(opening) = openings.pop() {
+                    matches[opening] = u32::try_from(index).unwrap_or(u32::MAX);
                 }
             }
             _ => {}
         }
     }
-    None
+
+    matches
 }
 
 fn skip_markdown_whitespace(
@@ -1512,6 +1560,63 @@ mod tests {
             Some(column)
         );
         assert_eq!(report.findings.len(), 1);
+    }
+
+    #[test]
+    fn markdown_links_inside_html_comments_are_ignored() {
+        let temp_dir = TempDir::new().unwrap();
+        let skill = temp_dir.path().join("html-comments");
+        let content = "---\nname: html-comments\ndescription: Check HTML comments.\n---\n<!-- [commented](missing.md) -->\n[visible](missing.md)\n";
+        create_test_skill(&skill, content);
+
+        let report = validate_skill(&skill).unwrap();
+        let references = report
+            .findings
+            .iter()
+            .filter(|finding| finding.rule_id == "relative-references")
+            .collect::<Vec<_>>();
+
+        assert_eq!(references.len(), 1);
+        assert_eq!(references[0].span.as_ref().map(|span| span.line), Some(6));
+    }
+
+    #[test]
+    fn unmatched_markdown_brackets_do_not_create_references() {
+        let temp_dir = TempDir::new().unwrap();
+        let skill = temp_dir.path().join("unmatched-brackets");
+        let content = format!(
+            "---\nname: unmatched-brackets\ndescription: Adversarial links.\n---\n{}",
+            "[".repeat(8 * 1024)
+        );
+        create_test_skill(&skill, &content);
+
+        let report = validate_skill(&skill).unwrap();
+
+        assert!(report.findings.iter().all(|finding| !matches!(
+            finding.rule_id.as_str(),
+            "relative-references" | "path-escape"
+        )));
+    }
+
+    #[test]
+    fn matching_markdown_brackets_respects_escaping_and_nesting() {
+        let content = r"\[escaped] [outer [inner]]";
+        let bytes = content.as_bytes();
+        let code_mask = vec![false; bytes.len()];
+        let matches = matching_brackets(bytes, &code_mask);
+        let escaped_opening = content.find('[').unwrap();
+        let outer_opening = content.find("[outer").unwrap();
+        let inner_opening = content.find("[inner").unwrap();
+
+        assert_eq!(matches[escaped_opening], u32::MAX);
+        assert_eq!(
+            matches[outer_opening],
+            u32::try_from(content.rfind(']').unwrap()).unwrap()
+        );
+        assert_eq!(
+            matches[inner_opening],
+            u32::try_from(content.find("]]").unwrap()).unwrap()
+        );
     }
 
     #[test]

@@ -86,14 +86,19 @@ plugin = "engineering"
   suffix are included; symlinked content is excluded from environment-lock traversal. Do not put
   credentials or other secrets in marketplace/plugin files or any skill under `.agents/skills`; use
   environment references for supported MCP fields. Plugin source trees are limited to 500 MiB.
-- Environment-lock URL fingerprints retain the scheme, authority, non-sensitive query values, and
-  reference identities in included URL components, while omitting paths, fragments, credentials,
-  and sensitive query values. A change only to a URL path does not produce environment-lock drift.
-  Existing locks may report URL entries modified once after this normalization change; regenerate
-  them to use the new fingerprint. Non-sensitive query values are included in the unkeyed digest and
-  may be guessable offline; only the digest is stored, not the normalized URL. Do not put secrets in
-  URL query values, even under unclassified parameter names. Static plugin audit retains at most
-  10 MiB and 1,000 files across selected plugins and reports skipped content in coverage/errors.
+- Environment-lock URL fingerprints for the MCP `url` field retain the scheme, authority,
+  non-sensitive query values, and reference identities in included URL components, while omitting
+  paths, fragments, credentials, and sensitive query values. A path-only change to this field does
+  not produce drift. URLs in command arguments use command-argument redaction instead: paths,
+  fragments, credentials, sensitive query values, and reference identities are redacted, while
+  non-sensitive query values remain included. Therefore, path-only or reference-identifier-only
+  changes in URL arguments do not produce drift, but changes to non-sensitive query values can.
+  Existing locks may report MCP `url` entries modified once after this normalization change;
+  regenerate them to use the new fingerprint. Non-sensitive query values are included in the
+  unkeyed digest and may be guessable offline; only the digest is stored, not the normalized URL. Do
+  not put secrets in URL query values, even under unclassified parameter names. Static plugin audit
+  retains at most 10 MiB and 1,000 files across selected plugins and reports skipped content in
+  coverage/errors.
 - `allowed_mcp` is a default-deny approval list using names such as
   `plugin/internal/engineering/safe-fixture`. It approves a logical server identity, not a
   revision; an explicit plugin update can therefore change the approved definition and must be

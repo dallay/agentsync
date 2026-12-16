@@ -251,6 +251,106 @@ fn skill_test_json_reports_validation_errors_and_uses_exit_code_one() {
 }
 
 #[test]
+fn skill_test_rejects_non_utf8_manifest_content() {
+    let project = TempDir::new().unwrap();
+    let skill = project.path().join("non-utf8-manifest");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        b"---\nname: non-utf8-manifest\ndescription: Valid text\xff\n---\n",
+    )
+    .unwrap();
+
+    let output = Command::new(binary())
+        .args(["skill", "test"])
+        .arg(&skill)
+        .arg("--json")
+        .output()
+        .expect("run agentsync skill test");
+
+    assert_eq!(output.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let finding = &report["findings"][0];
+    assert_eq!(finding["rule_id"], "manifest-frontmatter");
+    assert_eq!(finding["message"], "SKILL.md is not valid UTF-8.");
+}
+
+#[test]
+fn skill_test_json_omits_raw_local_reference_destinations() {
+    let project = TempDir::new().unwrap();
+    let skill = project.path().join("reference-secrets");
+    write_skill(
+        &skill,
+        "---\nname: reference-secrets\ndescription: Check reference evidence.\n---\n[broken](./missing.md?password=REFERENCE_PASSWORD_CANARY#api_key=REFERENCE_FRAGMENT_CANARY)\n[escape](../../outside.md?credential=REFERENCE_ESCAPE_CANARY#auth=REFERENCE_ESCAPE_FRAGMENT_CANARY)\n",
+    );
+
+    let output = Command::new(binary())
+        .args(["skill", "test"])
+        .arg(&skill)
+        .arg("--json")
+        .output()
+        .expect("run agentsync skill test");
+
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let findings = report["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 2);
+    assert!(findings.iter().all(|finding| finding["span"].is_object()));
+    assert!(findings.iter().all(|finding| finding["evidence"].is_null()));
+    for canary in [
+        "REFERENCE_PASSWORD_CANARY",
+        "REFERENCE_FRAGMENT_CANARY",
+        "REFERENCE_ESCAPE_CANARY",
+        "REFERENCE_ESCAPE_FRAGMENT_CANARY",
+    ] {
+        assert!(!stdout.contains(canary), "stdout leaked {canary}");
+        assert!(!stderr.contains(canary), "stderr leaked {canary}");
+    }
+}
+
+#[test]
+fn skill_test_human_output_shows_line_and_column_for_each_reference() {
+    let project = TempDir::new().unwrap();
+    let skill = project.path().join("two-broken-links");
+    write_skill(
+        &skill,
+        "---\nname: two-broken-links\ndescription: Report link locations.\n---\n[first](missing-one.md)\n[second](missing-two.md)\n",
+    );
+
+    let output = Command::new(binary())
+        .args(["skill", "test"])
+        .arg(&skill)
+        .output()
+        .expect("run agentsync skill test");
+
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("SKILL.md:5:9"), "{stdout}");
+    assert!(stdout.contains("SKILL.md:6:10"), "{stdout}");
+}
+
+#[test]
+fn skill_test_dot_resolves_manifest_name_from_current_directory() {
+    let project = TempDir::new().unwrap();
+    let skill = project.path().join("example-skill");
+    write_skill(
+        &skill,
+        "---\nname: example-skill\ndescription: Check current directory target.\n---\n",
+    );
+
+    let output = Command::new(binary())
+        .args(["skill", "test", "."])
+        .current_dir(&skill)
+        .output()
+        .expect("run agentsync skill test");
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("No findings detected."));
+}
+
+#[test]
 fn skill_test_json_reports_missing_target_and_uses_exit_code_two() {
     let project = TempDir::new().unwrap();
     let output = Command::new(binary())
@@ -300,10 +400,7 @@ fn skill_test_json_reports_content_limit_as_incomplete() {
 fn skill_test_json_preserves_partial_findings_and_uses_exit_code_two() {
     let project = TempDir::new().unwrap();
     let skill = project.path().join("skill-with-link");
-    write_skill(
-        &skill,
-        "---\nname: skill-with-link\ndescription: Tests a partial traversal.\n---\n",
-    );
+    write_skill(&skill, "---\nname: skill-with-link\n---\n");
     std::os::unix::fs::symlink("missing-target", skill.join("linked-file")).unwrap();
 
     let output = Command::new(binary())
@@ -316,6 +413,16 @@ fn skill_test_json_preserves_partial_findings_and_uses_exit_code_two() {
     assert_eq!(output.status.code(), Some(2));
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_skill_test_report_contract(&value, "partial findings");
-    assert_eq!(value["findings"][0]["rule_id"], "traversal-symlink");
-    assert_eq!(value["summary"]["error"], 1);
+    let findings = value["findings"].as_array().unwrap();
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding["rule_id"] == "required-fields")
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding["rule_id"] == "traversal-symlink")
+    );
+    assert_eq!(value["summary"]["error"], 2);
 }

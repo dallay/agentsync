@@ -392,7 +392,7 @@ fn redact_mcp_secrets_for_lock(document: &mut toml::Value) {
             .and_then(toml::Value::as_str)
             .map(str::to_string)
         {
-            let command = crate::secrets::redact_args(std::slice::from_ref(&command))
+            let command = crate::secrets::redact_args_for_hash(std::slice::from_ref(&command))
                 .into_iter()
                 .next()
                 .unwrap_or_default();
@@ -584,7 +584,7 @@ mod tests {
         let skill_hash = |lock: &EnvLock, path: &str| {
             lock.entries[&LockCategory::Skill]
                 .iter()
-                .find(|entry| entry.path == path)
+                .find(|entry| Path::new(&entry.path) == Path::new(path))
                 .unwrap()
                 .hash
                 .clone()
@@ -743,7 +743,7 @@ API_TOKEN = "${{STABLE_TOKEN}}"
         let hash_for = |lock: &EnvLock, category: LockCategory, path: &str| {
             lock.entries[&category]
                 .iter()
-                .find(|entry| entry.path == path)
+                .find(|entry| Path::new(&entry.path) == Path::new(path))
                 .unwrap()
                 .hash
                 .clone()
@@ -815,6 +815,59 @@ API_TOKEN = "${{STABLE_TOKEN}}"
         ] {
             assert!(!serialized.contains(canary));
         }
+    }
+
+    #[test]
+    fn test_root_level_config_url_only_server_changes_mcp_lock_hash() {
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = temp_dir.path();
+        let config_path = project_root.join("agentsync.toml");
+        let lock_for = |url: &str| {
+            fs::write(
+                &config_path,
+                format!("source_dir = \".\"\n[mcp_servers.fixture]\nurl = {url:?}\n"),
+            )
+            .unwrap();
+            let config = Config::load(&config_path).unwrap();
+            generate_lock(project_root, &config).unwrap()
+        };
+        let mcp_hash = |lock: &EnvLock| {
+            lock.entries[&LockCategory::Mcp]
+                .iter()
+                .find(|entry| entry.path == "mcp_servers/fixture")
+                .unwrap()
+                .hash
+                .clone()
+        };
+
+        let first = lock_for("https://a.example.invalid");
+        let changed = lock_for("https://b.example.invalid");
+
+        assert_ne!(mcp_hash(&first), mcp_hash(&changed));
+    }
+
+    #[test]
+    fn test_profile_lock_hash_preserves_command_references_and_redacts_literals() {
+        let temp_dir = TempDir::new().unwrap();
+        let profile_path = temp_dir.path().join(".agents/profiles/dev.toml");
+        fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
+        let profile_hash = |command: &str, token: &str| {
+            fs::write(
+                &profile_path,
+                format!(
+                    "[mcp_servers.fixture]\ncommand = {command:?}\nargs = [\"--token\", {token:?}]\n"
+                ),
+            )
+            .unwrap();
+            hash_secret_safe_toml_file(&profile_path).unwrap().unwrap()
+        };
+
+        let first = profile_hash("${COMMAND_A}", "PROFILE_TOKEN_SECRET_A");
+        let same_reference = profile_hash("${COMMAND_A}", "PROFILE_TOKEN_SECRET_B");
+        let changed_reference = profile_hash("${COMMAND_B}", "PROFILE_TOKEN_SECRET_B");
+
+        assert_eq!(first, same_reference);
+        assert_ne!(first, changed_reference);
     }
 
     #[test]

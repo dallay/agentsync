@@ -973,21 +973,67 @@ fn portable_link_target(root: &Path, destination: &Path, target: &Path) -> Strin
 }
 
 fn absolute_project_root(root: &Path) -> PathBuf {
-    if root.is_absolute() {
+    let absolute = if root.is_absolute() {
         root.to_path_buf()
     } else {
         std::env::current_dir()
             .map(|current_dir| current_dir.join(root))
             .unwrap_or_else(|_| root.to_path_buf())
-    }
+    };
+    normalize_project_path(&absolute)
 }
 
 fn absolute_project_path(root: &Path, absolute_root: &Path, path: &Path) -> PathBuf {
-    if path.is_absolute() {
+    let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else if let Ok(relative) = path.strip_prefix(root) {
         absolute_root.join(relative)
     } else {
         absolute_root.join(path)
+    };
+    normalize_project_path(&absolute)
+}
+
+fn normalize_project_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    let has_root = path.has_root();
+
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::Normal(_) => normalized.push(component.as_os_str()),
+            Component::ParentDir => {
+                if matches!(
+                    normalized.components().next_back(),
+                    Some(Component::Normal(_))
+                ) {
+                    normalized.pop();
+                } else if !has_root {
+                    normalized.push(component.as_os_str());
+                }
+            }
+        }
+    }
+
+    if normalized.as_os_str().is_empty() && !has_root {
+        normalized.push(".");
+    }
+    normalized
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portable_path_normalizes_root_and_candidate_before_containment_check() {
+        let base = std::env::temp_dir().join("agentsync-inspect-path-test");
+        let root = base.join("project").join("..").join("project");
+        let candidate = base.join("project/.agents/AGENTS.md");
+        let outside = base.join("outside/AGENTS.md");
+
+        assert_eq!(portable_path(&root, &candidate), ".agents/AGENTS.md");
+        assert_eq!(portable_path(&root, &outside), "<outside-project>");
     }
 }
