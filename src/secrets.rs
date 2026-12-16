@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use crate::config::McpServerConfig;
 
 lazy_static::lazy_static! {
-    static ref SENSITIVE_KEYS_RE: Regex = Regex::new(r"(?i)(token|secret|password|passwd|credential|api[_-]?key|apikey|authorization|cookie|signature)").unwrap();
+    static ref SENSITIVE_KEYS_RE: Regex = Regex::new(r"(?i)(token|secret|password|passwd|credential|api[_-]?key|apikey|authorization|auth|cookie|signature)").unwrap();
 }
 
 /// Classification of a string value for secret handling.
@@ -125,6 +125,83 @@ pub fn is_environment_reference(value: &str) -> bool {
         return valid_name(name);
     }
     value.strip_prefix('$').is_some_and(valid_name)
+}
+
+/// Return whether a URL contains a literal value in a credential-bearing component.
+pub(crate) fn has_opaque_sensitive_url_value(value: &str) -> bool {
+    let rest = if let Some((_, rest)) = value.split_once("://") {
+        rest
+    } else {
+        value.strip_prefix("//").unwrap_or(value)
+    };
+    let rest = rest.split('#').next().unwrap_or(rest);
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if let Some((userinfo, _)) = authority.rsplit_once('@')
+        && userinfo
+            .split(':')
+            .any(|component| !component.is_empty() && !is_environment_reference(component))
+    {
+        return true;
+    }
+
+    let Some((_, query)) = rest.split_once('?') else {
+        return false;
+    };
+    query.split(['&', ';']).any(|parameter| {
+        let (key, value) = parameter.split_once('=').unwrap_or((parameter, ""));
+        if !is_sensitive_url_query_key(key) || value.is_empty() {
+            return false;
+        }
+        let decoded_value = url::form_urlencoded::parse(format!("value={value}").as_bytes())
+            .next()
+            .map(|(_, value)| value.into_owned())
+            .unwrap_or_else(|| value.to_string());
+        !is_environment_reference(&decoded_value)
+    })
+}
+
+/// Return whether command arguments include an opaque value in a sensitive context.
+pub(crate) fn has_opaque_sensitive_argument(args: &[String]) -> bool {
+    let mut sensitive_value_next = false;
+    for arg in args {
+        if sensitive_value_next {
+            sensitive_value_next = false;
+            if !is_environment_reference(arg) {
+                return true;
+            }
+            continue;
+        }
+        if let Some((_, value)) = attached_sensitive_short_value(arg) {
+            if !is_environment_reference(value) {
+                return true;
+            }
+            continue;
+        }
+        if arg.starts_with('-') {
+            let flag = arg.trim_start_matches('-');
+            if let Some((key, value)) = flag.split_once('=').or_else(|| flag.split_once(':'))
+                && is_sensitive_argument_key(key)
+                && !value.is_empty()
+            {
+                if !is_environment_reference(value) {
+                    return true;
+                }
+                continue;
+            }
+            let key = flag.split_once('=').map_or(flag, |(key, _)| key);
+            sensitive_value_next = is_sensitive_argument_key(key);
+            continue;
+        }
+        if is_url_argument(arg) {
+            if has_opaque_sensitive_url_value(arg) {
+                return true;
+            }
+        } else if redact_inline_secret(arg).as_str() != arg {
+            return true;
+        }
+    }
+    false
 }
 
 /// Check whether a string contains a valid reference, excluding escaped `${...}` literals.
@@ -417,7 +494,9 @@ pub fn redact_url(value: &str) -> String {
         "/<redacted>".to_string()
     };
 
-    let safe_authority = if let Some((_, host)) = authority.rsplit_once('@') {
+    let safe_authority = if contains_environment_reference(authority) {
+        "<redacted>".to_string()
+    } else if let Some((_, host)) = authority.rsplit_once('@') {
         format!("<redacted>@{host}")
     } else if authority.starts_with('[') {
         authority.to_string()
@@ -462,6 +541,69 @@ pub fn redact_url(value: &str) -> String {
         format!("{redacted}#<redacted>")
     } else {
         redacted
+    }
+}
+
+/// Preserve URL identity and references for configuration hashing without hashing opaque values.
+pub(crate) fn redact_url_for_hash(value: &str) -> String {
+    let (scheme, rest) = value.split_once("://").unwrap_or(("", value));
+    let (authority_prefix, rest) = if scheme.is_empty() {
+        match rest.strip_prefix("//") {
+            Some(rest) => ("//", rest),
+            None => ("", rest),
+        }
+    } else {
+        ("", rest)
+    };
+    let rest = rest.split('#').next().unwrap_or(rest);
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, path_query) = rest.split_at(authority_end);
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let safe_authority = if contains_environment_reference(authority) || authority.starts_with('[')
+    {
+        authority.to_string()
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if is_sensitive_key(host) {
+            format!("<redacted>:{port}")
+        } else {
+            authority.to_string()
+        }
+    } else {
+        authority.to_string()
+    };
+    let base_value = if scheme.is_empty() {
+        format!("{authority_prefix}{safe_authority}")
+    } else {
+        format!("{scheme}://{safe_authority}")
+    };
+
+    let Some((_, query)) = path_query.split_once('?') else {
+        return base_value;
+    };
+    let redacted_query = query
+        .split(['&', ';'])
+        .map(|parameter| {
+            let (key, value) = parameter.split_once('=').unwrap_or((parameter, ""));
+            let decoded_value = url::form_urlencoded::parse(format!("value={value}").as_bytes())
+                .next()
+                .map(|(_, value)| value.into_owned())
+                .unwrap_or_else(|| value.to_string());
+            if is_environment_reference(&decoded_value) {
+                parameter.to_string()
+            } else if is_sensitive_url_query_key(key) && !value.is_empty() {
+                format!("{key}=<redacted>")
+            } else {
+                parameter.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    if redacted_query.is_empty() {
+        base_value
+    } else {
+        format!("{base_value}?{redacted_query}")
     }
 }
 
@@ -700,6 +842,17 @@ mod tests {
     }
 
     #[test]
+    fn test_redact_url_environment_reference_in_authority() {
+        for url in [
+            "https://${MCP_HOST_REFERENCE_CANARY}/mcp?mode=read",
+            "//${MCP_HOST_REFERENCE_CANARY}/mcp?mode=read",
+        ] {
+            let redacted = redact_url(url);
+            assert!(!redacted.contains("MCP_HOST_REFERENCE_CANARY"));
+        }
+    }
+
+    #[test]
     fn test_redact_url_protocol_relative_credentials_in_authority() {
         let url = "//user:password@api.example.com/path";
         let redacted = redact_url(url);
@@ -727,6 +880,14 @@ mod tests {
     }
 
     #[test]
+    fn test_redact_url_auth_query_param() {
+        let redacted = redact_url("https://api.example.com/mcp?auth=AUTH_QUERY_CANARY");
+
+        assert!(redacted.ends_with("?auth=<redacted>"));
+        assert!(!redacted.contains("AUTH_QUERY_CANARY"));
+    }
+
+    #[test]
     fn test_redact_url_ambiguous_semicolon_query() {
         let cases = [
             (
@@ -742,6 +903,59 @@ mod tests {
             let redacted = redact_url(url);
             assert!(!redacted.contains(canary));
             assert!(redacted.ends_with("?<redacted>"));
+        }
+    }
+
+    #[test]
+    fn test_sensitive_url_detector_handles_semicolon_query_parameters() {
+        for url in [
+            "https://api.example.com/mcp?mode=read;token=SEMICOLON_TOKEN_CANARY",
+            "https://api.example.com/mcp?mode=read;X-Amz-Signature=SEMICOLON_SIGNATURE_CANARY",
+        ] {
+            assert!(
+                has_opaque_sensitive_url_value(url),
+                "URL not detected: {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_redact_url_for_hash_preserves_identity_without_sensitive_values() {
+        let first = redact_url_for_hash(
+            "https://user:URL_USER_CANARY@${MCP_HOST_REFERENCE_A}/private/one?token=URL_TOKEN_CANARY_A&profile=${MCP_QUERY_REFERENCE_A}&mode=read#fragment-canary",
+        );
+        let same_identity = redact_url_for_hash(
+            "https://other:URL_USER_CANARY_B@${MCP_HOST_REFERENCE_A}/private/two?token=URL_TOKEN_CANARY_B&profile=${MCP_QUERY_REFERENCE_A}&mode=read#other-fragment",
+        );
+        let changed_reference = redact_url_for_hash(
+            "https://user:URL_USER_CANARY@${MCP_HOST_REFERENCE_B}/private/one?token=URL_TOKEN_CANARY_A&profile=${MCP_QUERY_REFERENCE_A}#fragment-canary",
+        );
+        let changed_query_reference = redact_url_for_hash(
+            "https://user:URL_USER_CANARY@${MCP_HOST_REFERENCE_A}/private/one?token=URL_TOKEN_CANARY_A&profile=${MCP_QUERY_REFERENCE_B}#fragment-canary",
+        );
+        let changed_scheme = redact_url_for_hash(
+            "http://user:URL_USER_CANARY@${MCP_HOST_REFERENCE_A}/private/one?token=URL_TOKEN_CANARY_A&profile=${MCP_QUERY_REFERENCE_A}#fragment-canary",
+        );
+        let changed_non_sensitive_query = redact_url_for_hash(
+            "https://user:URL_USER_CANARY@${MCP_HOST_REFERENCE_A}/private/one?token=URL_TOKEN_CANARY_A&profile=${MCP_QUERY_REFERENCE_A}&mode=write#fragment-canary",
+        );
+
+        assert_eq!(first, same_identity);
+        assert_ne!(first, changed_reference);
+        assert_ne!(first, changed_query_reference);
+        assert_ne!(first, changed_scheme);
+        assert_ne!(first, changed_non_sensitive_query);
+        assert_eq!(
+            first,
+            "https://${MCP_HOST_REFERENCE_A}?token=<redacted>&profile=${MCP_QUERY_REFERENCE_A}&mode=read"
+        );
+        for canary in [
+            "URL_USER_CANARY",
+            "URL_TOKEN_CANARY",
+            "/private/",
+            "fragment-canary",
+        ] {
+            assert!(!first.contains(canary));
         }
     }
 

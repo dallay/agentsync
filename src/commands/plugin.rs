@@ -163,13 +163,21 @@ fn run_status(manager: &PluginManager, json: bool) -> Result<()> {
                 PluginMcpApproval::Pending => "PENDING",
             };
             println!("{approval} {}", server.name);
-            if let Some(command) = server.server.command {
+            if let Some(command) = server.server.command.as_ref() {
+                let command = agentsync::secrets::redact_args(std::slice::from_ref(command))
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
                 println!("  command: {command}");
             }
             if !server.server.args.is_empty() {
-                println!("  args: {:?}", server.server.args);
+                println!(
+                    "  args: {:?}",
+                    agentsync::secrets::redact_args(&server.server.args)
+                );
             }
-            if let Some(url) = server.server.url {
+            if let Some(url) = server.server.url.as_deref() {
+                let url = agentsync::secrets::redact_url(url);
                 println!("  url: {url}");
             }
         }

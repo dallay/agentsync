@@ -147,6 +147,14 @@ env = { "DEBUG" = "true" }
 - **`type`**: tipo de transporte opcional, por ejemplo `stdio`, `http` o `sse`.
 - **`disabled`**: configura `true` para deshabilitar temporalmente un servidor sin eliminarlo.
 
+### Manejo de valores secretos
+
+AgentSync no sustituye los valores de texto plano escritos por el usuario por valores redactados al
+generar la configuración MCP del proveedor. Por ello, los archivos generados pueden contener
+credenciales o tokens de tu configuración; trátalos como sensibles y evita confirmarlos en Git o
+compartirlos. Prefiere referencias `${ENV_NAME}` para valores sensibles. La redacción de la CLI se
+aplica a informes y diagnósticos, no a los archivos generados para los proveedores.
+
 ## Agentes globales
 
 Algunos asistentes guardan su configuración MCP en una ubicación global (de usuario), no en el directorio del proyecto. AgentSync los denomina **agentes globales**.

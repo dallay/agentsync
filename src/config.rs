@@ -528,7 +528,10 @@ mod tests {
                 "API_TOKEN".to_string(),
                 "${DEBUG_ENV_CANARY_932b}".to_string(),
             )]),
-            url: Some("https://example.invalid/path?api_key=DEBUG_URL_CANARY_814c".to_string()),
+            url: Some(
+                "https://${DEBUG_HOST_REFERENCE_CANARY}/path?api_key=DEBUG_URL_CANARY_814c"
+                    .to_string(),
+            ),
             headers: BTreeMap::from([(
                 "Authorization".to_string(),
                 "Bearer DEBUG_HEADER_CANARY_44f9".to_string(),
@@ -543,6 +546,7 @@ mod tests {
             "DEBUG_ARGS_CANARY_6a1e",
             "DEBUG_ENV_CANARY_932b",
             "DEBUG_URL_CANARY_814c",
+            "DEBUG_HOST_REFERENCE_CANARY",
             "DEBUG_HEADER_CANARY_44f9",
             "API_TOKEN",
             "Authorization",

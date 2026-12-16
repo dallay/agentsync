@@ -80,6 +80,23 @@ plugin = "engineering"
 - `source` acepta una copia local relativa del repositorio o un repositorio de GitHub por HTTPS.
 - `reference` solo se usa en los comandos explícitos `agentsync plugin add` y `agentsync plugin update`.
 - `plugins.lock.toml` registra la revisión inmutable, el hash del contenido, las skills seleccionadas, los servidores MCP y su procedencia. `agentsync apply` y `agentsync plugin restore` nunca resuelven una revisión nueva.
+- Los árboles de plugins y todos los archivos regulares de `.agents/skills`, incluidas las skills
+  escritas localmente, se identifican con hashes SHA-256 deterministas en las entradas
+  correspondientes de los locks de plugins y del entorno. Estos hashes son metadatos de integridad,
+  no redacción, y pueden permitir comprobar sin conexión conjeturas sobre contenido de baja
+  entropía. Se incluyen archivos grandes y archivos cuyo nombre termina en `.lock`; el recorrido del
+  lock del entorno excluye el contenido enlazado mediante symlinks. No incluyas credenciales ni otros
+  secretos en archivos del marketplace, plugins ni ninguna skill de `.agents/skills`; usa referencias
+  al entorno en los campos MCP compatibles. Los árboles de plugin tienen un límite de 500 MiB.
+- Los fingerprints de URL del lock del entorno conservan el esquema, la autoridad, los valores no
+  sensibles de query y las identidades de referencias en los componentes incluidos; omiten paths,
+  fragmentos, credenciales y valores sensibles de query. Un cambio solo en el path de una URL no
+  produce drift. Los locks existentes pueden mostrar las entradas URL como modificadas una vez tras
+  este cambio de normalización; vuelve a generarlos. Los valores no sensibles de query se incluyen en
+  el digest sin clave y pueden adivinarse sin conexión; solo se guarda el digest, no la URL
+  normalizada. No incluyas secretos en valores de query, incluso bajo nombres de parámetro no
+  clasificados. La auditoría estática de plugins retiene como máximo 10 MiB y 1.000 archivos entre
+  los plugins seleccionados, e informa el contenido omitido en cobertura/errores.
 - `allowed_mcp` es una lista de aprobación con denegación predeterminada. Usa nombres como `plugin/internal/engineering/safe-fixture`. Aprueba una identidad lógica de servidor, no una revisión; una actualización explícita del plugin puede cambiar la definición aprobada y debe revisarse. Las entradas deben ser únicas y contener exactamente cuatro segmentos de identificador.
 - Las instantáneas Git se guardan en `.agents/.agentsync-plugin-sources`. Una ejecución en línea de `apply` restaura desde el SHA bloqueado una instantánea que falte. `apply --offline`, `apply --dry-run` y `plugin status` no descargan datos; usa `agentsync plugin restore` para recuperar una instantánea.
 - Los archivos de los marketplaces de proveedores se usan como entradas de declaración y descubrimiento; no activan silenciosamente plugins de Claude ni de Codex.

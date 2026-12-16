@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::config::Config;
@@ -123,6 +124,7 @@ pub fn generate_lock(project_root: &Path, config: &Config) -> Result<EnvLock> {
     // Hash the main config file
     let config_path = project_root.join(".agents").join("agentsync.toml");
     if config_path.exists()
+        && !has_symlink_component(&config_path, project_root)?
         && let Some(hash) = hash_secret_safe_toml_file(&config_path)?
     {
         lock.add_entry(
@@ -171,6 +173,10 @@ pub fn generate_lock(project_root: &Path, config: &Config) -> Result<EnvLock> {
                 }
                 for arg in crate::secrets::redact_args_for_hash(&server.args) {
                     hasher.update(arg.as_bytes());
+                }
+                if let Some(url) = server.url.as_deref() {
+                    hasher.update(b"\0url\0");
+                    hasher.update(crate::secrets::redact_url_for_hash(url).as_bytes());
                 }
                 // Skip env vars for reproducibility (they may contain secrets)
                 let result = hasher.finalize();
@@ -248,22 +254,25 @@ pub fn verify_lock(project_root: &Path, config: &Config, lock: &EnvLock) -> Resu
 
 /// Hash a file and return its SHA-256 hex digest.
 fn hash_file(path: &Path) -> Result<Option<String>> {
-    let metadata = fs::metadata(path)?;
-    if metadata.is_dir() {
-        return Ok(None);
-    }
-
-    // Skip large files
-    if metadata.len() > 10 * 1024 * 1024 {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Ok(None);
     }
 
     // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- path is within project directory tree
-    let content = fs::read(path)
-        .with_context(|| format!("Failed to read file for hashing: {}", path.display()))?;
-
+    let mut file = fs::File::open(path)
+        .with_context(|| format!("Failed to open file for hashing: {}", path.display()))?;
     let mut hasher = Sha256::new();
-    hasher.update(&content);
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let bytes_read = file
+            .read(&mut buffer)
+            .with_context(|| format!("Failed to read file for hashing: {}", path.display()))?;
+        if bytes_read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..bytes_read]);
+    }
     let result = hasher.finalize();
     let hash: String = result.iter().map(|b| format!("{:02x}", b)).collect();
     Ok(Some(hash))
@@ -276,6 +285,14 @@ fn hash_directory_recursively(
     project_root: &Path,
     category: LockCategory,
 ) -> Result<()> {
+    if has_symlink_component(dir, project_root)? {
+        return Ok(());
+    }
+    let metadata = fs::symlink_metadata(dir)?;
+    if !metadata.file_type().is_dir() {
+        return Ok(());
+    }
+
     // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- dir is within project directory tree
     let entries = fs::read_dir(dir)
         .with_context(|| format!("Failed to read directory: {}", dir.display()))?;
@@ -283,17 +300,13 @@ fn hash_directory_recursively(
     for entry in entries {
         let entry = entry?;
         let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)?;
 
-        if path.is_dir() {
+        if metadata.file_type().is_symlink() {
+            continue;
+        } else if metadata.is_dir() {
             hash_directory_recursively(lock, &path, project_root, category)?;
-        } else if path.is_file() {
-            // Skip lock files themselves
-            if let Some(name) = path.file_name().and_then(|n| n.to_str())
-                && (name == ENV_LOCK_FILE || name.ends_with(".lock"))
-            {
-                continue;
-            }
-
+        } else if metadata.is_file() {
             let hash = if category == LockCategory::Profile
                 && path.extension().and_then(|extension| extension.to_str()) == Some("toml")
             {
@@ -315,8 +328,8 @@ fn hash_directory_recursively(
 }
 
 fn hash_secret_safe_toml_file(path: &Path) -> Result<Option<String>> {
-    let metadata = fs::metadata(path)?;
-    if metadata.is_dir() || metadata.len() > 10 * 1024 * 1024 {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() || metadata.is_dir() || metadata.len() > 10 * 1024 * 1024 {
         return Ok(None);
     }
 
@@ -336,6 +349,29 @@ fn hash_secret_safe_toml_file(path: &Path) -> Result<Option<String>> {
     let result = hasher.finalize();
     let hash = result.iter().map(|byte| format!("{byte:02x}")).collect();
     Ok(Some(hash))
+}
+
+fn has_symlink_component(path: &Path, project_root: &Path) -> Result<bool> {
+    let Ok(relative_path) = path.strip_prefix(project_root) else {
+        return Ok(true);
+    };
+    let mut current = project_root.to_path_buf();
+    for component in relative_path.components() {
+        if component == std::path::Component::CurDir {
+            continue;
+        }
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => return Ok(true),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Failed to inspect path: {}", current.display()));
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn redact_mcp_secrets_for_lock(document: &mut toml::Value) {
@@ -399,7 +435,7 @@ fn redact_mcp_secrets_for_lock(document: &mut toml::Value) {
             .and_then(toml::Value::as_str)
             .map(str::to_string)
         {
-            let url = crate::secrets::redact_url(&url);
+            let url = crate::secrets::redact_url_for_hash(&url);
             server.insert("url".into(), toml::Value::String(url));
         }
     }
@@ -437,6 +473,139 @@ mod tests {
         assert_eq!(lock.schema_version, ENV_LOCK_SCHEMA_VERSION);
         assert!(lock.total > 0);
         assert!(lock.entries.contains_key(&LockCategory::Config));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_lock_skips_symlinked_files_and_directories() {
+        use std::os::unix::fs::symlink;
+
+        let project_dir = TempDir::new().unwrap();
+        let project_root = setup_test_project(&project_dir);
+        let external_dir = TempDir::new().unwrap();
+        let external_file = external_dir.path().join("secret.txt");
+        fs::write(&external_file, "LOCK_EXTERNAL_SECRET_CANARY").unwrap();
+        let external_nested_dir = external_dir.path().join("nested");
+        fs::create_dir(&external_nested_dir).unwrap();
+        fs::write(
+            external_nested_dir.join("secret.txt"),
+            "LOCK_EXTERNAL_DIR_CANARY",
+        )
+        .unwrap();
+        let external_plugin_dir = external_dir.path().join("plugin");
+        fs::create_dir(&external_plugin_dir).unwrap();
+        fs::write(
+            external_plugin_dir.join("secret.txt"),
+            "LOCK_EXTERNAL_PLUGIN_CANARY",
+        )
+        .unwrap();
+        let external_profile_dir = external_dir.path().join("profiles");
+        fs::create_dir(&external_profile_dir).unwrap();
+        fs::write(
+            external_profile_dir.join("secret.toml"),
+            "LOCK_EXTERNAL_PROFILE_CANARY",
+        )
+        .unwrap();
+
+        let before = generate_lock(&project_root, &Config::default()).unwrap();
+        let skills_dir = project_root.join(".agents/skills");
+        let agents_dir = project_root.join(".agents");
+        symlink(&external_file, skills_dir.join("external-file.txt")).unwrap();
+        symlink(&external_nested_dir, skills_dir.join("external-directory")).unwrap();
+        fs::create_dir(agents_dir.join("plugins")).unwrap();
+        symlink(
+            &external_plugin_dir,
+            agents_dir.join("plugins/external-plugin"),
+        )
+        .unwrap();
+        symlink(&external_profile_dir, agents_dir.join("profiles")).unwrap();
+
+        let after = generate_lock(&project_root, &Config::default()).unwrap();
+
+        assert_eq!(before, after);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_lock_skips_symlinked_agents_directory() {
+        use std::os::unix::fs::symlink;
+
+        let project_dir = TempDir::new().unwrap();
+        let external_dir = TempDir::new().unwrap();
+        let external_agents = external_dir.path().join(".agents");
+        fs::create_dir_all(external_agents.join("skills")).unwrap();
+        fs::write(external_agents.join("agentsync.toml"), "source_dir = '.'\n").unwrap();
+        fs::write(
+            external_agents.join("skills/secret.md"),
+            "LOCK_AGENTS_SECRET_CANARY",
+        )
+        .unwrap();
+        symlink(&external_agents, project_dir.path().join(".agents")).unwrap();
+
+        let lock = generate_lock(project_dir.path(), &Config::default()).unwrap();
+
+        assert_eq!(lock.total, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_lock_skips_symlinked_config_file() {
+        use std::os::unix::fs::symlink;
+
+        let project_dir = TempDir::new().unwrap();
+        let project_root = setup_test_project(&project_dir);
+        let external_dir = TempDir::new().unwrap();
+        let external_config = external_dir.path().join("agentsync.toml");
+        fs::write(&external_config, "LOCK_EXTERNAL_CONFIG_CANARY").unwrap();
+        let config_path = project_root.join(".agents/agentsync.toml");
+        fs::remove_file(&config_path).unwrap();
+        symlink(&external_config, &config_path).unwrap();
+
+        let lock = generate_lock(&project_root, &Config::default()).unwrap();
+
+        assert!(!lock.entries.contains_key(&LockCategory::Config));
+        assert!(lock.entries.contains_key(&LockCategory::Skill));
+    }
+
+    #[test]
+    fn test_lock_hashes_large_and_lock_named_skill_files() {
+        const LARGE_FILE_SIZE: usize = 10 * 1024 * 1024 + 1;
+
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = setup_test_project(&temp_dir);
+        let skill_dir = project_root.join(".agents/skills/demo");
+        fs::create_dir_all(&skill_dir).unwrap();
+        let large_file = skill_dir.join("large.bin");
+        let lock_named_file = skill_dir.join("cache.lock");
+        fs::write(&large_file, vec![b'a'; LARGE_FILE_SIZE]).unwrap();
+        fs::write(&lock_named_file, "LOCK_NAMED_SKILL_FILE_A").unwrap();
+
+        let first = generate_lock(&project_root, &Config::default()).unwrap();
+        let skill_hash = |lock: &EnvLock, path: &str| {
+            lock.entries[&LockCategory::Skill]
+                .iter()
+                .find(|entry| entry.path == path)
+                .unwrap()
+                .hash
+                .clone()
+        };
+        let first_large_hash = skill_hash(&first, ".agents/skills/demo/large.bin");
+        let first_lock_named_hash = skill_hash(&first, ".agents/skills/demo/cache.lock");
+
+        let mut changed_large = vec![b'a'; LARGE_FILE_SIZE];
+        changed_large[LARGE_FILE_SIZE - 1] = b'b';
+        fs::write(&large_file, changed_large).unwrap();
+        fs::write(&lock_named_file, "LOCK_NAMED_SKILL_FILE_B").unwrap();
+        let second = generate_lock(&project_root, &Config::default()).unwrap();
+
+        assert_ne!(
+            first_large_hash,
+            skill_hash(&second, ".agents/skills/demo/large.bin")
+        );
+        assert_ne!(
+            first_lock_named_hash,
+            skill_hash(&second, ".agents/skills/demo/cache.lock")
+        );
     }
 
     #[test]
@@ -541,6 +710,111 @@ API_TOKEN = "${{STABLE_TOKEN}}"
         assert_ne!(argument_reference_lock_a, argument_reference_lock_b);
         let serialized = serde_json::to_string(&argument_reference_lock_a).unwrap();
         assert!(!serialized.contains("ARGUMENT_REFERENCE_A"));
+    }
+
+    #[test]
+    fn test_lock_hashes_redacted_mcp_url_identity() {
+        use crate::config::McpServerConfig;
+
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = setup_test_project(&temp_dir);
+        let config_path = project_root.join(".agents/agentsync.toml");
+        let write_lock = |url: &str| {
+            fs::write(
+                &config_path,
+                format!("source_dir = \".\"\n[mcp_servers.fixture]\nurl = {url:?}\n"),
+            )
+            .unwrap();
+            let mut config = Config::default();
+            config.mcp_servers.insert(
+                "fixture".to_string(),
+                McpServerConfig {
+                    command: None,
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    headers: BTreeMap::new(),
+                    disabled: false,
+                    url: Some(url.to_string()),
+                    transport_type: None,
+                },
+            );
+            generate_lock(&project_root, &config).unwrap()
+        };
+        let hash_for = |lock: &EnvLock, category: LockCategory, path: &str| {
+            lock.entries[&category]
+                .iter()
+                .find(|entry| entry.path == path)
+                .unwrap()
+                .hash
+                .clone()
+        };
+
+        let first = write_lock(
+            "https://user:URL_LOCK_USER_CANARY@${MCP_URL_HOST_REFERENCE_A}/private/one?token=URL_LOCK_TOKEN_CANARY_A&profile=${MCP_URL_QUERY_REFERENCE_A}&mode=read#fragment",
+        );
+        let same_identity = write_lock(
+            "https://other:URL_LOCK_USER_CANARY_B@${MCP_URL_HOST_REFERENCE_A}/private/two?token=URL_LOCK_TOKEN_CANARY_B&profile=${MCP_URL_QUERY_REFERENCE_A}&mode=read#other-fragment",
+        );
+        let changed_reference = write_lock(
+            "https://user:URL_LOCK_USER_CANARY@${MCP_URL_HOST_REFERENCE_B}/private/one?token=URL_LOCK_TOKEN_CANARY_A&profile=${MCP_URL_QUERY_REFERENCE_A}#fragment",
+        );
+        let changed_query_reference = write_lock(
+            "https://user:URL_LOCK_USER_CANARY@${MCP_URL_HOST_REFERENCE_A}/private/one?token=URL_LOCK_TOKEN_CANARY_A&profile=${MCP_URL_QUERY_REFERENCE_B}#fragment",
+        );
+        let changed_scheme = write_lock(
+            "http://user:URL_LOCK_USER_CANARY@${MCP_URL_HOST_REFERENCE_A}/private/one?token=URL_LOCK_TOKEN_CANARY_A&profile=${MCP_URL_QUERY_REFERENCE_A}#fragment",
+        );
+        let changed_non_sensitive_query = write_lock(
+            "https://user:URL_LOCK_USER_CANARY@${MCP_URL_HOST_REFERENCE_A}/private/one?token=URL_LOCK_TOKEN_CANARY_A&profile=${MCP_URL_QUERY_REFERENCE_A}&mode=write#fragment",
+        );
+        let changed_host = write_lock(
+            "https://api-b.example.invalid/private/one?token=URL_LOCK_TOKEN_CANARY_A&profile=${MCP_URL_QUERY_REFERENCE_A}#fragment",
+        );
+        let literal_host = write_lock(
+            "https://api-a.example.invalid/private/one?token=URL_LOCK_TOKEN_CANARY_A&profile=${MCP_URL_QUERY_REFERENCE_A}#fragment",
+        );
+
+        for (category, path) in [
+            (LockCategory::Config, ".agents/agentsync.toml"),
+            (LockCategory::Mcp, "mcp_servers/fixture"),
+        ] {
+            assert_eq!(
+                hash_for(&first, category, path),
+                hash_for(&same_identity, category, path)
+            );
+            assert_ne!(
+                hash_for(&first, category, path),
+                hash_for(&changed_reference, category, path)
+            );
+            assert_ne!(
+                hash_for(&first, category, path),
+                hash_for(&changed_query_reference, category, path)
+            );
+            assert_ne!(
+                hash_for(&first, category, path),
+                hash_for(&changed_scheme, category, path)
+            );
+            assert_ne!(
+                hash_for(&first, category, path),
+                hash_for(&changed_non_sensitive_query, category, path)
+            );
+            assert_ne!(
+                hash_for(&literal_host, category, path),
+                hash_for(&changed_host, category, path)
+            );
+        }
+
+        let serialized = serde_json::to_string(&first).unwrap();
+        for canary in [
+            "URL_LOCK_USER_CANARY",
+            "URL_LOCK_TOKEN_CANARY_A",
+            "MCP_URL_HOST_REFERENCE_A",
+            "MCP_URL_QUERY_REFERENCE_A",
+            "/private/",
+            "fragment",
+        ] {
+            assert!(!serialized.contains(canary));
+        }
     }
 
     #[test]

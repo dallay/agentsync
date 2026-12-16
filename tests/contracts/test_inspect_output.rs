@@ -695,6 +695,29 @@ fn inspect_codex_projects_canonical_sources_and_destinations() {
 }
 
 #[test]
+fn inspect_redacts_environment_references_in_url_authorities() {
+    let project = project();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    let config = std::fs::read_to_string(&config_path).unwrap();
+    let config = config.replace(
+        "https://user:CANARY_USERINFO_SECRET@example.invalid/path?token=CANARY_URL_SECRET&api_key=CANARY_QUERY_KEY_SECRET",
+        "https://${MCP_HOST_REFERENCE_CANARY}/path?mode=read",
+    );
+    std::fs::write(config_path, config).unwrap();
+
+    let output = inspect(&project, "opencode", false);
+
+    assert!(output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("MCP_HOST_REFERENCE_CANARY"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("MCP_HOST_REFERENCE_CANARY"));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["mcp"]["servers"][0]["url"],
+        "https://<redacted>/<redacted>?mode=read"
+    );
+}
+
+#[test]
 fn inspect_module_map_projects_each_mapping_as_child() {
     let project = TempDir::new().unwrap();
     let agents = project.path().join(".agents/source");

@@ -141,7 +141,7 @@ fn plugin_cli_covers_human_json_update_and_invalid_selection_paths() {
 }
 
 #[test]
-fn plugin_cli_status_prints_pending_remote_url_without_expansion() {
+fn plugin_cli_status_redacts_sensitive_mcp_fields_in_human_and_json_output() {
     let project = setup_project();
     let path = project
         .path()
@@ -149,8 +149,11 @@ fn plugin_cli_status_prints_pending_remote_url_without_expansion() {
     let mut declaration: serde_json::Value =
         serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     declaration["mcpServers"]["remote"] = serde_json::json!({
-        "url": "https://example.com/mcp",
-        "headers": {"Authorization": "Bearer ${TOKEN}"}
+        "command": "fixture-mcp",
+        "args": ["--api-key", "${PLUGIN_STATUS_ARGUMENT_REFERENCE}"],
+        "url": "https://${PLUGIN_STATUS_HOST_REFERENCE}/mcp?auth=${PLUGIN_STATUS_URL_REFERENCE}",
+        "env": {"PLUGIN_STATUS_SECRET_KEY": "${PLUGIN_STATUS_ENV_REFERENCE}"},
+        "headers": {"Authorization": "Bearer ${PLUGIN_STATUS_HEADER_REFERENCE}"}
     });
     fs::write(&path, serde_json::to_vec_pretty(&declaration).unwrap()).unwrap();
 
@@ -160,8 +163,102 @@ fn plugin_cli_status_prints_pending_remote_url_without_expansion() {
     assert!(status.status.success(), "status failed: {:?}", status);
     let output = String::from_utf8_lossy(&status.stdout);
     assert!(output.contains("PENDING plugin/internal/engineering/remote"));
-    assert!(output.contains("url: https://example.com/mcp"));
+    assert!(output.contains("url: https://<redacted>/<redacted>?auth=<redacted>"));
     assert!(output.contains("plugin/internal/engineering/remote"));
+    for canary in [
+        "PLUGIN_STATUS_ARGUMENT_REFERENCE",
+        "PLUGIN_STATUS_HOST_REFERENCE",
+        "PLUGIN_STATUS_URL_REFERENCE",
+        "PLUGIN_STATUS_ENV_REFERENCE",
+        "PLUGIN_STATUS_HEADER_REFERENCE",
+        "PLUGIN_STATUS_SECRET_KEY",
+    ] {
+        assert!(!output.contains(canary), "human status leaked {canary}");
+        assert!(
+            !String::from_utf8_lossy(&status.stderr).contains(canary),
+            "human status stderr leaked {canary}"
+        );
+    }
+
+    let json_status = run_plugin(&project, &["status", "--json"]);
+    assert!(
+        json_status.status.success(),
+        "JSON status failed: {:?}",
+        json_status
+    );
+    let json_text = String::from_utf8_lossy(&json_status.stdout);
+    let json: serde_json::Value = serde_json::from_slice(&json_status.stdout).unwrap();
+    let remote = json["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|server| server["name"] == "plugin/internal/engineering/remote")
+        .unwrap();
+    assert_eq!(
+        remote["url"],
+        "https://<redacted>/<redacted>?auth=<redacted>"
+    );
+    assert_eq!(remote["args"][1], "<redacted>");
+    assert_eq!(remote["env"]["entry_1"], "environment-reference");
+    assert_eq!(remote["headers"]["entry_1"], "redacted-literal");
+    for canary in [
+        "PLUGIN_STATUS_ARGUMENT_REFERENCE",
+        "PLUGIN_STATUS_HOST_REFERENCE",
+        "PLUGIN_STATUS_URL_REFERENCE",
+        "PLUGIN_STATUS_ENV_REFERENCE",
+        "PLUGIN_STATUS_HEADER_REFERENCE",
+        "PLUGIN_STATUS_SECRET_KEY",
+    ] {
+        assert!(!json_text.contains(canary), "JSON status leaked {canary}");
+        assert!(
+            !String::from_utf8_lossy(&json_status.stderr).contains(canary),
+            "JSON status stderr leaked {canary}"
+        );
+    }
+}
+
+#[test]
+fn plugin_cli_add_rejects_literal_secrets_before_writing_lockfile() {
+    let project = setup_project();
+    let path = project
+        .path()
+        .join("marketplace/plugins/engineering/.mcp.json");
+    let mut declaration: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    declaration["mcpServers"]["remote"] = serde_json::json!({
+        "args": ["--api-key", "PLUGIN_ADD_ARGUMENT_CANARY"],
+        "url": "https://example.com/mcp?auth=PLUGIN_ADD_URL_CANARY"
+    });
+    fs::write(&path, serde_json::to_vec_pretty(&declaration).unwrap()).unwrap();
+
+    let add = run_plugin(&project, &["add", "internal/engineering"]);
+    assert!(!add.status.success());
+    let stderr = String::from_utf8_lossy(&add.stderr);
+    assert!(stderr.contains("literal secret"));
+    assert!(!stderr.contains("PLUGIN_ADD_ARGUMENT_CANARY"));
+    assert!(!stderr.contains("PLUGIN_ADD_URL_CANARY"));
+    assert!(!project.path().join(".agents/plugins.lock.toml").exists());
+}
+
+#[test]
+fn plugin_cli_add_rejects_semicolon_delimited_url_secrets() {
+    let project = setup_project();
+    let path = project
+        .path()
+        .join("marketplace/plugins/engineering/.mcp.json");
+    let mut declaration: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    declaration["mcpServers"]["remote"] = serde_json::json!({
+        "url": "https://example.com/mcp?mode=read;auth=PLUGIN_ADD_SEMICOLON_URL_CANARY"
+    });
+    fs::write(&path, serde_json::to_vec_pretty(&declaration).unwrap()).unwrap();
+
+    let add = run_plugin(&project, &["add", "internal/engineering"]);
+
+    assert!(!add.status.success());
+    assert!(String::from_utf8_lossy(&add.stderr).contains("literal secret"));
+    assert!(!String::from_utf8_lossy(&add.stderr).contains("PLUGIN_ADD_SEMICOLON_URL_CANARY"));
+    assert!(!project.path().join(".agents/plugins.lock.toml").exists());
 }
 
 #[test]

@@ -269,11 +269,14 @@ fn merge_profile_server(
         .args
         .iter()
         .any(|arg| crate::secrets::contains_environment_reference(arg))
-        && result.args != base.args
     {
-        anyhow::bail!(
-            "profile cannot replace a base secret reference in MCP server {server_name} (args); preserve the base reference"
-        );
+        if result.args.is_empty() {
+            result.args = base.args.clone();
+        } else if result.args != base.args {
+            anyhow::bail!(
+                "profile cannot replace a base secret reference in MCP server {server_name} (args); preserve the base reference"
+            );
+        }
     }
 
     Ok(result)
@@ -599,6 +602,83 @@ command = "fixture-mcp"
             result.config.mcp_servers["fixture"].env["API_TOKEN"],
             "${BASE_TOKEN}"
         );
+    }
+
+    #[test]
+    fn test_profile_preserves_and_rejects_references_in_all_mcp_fields() {
+        let empty_server = || McpServerConfig {
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url: None,
+            headers: BTreeMap::new(),
+            transport_type: None,
+            disabled: false,
+        };
+
+        for field in ["command", "url", "args", "headers"] {
+            let mut base = empty_server();
+            let mut replacement = empty_server();
+            let mut expected = empty_server();
+            match field {
+                "command" => {
+                    base.command = Some("tool-${PROFILE_BASE_COMMAND_REFERENCE}".into());
+                    replacement.command =
+                        Some("tool-${PROFILE_REPLACEMENT_COMMAND_REFERENCE}".into());
+                    expected.command = base.command.clone();
+                }
+                "url" => {
+                    base.url = Some("https://${PROFILE_BASE_URL_REFERENCE}/mcp".into());
+                    replacement.url =
+                        Some("https://${PROFILE_REPLACEMENT_URL_REFERENCE}/mcp".into());
+                    expected.url = base.url.clone();
+                }
+                "args" => {
+                    base.args = vec!["--token".into(), "${PROFILE_BASE_ARGS_REFERENCE}".into()];
+                    replacement.args = vec![
+                        "--token".into(),
+                        "${PROFILE_REPLACEMENT_ARGS_REFERENCE}".into(),
+                    ];
+                    expected.args = base.args.clone();
+                }
+                "headers" => {
+                    base.headers.insert(
+                        "Authorization".into(),
+                        "Bearer ${PROFILE_BASE_HEADER_REFERENCE}".into(),
+                    );
+                    replacement.headers.insert(
+                        "Authorization".into(),
+                        "Bearer ${PROFILE_REPLACEMENT_HEADER_REFERENCE}".into(),
+                    );
+                    expected.headers = base.headers.clone();
+                }
+                _ => unreachable!(),
+            }
+
+            let preserved = merge_profile_server("fixture", &base, &empty_server()).unwrap();
+            match field {
+                "command" => assert_eq!(preserved.command, expected.command),
+                "url" => assert_eq!(preserved.url, expected.url),
+                "args" => assert_eq!(preserved.args, expected.args),
+                "headers" => assert_eq!(preserved.headers, expected.headers),
+                _ => unreachable!(),
+            }
+
+            let error = merge_profile_server("fixture", &base, &replacement).unwrap_err();
+            assert!(error.to_string().contains(field));
+            for canary in [
+                "PROFILE_BASE_COMMAND_REFERENCE",
+                "PROFILE_REPLACEMENT_COMMAND_REFERENCE",
+                "PROFILE_BASE_URL_REFERENCE",
+                "PROFILE_REPLACEMENT_URL_REFERENCE",
+                "PROFILE_BASE_ARGS_REFERENCE",
+                "PROFILE_REPLACEMENT_ARGS_REFERENCE",
+                "PROFILE_BASE_HEADER_REFERENCE",
+                "PROFILE_REPLACEMENT_HEADER_REFERENCE",
+            ] {
+                assert!(!format!("{error:#}").contains(canary));
+            }
+        }
     }
 
     #[test]
