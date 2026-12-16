@@ -1065,7 +1065,7 @@ fn markdown_code_mask(content: &str) -> Vec<bool> {
 
     let mut index = 0;
     while index + 4 <= bytes.len() {
-        if mask[index] || &bytes[index..index + 4] != b"<!--" {
+        if mask[index] || is_escaped(bytes, index) || &bytes[index..index + 4] != b"<!--" {
             index += 1;
             continue;
         }
@@ -1814,6 +1814,28 @@ mod tests {
 
         assert_eq!(references.len(), 1);
         assert_eq!(references[0].span.as_ref().map(|span| span.line), Some(6));
+    }
+
+    #[test]
+    fn markdown_links_after_escaped_html_comment_openers_are_checked() {
+        let temp_dir = TempDir::new().unwrap();
+        let skill = temp_dir.path().join("escaped-html-comment");
+        let content = concat!(
+            "---\nname: escaped-html-comment\ndescription: Check escaped openers.\n---\n",
+            r"\<!-- [visible](missing.md) -->",
+            "\n"
+        );
+        create_test_skill(&skill, content);
+
+        let report = validate_skill(&skill).unwrap();
+        let references = report
+            .findings
+            .iter()
+            .filter(|finding| finding.rule_id == "relative-references")
+            .collect::<Vec<_>>();
+
+        assert_eq!(references.len(), 1);
+        assert_eq!(references[0].span.as_ref().map(|span| span.line), Some(5));
     }
 
     #[test]

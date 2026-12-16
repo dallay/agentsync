@@ -93,9 +93,10 @@ plugin = "engineering"
   incluidos; omiten paths, fragmentos, credenciales y valores sensibles de query. Un cambio solo en
   el path de este campo no produce drift. Las URLs en argumentos de comandos usan la redacción de
   argumentos: paths, fragmentos, credenciales, valores sensibles de query e identidades de
-  referencias se redactan; los valores no sensibles de query se conservan. Por eso, cambios solo de
-  path o del identificador de referencia en argumentos URL no producen drift, pero los cambios de
-  valores de query no sensibles sí pueden producirlo. Los locks existentes pueden mostrar las
+  referencias se redactan; los valores no sensibles de query se conservan salvo que el query
+  contenga `;`, en cuyo caso se redacta completo. Por eso, cambios solo de path o del identificador
+  de referencia en argumentos URL no producen drift; cambios en valores no sensibles pueden
+  producirlo solo en queries sin `;`. Los locks existentes pueden mostrar las
   entradas MCP `url` como modificadas una vez tras este cambio de normalización; vuelve a generarlos.
   Los valores no sensibles de query se incluyen en el digest sin clave y pueden adivinarse sin
   conexión; solo se guarda el digest, no la URL normalizada. No incluyas secretos en valores de

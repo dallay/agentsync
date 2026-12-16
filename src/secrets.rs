@@ -506,7 +506,7 @@ fn redact_inline_secret(value: &str) -> String {
 }
 
 fn has_opaque_inline_secret(value: &str) -> bool {
-    let Some((key, value)) = value.split_once('=').or_else(|| value.split_once(':')) else {
+    let Some((key, _, value)) = split_argument_operand(value) else {
         return false;
     };
     let value = value.trim();
@@ -609,18 +609,7 @@ pub(crate) fn redact_url_for_hash(value: &str) -> String {
     let authority = authority
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host);
-    let safe_authority = if contains_environment_reference(authority) || authority.starts_with('[')
-    {
-        authority.to_string()
-    } else if let Some((host, port)) = authority.rsplit_once(':') {
-        if is_sensitive_key(host) {
-            format!("<redacted>:{port}")
-        } else {
-            authority.to_string()
-        }
-    } else {
-        authority.to_string()
-    };
+    let safe_authority = authority;
     let base_value = if scheme.is_empty() {
         format!("{authority_prefix}{safe_authority}")
     } else {
@@ -631,23 +620,28 @@ pub(crate) fn redact_url_for_hash(value: &str) -> String {
         return base_value;
     };
     let redacted_query = query
-        .split(['&', ';'])
-        .map(|parameter| {
+        .split_inclusive(['&', ';'])
+        .map(|part| {
+            let (parameter, separator) = match part.as_bytes().last() {
+                Some(b'&' | b';') => part.split_at(part.len() - 1),
+                _ => (part, ""),
+            };
             let (key, value) = parameter.split_once('=').unwrap_or((parameter, ""));
             let decoded_value = url::form_urlencoded::parse(format!("value={value}").as_bytes())
                 .next()
                 .map(|(_, value)| value.into_owned())
                 .unwrap_or_else(|| value.to_string());
-            if is_environment_reference(&decoded_value) {
+            let redacted_parameter = if is_environment_reference(&decoded_value) {
                 parameter.to_string()
             } else if is_sensitive_url_query_key(key) && !value.is_empty() {
                 format!("{key}=<redacted>")
             } else {
                 parameter.to_string()
-            }
+            };
+            format!("{redacted_parameter}{separator}")
         })
         .collect::<Vec<_>>()
-        .join("&");
+        .join("");
     if redacted_query.is_empty() {
         base_value
     } else {
@@ -898,6 +892,13 @@ mod tests {
                 "literal was not classified as opaque: {argument}"
             );
         }
+
+        assert!(has_opaque_sensitive_argument(&[
+            "Authorization: Bearer CANARY_LITERAL=${TOKEN_REF}".to_string()
+        ]));
+        assert!(!has_opaque_sensitive_argument(&[
+            "Authorization: Bearer ${TOKEN_REF}".to_string()
+        ]));
     }
 
     #[test]
@@ -1185,6 +1186,38 @@ mod tests {
         ] {
             assert!(!first.contains(canary));
         }
+    }
+
+    #[test]
+    fn test_redact_url_for_hash_preserves_literal_hostnames() {
+        let host_a = redact_url_for_hash("https://auth-a.example.invalid:443/mcp?token=TOKEN_A");
+        let host_b = redact_url_for_hash("https://auth-b.example.invalid:443/mcp?token=TOKEN_B");
+
+        assert_ne!(host_a, host_b);
+        assert_eq!(
+            host_a,
+            "https://auth-a.example.invalid:443?token=<redacted>"
+        );
+        assert_eq!(
+            host_b,
+            "https://auth-b.example.invalid:443?token=<redacted>"
+        );
+    }
+
+    #[test]
+    fn test_redact_url_for_hash_preserves_query_separators() {
+        let semicolon = redact_url_for_hash("https://mcp.example.invalid?mode=read;tenant=blue");
+        let ampersand = redact_url_for_hash("https://mcp.example.invalid?mode=read&tenant=blue");
+
+        assert_ne!(semicolon, ampersand);
+        assert_eq!(
+            semicolon,
+            "https://mcp.example.invalid?mode=read;tenant=blue"
+        );
+        assert_eq!(
+            ampersand,
+            "https://mcp.example.invalid?mode=read&tenant=blue"
+        );
     }
 
     #[test]

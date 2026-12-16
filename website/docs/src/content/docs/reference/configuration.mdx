@@ -90,9 +90,14 @@ plugin = "engineering"
   non-sensitive query values, and reference identities in included URL components, while omitting
   paths, fragments, credentials, and sensitive query values. A path-only change to this field does
   not produce drift. URLs in command arguments use command-argument redaction instead: paths,
-  fragments, credentials, sensitive query values, and reference identities are redacted, while
-  non-sensitive query values remain included. Therefore, path-only or reference-identifier-only
-  changes in URL arguments do not produce drift, but changes to non-sensitive query values can.
+  fragments, credentials, sensitive query values, and reference identities are redacted; non-sensitive
+  query values are included unless the query contains `;`, in which case the entire query is
+  redacted and changes to its values do not produce drift. For URL arguments, changing between two
+  non-empty paths or changing only an unencoded reference identifier does not produce drift; adding
+  or removing a path can produce drift because path presence is retained. Changes to non-sensitive
+  values in queries without `;` can also produce drift.
+  In queries without `;`, percent-encoded environment-reference values in URL arguments (for example,
+  `tenant=%24%7BFOO%7D`) are retained and changing the encoded identifier can produce drift.
   Existing locks may report MCP `url` entries modified once after this normalization change;
   regenerate them to use the new fingerprint. Non-sensitive query values are included in the
   unkeyed digest and may be guessable offline; only the digest is stored, not the normalized URL. Do
