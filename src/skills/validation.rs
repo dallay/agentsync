@@ -1000,6 +1000,7 @@ fn markdown_code_mask(content: &str) -> Vec<bool> {
     let mut offset = 0;
     let mut fence = None;
     let mut list_indents = Vec::<(usize, usize)>::new();
+    let mut indented_code_indent = None;
     let mut previous_line_blank = true;
 
     for raw_line in content.split_inclusive('\n') {
@@ -1010,41 +1011,62 @@ fn markdown_code_mask(content: &str) -> Vec<bool> {
             .unwrap_or_else(|| raw_line.strip_suffix('\n').unwrap_or(raw_line));
         let end = offset + raw_line.len();
 
-        if let Some(active_fence) = fence {
-            mask[offset..end].fill(true);
-            if closes_fence(line, active_fence) {
-                fence = None;
-            }
-        } else if let Some(opening_fence) = opens_fence(line) {
-            mask[offset..end].fill(true);
-            fence = Some(opening_fence);
-        } else if let Some((marker_indent, content_indent)) = list_marker_indentation(line) {
-            while list_indents
-                .last()
-                .is_some_and(|(indent, _)| *indent >= marker_indent)
-            {
-                list_indents.pop();
-            }
-            let code_indent = list_indents
-                .last()
-                .map_or(4, |(_, content_indent)| content_indent + 4);
-            if marker_indent >= code_indent && (list_indents.is_empty() || previous_line_blank) {
-                mask[offset..end].fill(true);
+        let in_indented_code = if fence.is_none() && !line.trim().is_empty() {
+            if let Some(code_indent) = indented_code_indent {
+                if leading_whitespace_columns(line) >= code_indent {
+                    mask[offset..end].fill(true);
+                    true
+                } else {
+                    indented_code_indent = None;
+                    false
+                }
             } else {
-                list_indents.push((marker_indent, content_indent));
+                false
             }
-        } else if !line.trim().is_empty() {
-            let indent = leading_whitespace_columns(line);
-            while list_indents
-                .last()
-                .is_some_and(|(_, content_indent)| indent < *content_indent)
-            {
-                list_indents.pop();
-            }
-            if previous_line_blank
-                && is_indented_code(line, list_indents.last().map(|(_, indent)| *indent))
-            {
+        } else {
+            false
+        };
+
+        if !in_indented_code {
+            if let Some(active_fence) = fence {
                 mask[offset..end].fill(true);
+                if closes_fence(line, active_fence) {
+                    fence = None;
+                }
+            } else if let Some(opening_fence) = opens_fence(line) {
+                mask[offset..end].fill(true);
+                fence = Some(opening_fence);
+            } else if let Some((marker_indent, content_indent)) = list_marker_indentation(line) {
+                while list_indents
+                    .last()
+                    .is_some_and(|(indent, _)| *indent >= marker_indent)
+                {
+                    list_indents.pop();
+                }
+                let code_indent = list_indents
+                    .last()
+                    .map_or(4, |(_, content_indent)| content_indent + 4);
+                if marker_indent >= code_indent && (list_indents.is_empty() || previous_line_blank)
+                {
+                    mask[offset..end].fill(true);
+                    indented_code_indent = Some(code_indent);
+                } else {
+                    list_indents.push((marker_indent, content_indent));
+                }
+            } else if !line.trim().is_empty() {
+                let indent = leading_whitespace_columns(line);
+                while list_indents
+                    .last()
+                    .is_some_and(|(_, content_indent)| indent < *content_indent)
+                {
+                    list_indents.pop();
+                }
+                let list_content_indent = list_indents.last().map(|(_, indent)| *indent);
+                if previous_line_blank && is_indented_code(line, list_content_indent) {
+                    mask[offset..end].fill(true);
+                    indented_code_indent =
+                        Some(list_content_indent.map_or(4, |content_indent| content_indent + 4));
+                }
             }
         }
 
@@ -1824,6 +1846,20 @@ mod tests {
         assert!(report.findings.iter().all(|finding| {
             finding.rule_id != "relative-references" && finding.rule_id != "path-escape"
         }));
+    }
+
+    #[test]
+    fn subsequent_lines_in_indented_code_blocks_are_not_extracted_as_links() {
+        let temp_dir = TempDir::new().unwrap();
+        let skill = temp_dir.path().join("indented-code-block");
+        create_test_skill(
+            &skill,
+            "---\nname: indented-code-block\ndescription: Check multiline indented code.\n---\n\n    first code line\n    [example](missing.md)\n",
+        );
+
+        let report = validate_skill(&skill).unwrap();
+
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
     }
 
     #[test]
