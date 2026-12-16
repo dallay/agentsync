@@ -44,14 +44,10 @@ impl std::fmt::Debug for SecretResolution {
 }
 
 impl SecretResolution {
-    /// Check whether the environment reference was resolved to a value.
     pub fn is_resolved(&self) -> bool {
         self.resolved
     }
 
-    /// Return the classification of the original value.
-    ///
-    /// An unresolved environment reference retains the `EnvironmentReference` classification.
     pub fn classification(&self) -> &SecretClassification {
         &self.classification
     }
@@ -216,13 +212,14 @@ pub fn redact_map_values(values: &BTreeMap<String, String>) -> BTreeMap<String, 
         .collect()
 }
 
-/// Classify values in a BTreeMap, returning the classification instead of the value.
+/// Classify values in a BTreeMap without retaining the original keys or values.
 pub fn classify_map_values(values: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     values
         .iter()
-        .map(|(key, value)| {
+        .enumerate()
+        .map(|(index, (key, value))| {
             (
-                key.clone(),
+                format!("entry_{}", index + 1),
                 match classify_value(key, value) {
                     SecretClassification::EnvironmentReference => "environment-reference".into(),
                     SecretClassification::OpaqueSensitiveLiteral => "redacted-literal".into(),
@@ -241,6 +238,9 @@ pub fn redact_args(args: &[String]) -> Vec<String> {
             if redact_next {
                 redact_next = false;
                 return "<redacted>".into();
+            }
+            if let Some((option, _)) = attached_sensitive_short_value(arg) {
+                return format!("-{option}<redacted>");
             }
             let flag = arg.trim_start_matches('-');
             if flag.starts_with("--") || arg.starts_with('-') {
@@ -285,6 +285,17 @@ fn is_url_argument(value: &str) -> bool {
     value.contains("://") || value.starts_with("//")
 }
 
+fn attached_sensitive_short_value(arg: &str) -> Option<(&str, &str)> {
+    let short_option = arg.strip_prefix('-')?;
+    if short_option.starts_with('-') {
+        return None;
+    }
+
+    let option_length = short_option.chars().next()?.len_utf8();
+    let (option, value) = short_option.split_at(option_length);
+    (!value.is_empty() && is_sensitive_argument_key(option)).then_some((option, value))
+}
+
 /// Redact sensitive arguments while retaining unresolved references for lock hashing.
 pub(crate) fn redact_args_for_hash(args: &[String]) -> Vec<String> {
     let mut redact_next = false;
@@ -297,6 +308,15 @@ pub(crate) fn redact_args_for_hash(args: &[String]) -> Vec<String> {
                 } else {
                     "<redacted>".into()
                 };
+            }
+
+            if let Some((option, value)) = attached_sensitive_short_value(arg) {
+                let value = if is_environment_reference(value) {
+                    value
+                } else {
+                    "<redacted>"
+                };
+                return format!("-{option}{value}");
             }
 
             if arg.starts_with('-') {
@@ -327,8 +347,8 @@ pub(crate) fn redact_args_for_hash(args: &[String]) -> Vec<String> {
             if is_environment_reference(arg) {
                 return arg.clone();
             }
-            if arg.contains("://") {
-                return redact_url_for_hash(arg);
+            if is_url_argument(arg) {
+                return redact_url(arg);
             }
             if let Some((key, value)) = arg.split_once('=')
                 && is_sensitive_key(key)
@@ -372,15 +392,6 @@ fn redact_inline_secret(value: &str) -> String {
 
 /// Redact sensitive information in a URL (credentials, sensitive query params, and fragments).
 pub fn redact_url(value: &str) -> String {
-    redact_url_with_reference_policy(value, false)
-}
-
-/// Redact a URL for lock hashing while retaining unresolved environment references.
-pub(crate) fn redact_url_for_hash(value: &str) -> String {
-    redact_url_with_reference_policy(value, true)
-}
-
-fn redact_url_with_reference_policy(value: &str, preserve_environment_references: bool) -> String {
     let (scheme, rest) = value.split_once("://").unwrap_or(("", value));
     let (authority_prefix, rest) = if scheme.is_empty() {
         match rest.strip_prefix("//") {
@@ -433,17 +444,9 @@ fn redact_url_with_reference_policy(value: &str, preserve_environment_references
                 .map(|parameter| {
                     let (key, val) = parameter.split_once('=').unwrap_or((parameter, ""));
                     if is_sensitive_url_query_key(key) {
-                        if preserve_environment_references && is_environment_reference(val) {
-                            format!("{key}={val}")
-                        } else {
-                            format!("{key}=<redacted>")
-                        }
+                        format!("{key}=<redacted>")
                     } else if is_environment_reference(val) {
-                        if preserve_environment_references {
-                            format!("{key}={val}")
-                        } else {
-                            format!("{key}=<environment-reference-redacted>")
-                        }
+                        format!("{key}=<environment-reference-redacted>")
                     } else {
                         parameter.to_string()
                     }
@@ -507,21 +510,19 @@ pub fn detect_plaintext_secrets(
 
     for (key, value) in env {
         if is_sensitive_key(key) && !is_environment_reference(value) {
-            warnings.push(format!(
-                "Environment variable '{}' contains a plaintext secret; use an environment reference such as ${{{} }}",
-                key,
-                key.to_uppercase()
-            ));
+            warnings.push(
+                "Environment configuration contains a plaintext sensitive value; replace it with an environment reference."
+                    .to_string(),
+            );
         }
     }
 
     for (key, value) in headers {
         if is_sensitive_key(key) && !is_header_environment_reference(value) {
-            warnings.push(format!(
-                "Header '{}' contains a plaintext secret; use an environment reference such as ${{{} }}",
-                key,
-                key.to_uppercase()
-            ));
+            warnings.push(
+                "Header configuration contains a plaintext sensitive value; replace it with an environment reference."
+                    .to_string(),
+            );
         }
     }
 
@@ -646,30 +647,48 @@ mod tests {
     }
 
     #[test]
-    fn test_redact_args_for_hash_preserves_url_references_without_literals() {
-        let reference_a =
-            redact_args_for_hash(&["https://api.example.com/mcp?token=${TOKEN_A}".into()]);
-        let reference_b =
-            redact_args_for_hash(&["https://api.example.com/mcp?token=${TOKEN_B}".into()]);
-        assert_ne!(reference_a, reference_b);
-
-        let literal_a =
-            redact_args_for_hash(
-                &["https://api.example.com/mcp?token=LITERAL_URL_SECRET_A".into()],
-            );
-        let literal_b =
-            redact_args_for_hash(
-                &["https://api.example.com/mcp?token=LITERAL_URL_SECRET_B".into()],
-            );
-        assert_eq!(literal_a, literal_b);
-        assert!(!literal_a[0].contains("LITERAL_URL_SECRET_A"));
-    }
-
-    #[test]
     fn test_redact_args_inline_sensitive() {
         let args = vec!["--token=sk-abc123".to_string()];
         let redacted = redact_args(&args);
         assert_eq!(redacted[0], "--token=<redacted>");
+    }
+
+    #[test]
+    fn test_redact_args_attached_sensitive_short_value() {
+        let args = vec!["-pSHORT_OPTION_SECRET_CANARY".to_string()];
+        let redacted = redact_args(&args);
+
+        assert_eq!(redacted[0], "-p<redacted>");
+        assert!(!redacted[0].contains("SHORT_OPTION_SECRET_CANARY"));
+    }
+
+    #[test]
+    fn test_redact_args_for_hash_attached_sensitive_short_value() {
+        let args = vec![
+            "-pSHORT_OPTION_SECRET_CANARY".to_string(),
+            "-p${SHORT_OPTION_REFERENCE}".to_string(),
+        ];
+        let redacted = redact_args_for_hash(&args);
+
+        assert_eq!(redacted[0], "-p<redacted>");
+        assert_eq!(redacted[1], "-p${SHORT_OPTION_REFERENCE}");
+        assert!(!redacted[0].contains("SHORT_OPTION_SECRET_CANARY"));
+    }
+
+    #[test]
+    fn test_redact_args_for_hash_protocol_relative_url() {
+        let args = vec![
+            "//user:PROTOCOL_RELATIVE_USER_CANARY@example.invalid/path?token=PROTOCOL_RELATIVE_QUERY_CANARY"
+                .to_string(),
+        ];
+        let redacted = redact_args_for_hash(&args);
+
+        assert_eq!(
+            redacted[0],
+            "//<redacted>@example.invalid/<redacted>?token=<redacted>"
+        );
+        assert!(!redacted[0].contains("PROTOCOL_RELATIVE_USER_CANARY"));
+        assert!(!redacted[0].contains("PROTOCOL_RELATIVE_QUERY_CANARY"));
     }
 
     #[test]
@@ -818,12 +837,15 @@ mod tests {
     #[test]
     fn test_detect_plaintext_secrets_env() {
         let mut env = BTreeMap::new();
-        env.insert("api_key".to_string(), "sk-abc123".to_string());
+        let key = "SECRET_IDENTIFIER_CANARY_0089";
+        let secret = "PLAINTEXT_SECRET_CANARY_07cf";
+        env.insert(key.to_string(), secret.to_string());
         env.insert("host".to_string(), "localhost".to_string());
         let headers = BTreeMap::new();
         let warnings = detect_plaintext_secrets(&env, &headers);
         assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("api_key"));
+        assert!(!warnings[0].contains(key));
+        assert!(!warnings[0].contains(secret));
     }
 
     #[test]
@@ -833,7 +855,8 @@ mod tests {
         headers.insert("Authorization".to_string(), "Bearer sk-abc123".to_string());
         let warnings = detect_plaintext_secrets(&env, &headers);
         assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("Authorization"));
+        assert!(!warnings[0].contains("Authorization"));
+        assert!(!warnings[0].contains("sk-abc123"));
     }
 
     #[test]
@@ -878,9 +901,12 @@ mod tests {
         values.insert("token".to_string(), "sk-abc123".to_string());
         values.insert("host".to_string(), "localhost".to_string());
         let classified = classify_map_values(&values);
-        assert_eq!(classified["api_key"], "environment-reference");
-        assert_eq!(classified["token"], "redacted-literal");
-        assert_eq!(classified["host"], "literal-redacted");
+        assert_eq!(classified["entry_1"], "environment-reference");
+        assert_eq!(classified["entry_2"], "literal-redacted");
+        assert_eq!(classified["entry_3"], "redacted-literal");
+        assert!(!classified.contains_key("api_key"));
+        assert!(!classified.contains_key("token"));
+        assert!(!classified.contains_key("host"));
     }
 
     #[test]

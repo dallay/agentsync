@@ -24,7 +24,7 @@ use commands::lock::{LockArgs, run_lock};
 use commands::plugin::{PluginCommand, run_plugin};
 use commands::policy::{PolicyArgs, run_policy};
 use commands::profile::{ProfileArgs, run_profile};
-use commands::skill::{SkillCommand, run_skill};
+use commands::skill::{SkillCommand, SkillTestExitError, run_skill};
 use commands::status::{StatusArgs, run_status};
 use output::{
     human_use_color, init_next_steps_lines, print_header, print_lines,
@@ -38,9 +38,9 @@ fn should_spawn_update_check(command: &Commands) -> bool {
     if matches!(command, Commands::Apply { offline: true, .. }) {
         return false;
     }
-    // `skill list` is a read-only, offline inventory and must not perform network access.
+    // `skill list` and `skill test` are read-only, offline operations.
     if let Commands::Skill { cmd, .. } = command
-        && matches!(cmd, SkillCommand::List { .. })
+        && matches!(cmd, SkillCommand::List { .. } | SkillCommand::Test(_))
     {
         return false;
     }
@@ -288,6 +288,11 @@ fn main() {
         let exit_code = error
             .downcast_ref::<AuditExitError>()
             .map(AuditExitError::exit_code)
+            .or_else(|| {
+                error
+                    .downcast_ref::<SkillTestExitError>()
+                    .map(SkillTestExitError::exit_code)
+            })
             .unwrap_or(1);
         std::process::exit(exit_code);
     }

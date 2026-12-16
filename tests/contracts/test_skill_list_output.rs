@@ -243,6 +243,31 @@ fn skill_list_json_corrupt_registry_reports_redacted_diagnostic_and_fails() {
     assert!(!String::from_utf8_lossy(&output.stdout).contains("not json"));
 }
 
+#[cfg(unix)]
+#[test]
+fn skill_list_json_broken_registry_symlink_is_not_treated_as_absent() {
+    use std::os::unix::fs::symlink;
+
+    let project = TempDir::new().unwrap();
+    let skills = project.path().join(".agents/skills");
+    std::fs::create_dir_all(&skills).unwrap();
+    symlink("REGISTRY_TARGET_CANARY", skills.join("registry.json")).unwrap();
+
+    let output = Command::new(binary())
+        .args(["skill", "--project-root"])
+        .arg(project.path())
+        .args(["list", "--json"])
+        .output()
+        .expect("run agentsync skill list");
+
+    assert!(!output.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["diagnostic_code"], "registry_invalid");
+    assert_eq!(value["skills"], serde_json::json!([]));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("REGISTRY_TARGET_CANARY"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("REGISTRY_TARGET_CANARY"));
+}
+
 #[test]
 fn skill_list_json_reports_duplicate_manifest_ids() {
     let project = TempDir::new().unwrap();

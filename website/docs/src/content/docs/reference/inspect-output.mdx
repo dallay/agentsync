@@ -1,6 +1,6 @@
 ---
 title: Inspect Output
-description: Stable JSON v1 contract for agentsync inspect.
+description: Stable JSON v2 contract for agentsync inspect.
 ---
 
 # `agentsync inspect --json` output
@@ -10,7 +10,7 @@ configuration and filesystem tree. It contains no timestamp.
 
 ## Envelope
 
-- `schema_version`: JSON contract version (`1`).
+- `schema_version`: JSON contract version (`2`).
 - `scope`: always `agentsync-managed`.
 - `agent`: selected configured assistant identifier (lowercase for an unconfigured identifier).
 - `items`: configured instruction, skill, command, and other targets.
@@ -30,7 +30,7 @@ Item states are:
 - `projected`: source exists but the destination is not materialized.
 - `observed`: the materialized destination matches the projection.
 - `conflicted`: the materialized destination differs from the projection, or a collision exists.
-- `unsupported`: reserved for a future capability-specific projection; current v1 reports do not assign this state to targets or items.
+- `unsupported`: reserved for a future capability-specific projection; current v2 reports do not assign this state to targets or items.
 
 `provider_support: "unknown"` means the report does not assert that the provider natively supports
 the semantic capability. This is deliberate; `inspect` does not implement cross-provider adapters.
@@ -48,9 +48,11 @@ error-severity diagnostic returns exit `1`. Invalid CLI arguments use Clap's exi
 
 ## Redaction and limits
 
-Environment and header values are never included. Only keys and value classifications are reported.
-Sensitive argument values and sensitive URL query values are redacted. Existing unmanaged MCP
-configuration is parsed only to obtain server names; its values are not included. `inspect` does not
+Environment and header names and values are never included. Their objects use deterministic
+`entry_N` labels assigned in sorted key order and contain only value classifications
+(`environment-reference`, `redacted-literal`, or `literal-redacted`). Sensitive argument values and
+sensitive URL query values are redacted. Existing unmanaged MCP configuration is parsed only to
+obtain server names; its values are not included. `inspect` does not
 read arbitrary instruction/skill contents into the JSON report, but this is not a general secret scan.
 
 The report describes AgentSync-owned configuration only. Native global, user, organization, and

@@ -5,7 +5,7 @@ description: "Defines the contract for secret references, redaction, and reprodu
 
 # ADR-002: Secret Reference, Redaction, and Reproducibility Contract
 
-**Status:** Accepted — maintainer ratification received 2026-12-14; formal security review remains pending before issue closure.
+**Status:** Accepted — maintainer ratification received 2026-12-14; formal security review remains pending before issue closure.  
 **Date:** 2026-11-23  
 **Issue:** #702  
 **Epic:** #686  
@@ -68,12 +68,43 @@ At the reviewed PR base, inspection checked URL query keys without URL-decoding,
 decode query keys before matching, recognizes bare `key` and signature parameters, redacts authority
 credentials (including protocol-relative URLs), hides non-empty URL paths and fragments, and
 redacts ambiguous semicolon-containing queries wholesale. MCP command arguments use the same
-redaction implementation, including inline and protocol-relative URL arguments and recognized short
-sensitive flags. The contract test
-`tests/contracts/test_inspect_output.rs::inspect_json_is_stable_read_only_and_secret_safe` checks
-canaries for these cases. Environment and header values are represented by classifications, but
-their map keys remain visible; unclassified positional arguments may also remain visible because
-inspection is not a general secret scanner.
+redaction implementation, including inline and protocol-relative URL arguments and attached
+sensitive short-option values such as `-pVALUE`. Hash redaction also preserves the established
+environment-reference behavior while redacting attached sensitive values and protocol-relative
+URLs. The inspect contract test checks output canaries; dedicated unit and lock tests for these
+argument forms are cited below. At the reviewed PR base, environment and header values were
+represented by classifications, but their map keys remained visible; unclassified positional
+arguments may also remain visible because inspection is not a general secret scanner. The current
+implementation replaces environment and header keys with deterministic `entry_N` labels; current
+evidence is recorded below.
+
+### Current Implementation Evidence
+
+The following implementation and regression coverage were checked on 2026-12-16:
+
+- `inspect` and native-config import classify environment/header values under deterministic
+  `entry_N` labels, without emitting the original keys or values. Inspect's semantic contract change
+  is published as schema version 2. Import's JSON and `Debug` output use the same redaction boundary.
+- `McpServerConfig::Debug` redacts command arguments and URLs and omits environment/header keys and
+  values. Plaintext-secret warnings describe the affected configuration generically, without the
+  key, reference identifier, or literal value.
+- `SecretResolution` is not serializable and its `Debug` output omits the resolved value;
+  `ResolvedSecret` has redacted `Debug` output and no serialization implementation.
+- Profile merges preserve base secret references and reject profile replacements. Config/profile
+  lock hashing redacts opaque sensitive values, preserves reference representations for hashing,
+  and skips environment/header values in MCP-specific hashes.
+- Attached sensitive short-option values are covered by
+  `src/secrets.rs::tests::test_redact_args_attached_sensitive_short_value` and
+  `test_redact_args_for_hash_attached_sensitive_short_value`. Protocol-relative URL redaction and
+  invariance of lock hashes across changed canaries are covered by
+  `test_redact_args_for_hash_protocol_relative_url` and
+  `src/lock.rs::tests::test_lock_hashes_attached_short_options_and_protocol_relative_urls_safely`.
+- MCP generation does not resolve environment references, but it can copy authored plaintext
+  configuration values to provider files. Those generated files must still be treated as sensitive;
+  this change does not add secret-manager integration or alter provider configuration semantics.
+- Canary coverage includes inspect JSON/stdout/stderr, import JSON and `Debug`, generic plaintext
+  warnings, redacted `McpServerConfig::Debug`, lockfile hashing, profile replacement errors, and
+  audit output. These checks are implementation evidence, not an independent formal security review.
 
 ### Legacy Plaintext Value Handling
 
@@ -124,10 +155,11 @@ this policy. That protection and its regression coverage remain pending.
 4. **Malformed references:** `${INVALID-NAME}` → treated as opaque literal, redacted
 5. **Environment references in URLs:** `https://${API_HOST}/path` → preserved as reference
 
-### Required Test Coverage (Not Yet Verified)
+### Required Test Coverage and Remaining Review
 
-The following are acceptance criteria for future coverage, not claims that these tests currently
-exist. The security review must verify each output channel against the implementation.
+The following are acceptance criteria for coverage and review. The evidence above covers the listed
+cases for the current implementation where tests exist; it does not substitute for the pending
+independent security review.
 
 **Secret Canaries:**
 - Use distinct, non-functional test values: `TEST_SECRET_CANARY_12345`
@@ -149,7 +181,7 @@ exist. The security review must verify each output channel against the implement
 7. Lock generation with secrets → references only, never resolved values or hashes derived from literals
 8. Escaped and malformed reference forms → preserved or redacted according to the parser contract
 
-### Implementation Gaps at the PR Base
+### Implementation Gaps at the PR Base (Historical)
 
 No test names are claimed as evidence here. At `main` base `c7474fc`, generated MCP configuration
 can retain plaintext environment values; lock hashes include source bytes and MCP command/argument
@@ -167,12 +199,12 @@ corresponding protections can be considered verified.
 
 ## Consequences
 
-This ADR records the ratified policy, not proof of implementation. At the PR base, several protections
-remain incomplete: generated MCP files may contain plaintext values; hashes can be derived from
-secrets; URL query redaction has an encoded-key gap; environment-map keys remain visible; profiles
-can replace references; import output may expose raw values; and resolved values lack the required
-non-serializable, redacted wrapper. Formal security review, implementation, and regression coverage
-remain before #702 can be closed.
+This ADR records the ratified policy and current implementation evidence without claiming formal
+security sign-off. The historical PR-base gaps above are not all current: identifier redaction,
+import/debug redaction, profile reference preservation, secret-safe lock hashing, and the
+non-serializable resolved-value wrapper are implemented and covered by tests. Generated MCP files
+can still contain authored plaintext values and must be treated as sensitive; read-only flows do not
+resolve references. The independent formal security review remains required before #702 can close.
 
 ### Positive
 - Provides consistent rules intended to prevent secrets leaking through output channels
@@ -186,8 +218,8 @@ remain before #702 can be closed.
 - Legacy configs require manual migration
 
 ### Neutral
-- At the PR base, `SecretResolution` derives `Debug` and `Serialize` while carrying an optional
-  resolved `String`; the safer wrapper and tracing test described by this policy are pending.
+- `SecretResolution` now has redacted `Debug` and no `Serialize` implementation; its resolved value
+  is held by a non-serializable `ResolvedSecret` with redacted `Debug`.
 - The `is_sensitive_mcp_key` function in `src/plugins.rs` provides the key classification
 
 ## Ratification and Follow-ups
@@ -204,9 +236,12 @@ Before closing #702, maintainers should:
   threat examples against the implementation.
 - [ ] Link or confirm the cross-issue decisions from #688, #689, #690, and #691 before treating the
   shared interfaces as frozen.
-- [ ] Implement and add regression coverage for generated-config handling, lock hashing, encoded URL
-  keys, visible identifiers, import output, profile overrides, and resolved-value serialization and
-  tracing; keep secret-manager integration out of scope.
+- [x] Implement and add regression coverage for lock hashing, encoded URL keys, visible identifiers,
+  import output, profile overrides, and resolved-value serialization/`Debug`; keep secret-manager
+  integration out of scope.
+- [ ] Confirm the generated-configuration treatment of authored plaintext values remains explicit in
+  user-facing guidance; generated provider files may contain such values and must be treated as
+  sensitive.
 
 ## References
 

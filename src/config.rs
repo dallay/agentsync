@@ -287,7 +287,7 @@ pub enum McpMergeStrategy {
 }
 
 /// Configuration for a single MCP server
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[derive(Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct McpServerConfig {
     /// Command to execute (for stdio transport)
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -316,6 +316,31 @@ pub struct McpServerConfig {
     /// Whether the server is disabled
     #[serde(default, skip_serializing_if = "is_false")]
     pub disabled: bool,
+}
+
+impl std::fmt::Debug for McpServerConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let command = self.command.as_ref().map(|command| {
+            crate::secrets::redact_args(std::slice::from_ref(command))
+                .into_iter()
+                .next()
+                .unwrap_or_default()
+        });
+        let env = format!("<redacted: {} entries>", self.env.len());
+        let url = self.url.as_deref().map(crate::secrets::redact_url);
+        let headers = format!("<redacted: {} entries>", self.headers.len());
+
+        formatter
+            .debug_struct("McpServerConfig")
+            .field("command", &command)
+            .field("args", &crate::secrets::redact_args(&self.args))
+            .field("env", &env)
+            .field("url", &url)
+            .field("headers", &headers)
+            .field("transport_type", &self.transport_type)
+            .field("disabled", &self.disabled)
+            .finish()
+    }
 }
 
 fn is_false(v: &bool) -> bool {
@@ -493,6 +518,41 @@ mod tests {
     // ==========================================================================
     // PARSING TESTS
     // ==========================================================================
+
+    #[test]
+    fn test_mcp_server_debug_redacts_sensitive_values() {
+        let server = McpServerConfig {
+            command: Some("fixture-mcp".to_string()),
+            args: vec!["--token".to_string(), "DEBUG_ARGS_CANARY_6a1e".to_string()],
+            env: BTreeMap::from([(
+                "API_TOKEN".to_string(),
+                "${DEBUG_ENV_CANARY_932b}".to_string(),
+            )]),
+            url: Some("https://example.invalid/path?api_key=DEBUG_URL_CANARY_814c".to_string()),
+            headers: BTreeMap::from([(
+                "Authorization".to_string(),
+                "Bearer DEBUG_HEADER_CANARY_44f9".to_string(),
+            )]),
+            transport_type: None,
+            disabled: false,
+        };
+
+        let debug = format!("{server:?}");
+
+        for canary in [
+            "DEBUG_ARGS_CANARY_6a1e",
+            "DEBUG_ENV_CANARY_932b",
+            "DEBUG_URL_CANARY_814c",
+            "DEBUG_HEADER_CANARY_44f9",
+            "API_TOKEN",
+            "Authorization",
+        ] {
+            assert!(
+                !debug.contains(canary),
+                "debug output exposed {canary}: {debug}"
+            );
+        }
+    }
 
     #[test]
     fn test_parse_minimal_config() {

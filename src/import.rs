@@ -50,13 +50,14 @@ fn redact_import_command(command: &str) -> String {
 
 fn redact_import_env(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     env.iter()
-        .map(|(key, value)| {
+        .enumerate()
+        .map(|(index, (_, value))| {
             let classification = if crate::secrets::is_environment_reference(value) {
                 "environment-reference"
             } else {
                 "<redacted>"
             };
-            (key.clone(), classification.to_string())
+            (format!("entry_{}", index + 1), classification.to_string())
         })
         .collect()
 }
@@ -715,7 +716,8 @@ mod tests {
       "args": ["--api-key", "MCP_IMPORT_ARGUMENT_CANARY_23a1"],
       "env": {
         "API_TOKEN": "MCP_IMPORT_ENV_CANARY_77bd",
-        "TOKEN_REF": "${MCP_IMPORT_REFERENCE_CANARY}"
+        "TOKEN_REF": "${MCP_IMPORT_REFERENCE_CANARY}",
+        "MCP_IMPORT_KEY_IDENTIFIER_CANARY_6d3": "MCP_IMPORT_KEY_VALUE_CANARY"
       }
     }
   }
@@ -731,6 +733,10 @@ mod tests {
             assert!(!output.contains("MCP_IMPORT_ARGUMENT_CANARY_23a1"));
             assert!(!output.contains("MCP_IMPORT_ENV_CANARY_77bd"));
             assert!(!output.contains("MCP_IMPORT_REFERENCE_CANARY"));
+            assert!(!output.contains("API_TOKEN"));
+            assert!(!output.contains("TOKEN_REF"));
+            assert!(!output.contains("MCP_IMPORT_KEY_IDENTIFIER_CANARY_6d3"));
+            assert!(!output.contains("MCP_IMPORT_KEY_VALUE_CANARY"));
         }
         assert!(json.contains("<redacted>"));
         assert!(json.contains("environment-reference"));

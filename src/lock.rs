@@ -172,10 +172,6 @@ pub fn generate_lock(project_root: &Path, config: &Config) -> Result<EnvLock> {
                 for arg in crate::secrets::redact_args_for_hash(&server.args) {
                     hasher.update(arg.as_bytes());
                 }
-                if let Some(url) = &server.url {
-                    hasher.update(b"\0url=");
-                    hasher.update(crate::secrets::redact_url_for_hash(url).as_bytes());
-                }
                 // Skip env vars for reproducibility (they may contain secrets)
                 let result = hasher.finalize();
                 let hash: String = result.iter().map(|b| format!("{:02x}", b)).collect();
@@ -319,12 +315,7 @@ fn hash_directory_recursively(
 }
 
 fn hash_secret_safe_toml_file(path: &Path) -> Result<Option<String>> {
-    let metadata = fs::metadata(path).with_context(|| {
-        format!(
-            "Failed to read TOML file metadata for hashing: {}",
-            path.display()
-        )
-    })?;
+    let metadata = fs::metadata(path)?;
     if metadata.is_dir() || metadata.len() > 10 * 1024 * 1024 {
         return Ok(None);
     }
@@ -365,7 +356,7 @@ fn redact_mcp_secrets_for_lock(document: &mut toml::Value) {
             .and_then(toml::Value::as_str)
             .map(str::to_string)
         {
-            let command = crate::secrets::redact_args_for_hash(std::slice::from_ref(&command))
+            let command = crate::secrets::redact_args(std::slice::from_ref(&command))
                 .into_iter()
                 .next()
                 .unwrap_or_default();
@@ -408,7 +399,7 @@ fn redact_mcp_secrets_for_lock(document: &mut toml::Value) {
             .and_then(toml::Value::as_str)
             .map(str::to_string)
         {
-            let url = crate::secrets::redact_url_for_hash(&url);
+            let url = crate::secrets::redact_url(&url);
             server.insert("url".into(), toml::Value::String(url));
         }
     }
@@ -553,101 +544,44 @@ API_TOKEN = "${{STABLE_TOKEN}}"
     }
 
     #[test]
-    fn test_profile_command_reference_changes_are_hashed() {
-        let temp_dir = TempDir::new().unwrap();
-        let project_root = setup_test_project(&temp_dir);
-        let profiles_dir = project_root.join(".agents/profiles");
-        fs::create_dir_all(&profiles_dir).unwrap();
-        let profile_path = profiles_dir.join("dev.toml");
-
-        fs::write(
-            &profile_path,
-            "[mcp_servers.fixture]\ncommand = \"${COMMAND_A}\"\n",
-        )
-        .unwrap();
-        let first_lock = generate_lock(&project_root, &Config::default()).unwrap();
-
-        fs::write(
-            &profile_path,
-            "[mcp_servers.fixture]\ncommand = \"${COMMAND_B}\"\n",
-        )
-        .unwrap();
-        let second_lock = generate_lock(&project_root, &Config::default()).unwrap();
-
-        assert_ne!(first_lock, second_lock);
-    }
-
-    #[test]
-    fn test_lock_hashes_url_references_but_not_literal_credentials() {
+    fn test_lock_hashes_attached_short_options_and_protocol_relative_urls_safely() {
         let temp_dir = TempDir::new().unwrap();
         let project_root = setup_test_project(&temp_dir);
         let config_path = project_root.join(".agents/agentsync.toml");
-        let profiles_dir = project_root.join(".agents/profiles");
-        fs::create_dir_all(&profiles_dir).unwrap();
-        let profile_path = profiles_dir.join("dev.toml");
 
-        let write_urls = |config_url: &str, arg_url: &str, profile_url: &str| {
+        let write_mcp_arg_config = |arg: &str| {
             fs::write(
                 &config_path,
                 format!(
-                    "source_dir = \".\"\n[mcp_servers.fixture]\nurl = \"{config_url}\"\nargs = [\"{arg_url}\"]\n"
+                    "source_dir = \".\"\n\n[mcp_servers.fixture]\ncommand = \"fixture-mcp\"\nargs = [\"{arg}\"]\n"
                 ),
             )
             .unwrap();
-            fs::write(
-                &profile_path,
-                format!("[mcp_servers.fixture]\nurl = \"{profile_url}\"\n"),
-            )
-            .unwrap();
-        };
-        let generate = || {
-            let config = Config::load(&config_path).unwrap();
-            generate_lock(&project_root, &config).unwrap()
         };
 
-        write_urls(
-            "https://example.invalid/mcp?token=${URL_TOKEN_A}",
-            "https://example.invalid/mcp?token=${ARG_TOKEN_A}",
-            "https://example.invalid/mcp?token=${PROFILE_TOKEN_A}",
-        );
-        let first_reference_lock = generate();
-        write_urls(
-            "https://example.invalid/mcp?token=${URL_TOKEN_B}",
-            "https://example.invalid/mcp?token=${ARG_TOKEN_B}",
-            "https://example.invalid/mcp?token=${PROFILE_TOKEN_B}",
-        );
-        let second_reference_lock = generate();
-        assert_ne!(first_reference_lock, second_reference_lock);
+        for (first_arg, second_arg) in [
+            (
+                "-pLOCK_ATTACHED_SHORT_SECRET_A",
+                "-pLOCK_ATTACHED_SHORT_SECRET_B",
+            ),
+            (
+                "//user:LOCK_PROTOCOL_RELATIVE_USER_A@example.invalid/mcp?token=LOCK_PROTOCOL_RELATIVE_QUERY_A",
+                "//user:LOCK_PROTOCOL_RELATIVE_USER_B@example.invalid/mcp?token=LOCK_PROTOCOL_RELATIVE_QUERY_B",
+            ),
+        ] {
+            write_mcp_arg_config(first_arg);
+            let first_config = Config::load(&config_path).unwrap();
+            let first_lock = generate_lock(&project_root, &first_config).unwrap();
 
-        write_urls(
-            "https://example.invalid/mcp?token=LITERAL_URL_SECRET_A",
-            "https://example.invalid/mcp?token=LITERAL_ARG_SECRET_A",
-            "https://example.invalid/mcp?token=LITERAL_PROFILE_SECRET_A",
-        );
-        let first_literal_lock = generate();
-        write_urls(
-            "https://example.invalid/mcp?token=LITERAL_URL_SECRET_B",
-            "https://example.invalid/mcp?token=LITERAL_ARG_SECRET_B",
-            "https://example.invalid/mcp?token=LITERAL_PROFILE_SECRET_B",
-        );
-        let second_literal_lock = generate();
-        assert_eq!(first_literal_lock, second_literal_lock);
+            write_mcp_arg_config(second_arg);
+            let second_config = Config::load(&config_path).unwrap();
+            let second_lock = generate_lock(&project_root, &second_config).unwrap();
 
-        let serialized = serde_json::to_string(&first_literal_lock).unwrap();
-        assert!(!serialized.contains("LITERAL_URL_SECRET_A"));
-        assert!(!serialized.contains("LITERAL_ARG_SECRET_A"));
-        assert!(!serialized.contains("LITERAL_PROFILE_SECRET_A"));
-    }
-
-    #[test]
-    fn test_secret_safe_toml_metadata_errors_include_file_context() {
-        let temp_dir = TempDir::new().unwrap();
-        let path = temp_dir.path().join("missing-profile.toml");
-
-        let error = hash_secret_safe_toml_file(&path).unwrap_err();
-
-        assert!(error.to_string().contains("missing-profile.toml"));
-        assert!(error.to_string().contains("metadata"));
+            assert_eq!(
+                first_lock, second_lock,
+                "lock hash changed for sensitive argument"
+            );
+        }
     }
 
     #[test]

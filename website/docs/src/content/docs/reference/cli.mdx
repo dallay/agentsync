@@ -332,6 +332,29 @@ agentsync skill list --json
 
 `--json` writes a stable JSON object to stdout with `schema_version: 1`, `skills`, and `diagnostics`. Each skill reports `id`, `path`, `source_kind` (`direct`, `plugin`, `manual/untracked`, or `unknown`), nullable `version` and `provenance`, and `state` (`installed`, `missing`, `missing_manifest`, `malformed`, `duplicate_id`, or `broken_symlink`). Diagnostics are separate from inventory entries in the JSON response. A malformed or missing individual skill does not fail the command. A present but unreadable or invalid `registry.json` returns exit code `1`; with `--json`, stdout contains the same top-level JSON shape and a redacted `registry_invalid` diagnostic, while the error details go to stderr. Filesystem scan failures use a distinct `inventory_unreadable` diagnostic and also return exit code `1`. An absent registry is recoverable and unregistered skill directories are listed as `manual/untracked`. An empty or absent skills directory returns exit code `0` and a successful empty list. Human-readable warnings are written to stderr. Duplicate manifest IDs receive the `duplicate_id` state and a diagnostic; broken symlinks receive the `broken_symlink` state. A skill directory without `SKILL.md` receives the `missing_manifest` state.
 
+#### `test`
+
+Validate a local skill directory or an installed skill ID in `.agents/skills/` without network
+access or filesystem changes.
+
+```bash
+agentsync skill test <PATH|ID> [--json]
+```
+
+- `--json`: Write a diagnostic report to stdout using schema version `1`.
+- Exit code `0`: no error findings (warnings may still be present).
+- Exit code `1`: validation completed with error findings.
+- Exit code `2`: the target could not be validated or the bounded scan was incomplete.
+
+The validator parses YAML frontmatter as a mapping and requires a valid `name` matching the skill
+directory plus a `description` of 1–1024 characters. It also checks optional `compatibility`,
+`metadata`, `license`, and `allowed-tools` field types. Local Markdown links and supported
+`reference`, `file`, and `path` frontmatter values are checked; broken references and paths escaping
+the skill directory are errors with source locations. Scans are bounded and do not follow symbolic
+links. `version` is not validated by this command; see the
+<BaseLink href="/guides/skills/#version-requirement-for-updates">Skills guide</BaseLink> for how
+installation and update handle it.
+
 #### `registry`
 
 Validate and refresh the maintainer curated registry.
@@ -570,7 +593,7 @@ agentsync inspect --agent <id> [--json] [--strict] [--project-root <path>]
 
 **Flags**:
 - `--agent <id>`: Required. Selects one configured assistant, such as `opencode` or `codex`.
-- `--json`: Emit compact, deterministic JSON v1 on stdout.
+- `--json`: Emit compact, deterministic JSON v2 on stdout.
 - `--strict`: Exit with code `1` if the report contains an error-severity diagnostic.
 - `-p, --project-root <path>`: Project root; defaults to the current directory.
 
@@ -589,9 +612,11 @@ plugin contributions require approval in `plugins.allowed_mcp`. A differing expl
 collision is rejected by `apply`. Existing destination entries are preserved or replaced according
 to the configured merge strategy. Existing unmanaged server values are never emitted.
 
-Environment and header values are never included in the report. The output includes variable/header
-names and a value classification only. Do not treat the report as a secret scanner for arbitrary
-instruction or skill content.
+Environment and header names and values are omitted; their objects use deterministic `entry_N`
+labels and contain value classifications only. Project paths that escape the project root are shown
+as `<outside-project>`. Relative observed symlink targets are preserved only when they resolve
+lexically inside the project. Do not treat the report as a secret scanner for arbitrary instruction or skill
+content.
 
 Examples:
 - `agentsync inspect --agent opencode`

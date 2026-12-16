@@ -282,6 +282,24 @@ agentsync skill list --json
 
 `--json` escribe en stdout un objeto JSON estable con `schema_version: 1`, `skills` y `diagnostics`. Cada skill informa `id`, `path`, `source_kind` (`direct`, `plugin`, `manual/untracked` o `unknown`), `version` y `provenance` anulables, y `state` (`installed`, `missing`, `missing_manifest`, `malformed`, `duplicate_id` o `broken_symlink`). Los diagnósticos se separan de las entradas del inventario. Una skill individual mal formada o ausente no hace fallar el comando. Si `registry.json` existe, pero no se puede leer o no es válido, el comando devuelve código `1`; con `--json`, stdout contiene la misma estructura de nivel superior e incluye un diagnóstico `registry_invalid` redactado, mientras que los detalles del error se escriben en stderr. Los errores de lectura del sistema de archivos usan el diagnóstico distinto `inventory_unreadable` y también devuelven código `1`. Si no existe el registro, la situación se puede recuperar y los directorios de skills sin registrar aparecen como `manual/untracked`. Si el directorio de skills no existe o está vacío, el comando devuelve código `0` y una lista vacía. Las advertencias legibles por personas se escriben en stderr. Los IDs de manifiesto duplicados reciben el estado `duplicate_id` y un diagnóstico; los symlinks rotos reciben `broken_symlink`; los directorios sin `SKILL.md` reciben `missing_manifest`.
 
+#### `test`
+
+Valida una skill local o un ID instalado sin acceder a la red ni modificar archivos.
+
+```bash
+agentsync skill test <PATH|ID> [--json]
+```
+
+- `--json`: escribe un informe de diagnósticos con `schema_version: 1`.
+- Código `0`: no hay errores de validación (puede haber advertencias).
+- Código `1`: la validación terminó y encontró errores.
+- Código `2`: no se pudo validar el destino o el recorrido acotado quedó incompleto.
+
+Comprueba el frontmatter YAML, los campos requeridos `name` y `description`, los enlaces Markdown
+locales y los escapes de ruta. El escaneo tiene límites y no sigue symlinks. La guía de
+<BaseLink href="/guides/skills/">skills</BaseLink> describe los requisitos de metadatos y las reglas
+de referencias.
+
 #### `registry`
 
 Valida y actualiza el registro curado por los mantenedores.
@@ -504,7 +522,7 @@ agentsync inspect --agent <id> [--json] [--strict] [--project-root <path>]
 **Flags**:
 
 - `--agent <id>`: obligatorio. Selecciona un asistente configurado, como `opencode` o `codex`.
-- `--json`: emite JSON v1 compacto y determinista en stdout.
+- `--json`: emite JSON v2 compacto y determinista en stdout.
 - `--strict`: termina con código `1` si el informe contiene un diagnóstico con severidad de error.
 - `-p, --project-root <path>`: raíz del proyecto; de forma predeterminada usa el directorio actual.
 
@@ -514,7 +532,7 @@ El informe separa la configuración declarada, los destinos planificados, el est
 
 Los informes MCP muestran declaraciones explícitas, contribuciones de plugins aprobadas o pendientes, servidores deshabilitados y nombres de servidores existentes en el destino. Las declaraciones MCP explícitas del proyecto son la entrada base; las contribuciones de plugins requieren aprobación en `plugins.allowed_mcp`. `apply` rechaza una colisión de nombres entre una declaración explícita y un plugin si sus definiciones difieren. Las entradas existentes del destino se conservan o reemplazan según la estrategia de combinación configurada. Nunca se incluyen valores existentes de servidores que AgentSync no administra.
 
-El informe nunca incluye valores de variables de entorno ni de encabezados. Solo contiene los nombres de las variables y los encabezados, y una clasificación de sus valores. No uses el informe como detector de secretos en instrucciones o contenido arbitrario de skills.
+El informe omite los nombres y valores de variables de entorno y encabezados; sus objetos usan etiquetas deterministas `entry_N` y solo incluyen clasificaciones de valores. Las rutas que salen de la raíz del proyecto se muestran como `<outside-project>`. Los destinos relativos observados de symlinks se conservan solo si se resuelven léxicamente dentro del proyecto. No uses el informe como detector de secretos en instrucciones o contenido arbitrario de skills.
 
 Ejemplos:
 
