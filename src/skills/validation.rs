@@ -1000,6 +1000,7 @@ fn markdown_code_mask(content: &str) -> Vec<bool> {
     let mut offset = 0;
     let mut fence = None;
     let mut list_indents = Vec::<(usize, usize)>::new();
+    let mut previous_line_blank = true;
 
     for raw_line in content.split_inclusive('\n') {
         let line = raw_line
@@ -1024,7 +1025,14 @@ fn markdown_code_mask(content: &str) -> Vec<bool> {
             {
                 list_indents.pop();
             }
-            list_indents.push((marker_indent, content_indent));
+            let code_indent = list_indents
+                .last()
+                .map_or(4, |(_, content_indent)| content_indent + 4);
+            if marker_indent >= code_indent && (list_indents.is_empty() || previous_line_blank) {
+                mask[offset..end].fill(true);
+            } else {
+                list_indents.push((marker_indent, content_indent));
+            }
         } else if !line.trim().is_empty() {
             let indent = leading_whitespace_columns(line);
             while list_indents
@@ -1033,11 +1041,14 @@ fn markdown_code_mask(content: &str) -> Vec<bool> {
             {
                 list_indents.pop();
             }
-            if is_indented_code(line, list_indents.last().map(|(_, indent)| *indent)) {
+            if previous_line_blank
+                && is_indented_code(line, list_indents.last().map(|(_, indent)| *indent))
+            {
                 mask[offset..end].fill(true);
             }
         }
 
+        previous_line_blank = line.trim().is_empty();
         offset = end;
     }
 
@@ -1065,7 +1076,7 @@ fn markdown_code_mask(content: &str) -> Vec<bool> {
 
     let mut index = 0;
     while index + 4 <= bytes.len() {
-        if mask[index] || is_escaped(bytes, index) || &bytes[index..index + 4] != b"<!--" {
+        if mask[index] || &bytes[index..index + 4] != b"<!--" || is_escaped(bytes, index) {
             index += 1;
             continue;
         }
@@ -1784,7 +1795,7 @@ mod tests {
         let skill = temp_dir.path().join("ordered-list-links");
         create_test_skill(
             &skill,
-            "---\nname: ordered-list-links\ndescription: Check list continuation links.\n---\n1. Item\n    [missing](missing.md)\n       [code-only](code-only.md)\n",
+            "---\nname: ordered-list-links\ndescription: Check list continuation links.\n---\n1. Item\n    [missing](missing.md)\n       [continuation](continuation.md)\n\n       [code-only](code-only.md)\n",
         );
 
         let report = validate_skill(&skill).unwrap();
@@ -1794,8 +1805,25 @@ mod tests {
             .filter(|finding| finding.rule_id == "relative-references")
             .collect::<Vec<_>>();
 
-        assert_eq!(findings.len(), 1);
+        assert_eq!(findings.len(), 2);
         assert_eq!(findings[0].span.as_ref().map(|span| span.line), Some(6));
+        assert_eq!(findings[1].span.as_ref().map(|span| span.line), Some(7));
+    }
+
+    #[test]
+    fn indented_code_list_markers_are_not_extracted_as_links() {
+        let temp_dir = TempDir::new().unwrap();
+        let skill = temp_dir.path().join("indented-code-list-marker");
+        create_test_skill(
+            &skill,
+            "---\nname: indented-code-list-marker\ndescription: Check indented code markers.\n---\n    - [example](missing.md)\n",
+        );
+
+        let report = validate_skill(&skill).unwrap();
+
+        assert!(report.findings.iter().all(|finding| {
+            finding.rule_id != "relative-references" && finding.rule_id != "path-escape"
+        }));
     }
 
     #[test]
@@ -1836,6 +1864,16 @@ mod tests {
 
         assert_eq!(references.len(), 1);
         assert_eq!(references[0].span.as_ref().map(|span| span.line), Some(5));
+    }
+
+    #[test]
+    fn large_backslash_runs_do_not_trigger_repeated_escape_scans() {
+        let content = "\\".repeat(1024 * 1024);
+
+        let mask = markdown_code_mask(&content);
+
+        assert_eq!(mask.len(), content.len());
+        assert!(mask.iter().all(|masked| !masked));
     }
 
     #[test]
@@ -1926,7 +1964,7 @@ mod tests {
             "`[inline code](../outside.md)`\n",
             "```markdown\n[code block](../outside.md)\n```\n",
             "[inside](docs/../inside.md)\n",
-            "[outside](../outside.md)\n",
+            "[outside](../outside.md)\n\n",
             "    [indented code](../outside.md)\n"
         );
         create_test_skill(&skill, content);
