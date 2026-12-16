@@ -274,14 +274,14 @@ impl ValidationRule for RequiredFieldsRule {
                 },
                 None,
             )),
-            None => findings.push(diagnostic(
+            None => findings.push(diagnostic_with_fingerprint_component(
                 self.rule_id(),
                 self.default_severity(),
                 path,
                 &self.root,
                 Some(frontmatter_field_span(content, &frontmatter, "name")),
+                "missing:name",
                 "SKILL.md frontmatter is missing required string field 'name'.",
-                None,
             )),
         }
 
@@ -297,14 +297,14 @@ impl ValidationRule for RequiredFieldsRule {
                 "SKILL.md 'description' must be a non-empty string of at most 1024 characters.",
                 None,
             )),
-            None => findings.push(diagnostic(
+            None => findings.push(diagnostic_with_fingerprint_component(
                 self.rule_id(),
                 self.default_severity(),
                 path,
                 &self.root,
                 Some(frontmatter_field_span(content, &frontmatter, "description")),
+                "missing:description",
                 "SKILL.md frontmatter is missing required string field 'description'.",
-                None,
             )),
         }
 
@@ -342,11 +342,12 @@ impl ValidationRule for RequiredFieldsRule {
             }
         }
 
-        if let Some(metadata) = fields.get("metadata")
-            && !metadata
+        if fields.get("metadata").is_some_and(|metadata| {
+            !metadata
                 .as_object()
                 .is_some_and(|metadata| metadata.values().all(Value::is_string))
-        {
+                || !metadata_keys_are_strings(frontmatter.yaml)
+        }) {
             findings.push(diagnostic(
                 self.rule_id(),
                 self.default_severity(),
@@ -534,6 +535,58 @@ fn parse_skill_frontmatter(content: &str) -> Result<(Frontmatter<'_>, Value), Fr
     Ok((frontmatter, value))
 }
 
+fn metadata_keys_are_strings(yaml: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct MetadataKeyValidation {
+        #[serde(default)]
+        metadata: Option<std::collections::BTreeMap<StringYamlKey, serde::de::IgnoredAny>>,
+    }
+
+    let Ok(validation) = serde_saphyr::from_str_with_options::<MetadataKeyValidation>(
+        yaml,
+        serde_saphyr::options! { strict_booleans: true },
+    ) else {
+        return false;
+    };
+    validation.metadata.is_some()
+}
+
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+struct StringYamlKey(String);
+
+impl<'de> serde::Deserialize<'de> for StringYamlKey {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct StringYamlKeyVisitor;
+
+        impl serde::de::Visitor<'_> for StringYamlKeyVisitor {
+            type Value = StringYamlKey;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a string YAML mapping key")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(StringYamlKey(value.to_owned()))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(StringYamlKey(value))
+            }
+        }
+
+        deserializer.deserialize_any(StringYamlKeyVisitor)
+    }
+}
+
 fn extract_frontmatter(content: &str) -> Result<Frontmatter<'_>, FrontmatterError> {
     let mut offset = 0;
     let mut yaml_offset = 0;
@@ -604,6 +657,22 @@ fn diagnostic(
         message: message.into(),
         evidence,
     }
+}
+
+fn diagnostic_with_fingerprint_component(
+    rule_id: &str,
+    severity: Severity,
+    path: &Path,
+    root: &Path,
+    span: Option<Span>,
+    fingerprint_component: &str,
+    message: &str,
+) -> Diagnostic {
+    let mut diagnostic = diagnostic(rule_id, severity, path, root, span, message, None);
+    let fingerprint_rule = format!("{rule_id}:{fingerprint_component}");
+    let fingerprint_path = path.strip_prefix(root).unwrap_or(path).to_string_lossy();
+    diagnostic.fingerprint = fingerprint(&fingerprint_rule, &fingerprint_path, &diagnostic.span);
+    diagnostic
 }
 
 fn frontmatter_field_span(content: &str, frontmatter: &Frontmatter<'_>, field: &str) -> Span {
@@ -827,8 +896,89 @@ fn opens_fence(line: &str) -> Option<(u8, usize)> {
     (end - start >= 3).then_some((marker, end - start))
 }
 
-fn is_indented_code(line: &str) -> bool {
-    line.starts_with("    ") || line.starts_with('\t')
+fn leading_whitespace_columns(line: &str) -> usize {
+    let mut columns = 0;
+    for byte in line.bytes() {
+        match byte {
+            b' ' => columns += 1,
+            b'\t' => columns += 4 - columns % 4,
+            _ => break,
+        }
+    }
+    columns
+}
+
+fn list_marker_indentation(line: &str) -> Option<(usize, usize)> {
+    let bytes = line.as_bytes();
+    let mut marker_start = 0;
+    let mut marker_indent = 0;
+    while let Some(byte) = bytes.get(marker_start) {
+        match byte {
+            b' ' => {
+                marker_indent += 1;
+                marker_start += 1;
+            }
+            b'\t' => {
+                marker_indent += 4 - marker_indent % 4;
+                marker_start += 1;
+            }
+            _ => break,
+        }
+    }
+
+    let marker_end = match bytes.get(marker_start)? {
+        b'-' | b'+' | b'*' => marker_start + 1,
+        b'0'..=b'9' => {
+            let mut end = marker_start;
+            while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+                end += 1;
+            }
+            if !matches!(bytes.get(end), Some(b'.' | b')')) {
+                return None;
+            }
+            end + 1
+        }
+        _ => return None,
+    };
+    if !bytes
+        .get(marker_end)
+        .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
+    {
+        return None;
+    }
+
+    let mut padding_end = marker_end;
+    let mut padding_columns = 0;
+    while let Some(byte) = bytes.get(padding_end) {
+        match byte {
+            b' ' => {
+                padding_columns += 1;
+                padding_end += 1;
+            }
+            b'\t' => {
+                padding_columns +=
+                    4 - (marker_indent + marker_end - marker_start + padding_columns) % 4;
+                padding_end += 1;
+            }
+            _ => break,
+        }
+    }
+    if padding_columns == 0 {
+        return None;
+    }
+    if padding_columns > 4 {
+        padding_columns = 1;
+    }
+
+    Some((
+        marker_indent,
+        marker_indent + marker_end - marker_start + padding_columns,
+    ))
+}
+
+fn is_indented_code(line: &str, list_content_indent: Option<usize>) -> bool {
+    let indent = leading_whitespace_columns(line);
+    indent >= list_content_indent.map_or(4, |content_indent| content_indent + 4)
 }
 
 fn closes_fence(line: &str, fence: (u8, usize)) -> bool {
@@ -849,6 +999,7 @@ fn markdown_code_mask(content: &str) -> Vec<bool> {
     let mut mask = vec![false; bytes.len()];
     let mut offset = 0;
     let mut fence = None;
+    let mut list_indents = Vec::<(usize, usize)>::new();
 
     for raw_line in content.split_inclusive('\n') {
         let line = raw_line
@@ -866,8 +1017,25 @@ fn markdown_code_mask(content: &str) -> Vec<bool> {
         } else if let Some(opening_fence) = opens_fence(line) {
             mask[offset..end].fill(true);
             fence = Some(opening_fence);
-        } else if is_indented_code(line) {
-            mask[offset..end].fill(true);
+        } else if let Some((marker_indent, content_indent)) = list_marker_indentation(line) {
+            while list_indents
+                .last()
+                .is_some_and(|(indent, _)| *indent >= marker_indent)
+            {
+                list_indents.pop();
+            }
+            list_indents.push((marker_indent, content_indent));
+        } else if !line.trim().is_empty() {
+            let indent = leading_whitespace_columns(line);
+            while list_indents
+                .last()
+                .is_some_and(|(_, content_indent)| indent < *content_indent)
+            {
+                list_indents.pop();
+            }
+            if is_indented_code(line, list_indents.last().map(|(_, indent)| *indent)) {
+                mask[offset..end].fill(true);
+            }
         }
 
         offset = end;
@@ -1303,6 +1471,37 @@ mod tests {
     }
 
     #[test]
+    fn metadata_requires_string_yaml_keys() {
+        let temp_dir = TempDir::new().unwrap();
+        let numeric_key = temp_dir.path().join("numeric-key");
+        create_test_skill(
+            &numeric_key,
+            "---\nname: numeric-key\ndescription: Check metadata keys.\nmetadata: {42: owner}\n---\n",
+        );
+
+        let numeric_report = validate_skill(&numeric_key).unwrap();
+        assert!(numeric_report.findings.iter().any(|finding| {
+            finding.rule_id == "required-fields"
+                && finding.message
+                    == "SKILL.md 'metadata' must be a mapping of string keys to string values."
+        }));
+
+        let string_key = temp_dir.path().join("string-key");
+        create_test_skill(
+            &string_key,
+            "---\nname: string-key\ndescription: Check metadata keys.\nmetadata: {\"42\": owner}\n---\n",
+        );
+
+        let string_report = validate_skill(&string_key).unwrap();
+        assert!(
+            !string_report
+                .findings
+                .iter()
+                .any(|finding| finding.rule_id == "required-fields")
+        );
+    }
+
+    #[test]
     fn oversized_root_manifest_is_not_reported_as_missing() {
         let temp_dir = TempDir::new().unwrap();
         let skill = temp_dir.path().join("oversized-skill");
@@ -1343,6 +1542,23 @@ mod tests {
             .filter(|f| f.rule_id == "manifest-frontmatter")
             .collect::<Vec<_>>();
         assert!(!frontmatter_errors.is_empty());
+    }
+
+    #[test]
+    fn missing_required_fields_have_distinct_fingerprints() {
+        let temp_dir = TempDir::new().unwrap();
+        let skill = temp_dir.path().join("missing-required-fields");
+        create_test_skill(&skill, "---\nmetadata: {}\n---\n");
+
+        let report = validate_skill(&skill).unwrap();
+        let findings = report
+            .findings
+            .iter()
+            .filter(|finding| finding.rule_id == "required-fields")
+            .collect::<Vec<_>>();
+
+        assert_eq!(findings.len(), 2);
+        assert_ne!(findings[0].fingerprint, findings[1].fingerprint);
     }
 
     #[test]
@@ -1560,6 +1776,26 @@ mod tests {
             Some(column)
         );
         assert_eq!(report.findings.len(), 1);
+    }
+
+    #[test]
+    fn ordered_list_continuations_are_not_masked_as_indented_code() {
+        let temp_dir = TempDir::new().unwrap();
+        let skill = temp_dir.path().join("ordered-list-links");
+        create_test_skill(
+            &skill,
+            "---\nname: ordered-list-links\ndescription: Check list continuation links.\n---\n1. Item\n    [missing](missing.md)\n       [code-only](code-only.md)\n",
+        );
+
+        let report = validate_skill(&skill).unwrap();
+        let findings = report
+            .findings
+            .iter()
+            .filter(|finding| finding.rule_id == "relative-references")
+            .collect::<Vec<_>>();
+
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].span.as_ref().map(|span| span.line), Some(6));
     }
 
     #[test]

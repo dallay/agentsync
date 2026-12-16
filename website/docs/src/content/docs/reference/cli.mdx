@@ -348,7 +348,7 @@ agentsync skill test <PATH|ID> [--json]
 
 The validator parses YAML frontmatter as a mapping and requires a valid `name` matching the skill
 directory plus a `description` of 1–1024 characters. It also checks optional `compatibility`,
-`metadata`, `license`, and `allowed-tools` field types. Local Markdown links and supported
+`metadata`, `license`, and `allowed-tools` field types. Markdown links in `SKILL.md` and supported
 `reference`, `file`, and `path` frontmatter values are checked; broken references and paths escaping
 the skill directory are errors with source locations. Scans are bounded and do not follow symbolic
 links. `version` is not validated by this command; see the

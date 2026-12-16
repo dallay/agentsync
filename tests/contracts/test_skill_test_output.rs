@@ -210,7 +210,7 @@ fn skill_test_json_accepts_skill_id_and_passes_clean_skill() {
     .unwrap();
 
     let output = Command::new(binary())
-        .args(["skill", "--project-root"])
+        .args(["--log-level", "off", "skill", "--project-root"])
         .arg(project.path())
         .args(["test", "example-skill", "--json"])
         .output()
