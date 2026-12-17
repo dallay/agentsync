@@ -534,7 +534,7 @@ mod tests {
             ),
             headers: BTreeMap::from([(
                 "Authorization".to_string(),
-                "Bearer DEBUG_HEADER_CANARY_44f9".to_string(),
+                "DEBUG_HEADER_CANARY_44f9 (not a credential)".to_string(),
             )]),
             transport_type: None,
             disabled: false,

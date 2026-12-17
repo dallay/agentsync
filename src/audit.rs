@@ -1961,16 +1961,25 @@ source = "../../../etc/passwd"
 
     #[test]
     fn mcp_server_audit_detects_short_argument_and_url_secrets_without_exposing_values() {
+        // Construct a reserved-domain URL with inert, test-only values.
+        let mut fixture_url = url::Url::parse("https://example.invalid/mcp").unwrap();
+        fixture_url
+            .set_username("MCP_URL_USER_SECRET_4a1f")
+            .unwrap();
+        fixture_url
+            .set_password(Some("MCP_URL_PASSWORD_SECRET_88de"))
+            .unwrap();
+        fixture_url
+            .query_pairs_mut()
+            .append_pair("token", "MCP_URL_QUERY_SECRET_571c");
+
         let server = McpServerConfig {
             command: Some("fixture-server".to_string()),
             args: vec!["-pSYNTHETIC_SHORT_ARGUMENT_SECRET_7e21".to_string()],
             env: BTreeMap::new(),
             headers: BTreeMap::new(),
             disabled: false,
-            url: Some(
-                "https://MCP_URL_USER_SECRET_4a1f:MCP_URL_PASSWORD_SECRET_88de@example.invalid/mcp?token=MCP_URL_QUERY_SECRET_571c"
-                    .to_string(),
-            ),
+            url: Some(fixture_url.into()),
             transport_type: None,
         };
 
