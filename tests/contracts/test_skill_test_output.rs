@@ -202,6 +202,10 @@ fn skill_test_json_accepts_skill_id_and_passes_clean_skill() {
         &skill,
         "---\nname: example-skill\ndescription: An example skill.\n---\nA skill.\n",
     );
+    write_skill(
+        &project.path().join("example-skill"),
+        "This colliding working-directory path is not a valid skill.\n",
+    );
     let execution_marker = project.path().join("skill-test-executed");
     std::fs::write(
         skill.join("setup.sh"),
@@ -210,6 +214,7 @@ fn skill_test_json_accepts_skill_id_and_passes_clean_skill() {
     .unwrap();
 
     let output = Command::new(binary())
+        .current_dir(project.path())
         .args(["--log-level", "off", "skill", "--project-root"])
         .arg(project.path())
         .args(["test", "example-skill", "--json"])
@@ -271,7 +276,7 @@ fn skill_test_rejects_non_utf8_manifest_content() {
     assert_eq!(output.status.code(), Some(1));
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let finding = &report["findings"][0];
-    assert_eq!(finding["rule_id"], "manifest-frontmatter");
+    assert_eq!(finding["rule_id"], "manifest-encoding");
     assert_eq!(finding["message"], "SKILL.md is not valid UTF-8.");
 }
 
@@ -425,4 +430,52 @@ fn skill_test_json_preserves_partial_findings_and_uses_exit_code_two() {
             .any(|finding| finding["rule_id"] == "traversal-symlink")
     );
     assert_eq!(value["summary"]["error"], 2);
+}
+
+#[test]
+fn skill_test_dot_from_inside_skill_directory_passes() {
+    let project = TempDir::new().unwrap();
+    let skill = project.path().join("example-skill");
+    write_skill(
+        &skill,
+        "---\nname: example-skill\ndescription: An example skill.\n---\nA skill.\n",
+    );
+
+    let output = Command::new(binary())
+        .args(["skill", "test", ".", "--json"])
+        .current_dir(&skill)
+        .output()
+        .expect("run agentsync skill test from inside skill directory");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_skill_test_report_contract(&value, "current-directory skill target");
+    assert_eq!(value["findings"], serde_json::json!([]));
+}
+
+#[test]
+fn skill_test_human_output_includes_source_line_and_column() {
+    let project = TempDir::new().unwrap();
+    let skill = project.path().join("human-skill");
+    write_skill(
+        &skill,
+        "---\nname: mismatched-name\ndescription: Name mismatch.\n---\n",
+    );
+
+    let output = Command::new(binary())
+        .args(["skill", "test"])
+        .arg(&skill)
+        .output()
+        .expect("run agentsync skill test");
+
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(&format!("{}:2:1:", skill.join("SKILL.md").display())),
+        "{stdout}"
+    );
 }
