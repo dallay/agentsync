@@ -1,6 +1,6 @@
 ---
 title: Salida de inspect
-description: Contrato estable JSON v1 para la salida de agentsync inspect.
+description: Contrato estable JSON v2 para la salida de agentsync inspect.
 ---
 
 # Salida de `agentsync inspect --json`
@@ -9,7 +9,7 @@ description: Contrato estable JSON v1 para la salida de agentsync inspect.
 
 ## Estructura principal
 
-- `schema_version`: versión del contrato JSON (`1`).
+- `schema_version`: versión del contrato JSON (`2`).
 - `scope`: siempre `agentsync-managed`.
 - `agent`: identificador del asistente configurado seleccionado (en minúsculas si no está configurado).
 - `items`: destinos configurados de instrucciones, skills, comandos y otros elementos.
@@ -25,7 +25,7 @@ Los estados de los elementos son:
 - `projected`: existe la fuente, pero el destino todavía no está materializado.
 - `observed`: el destino materializado coincide con la proyección.
 - `conflicted`: el destino materializado difiere de la proyección o existe una colisión.
-- `unsupported`: reservado para una futura proyección específica de capacidades; los informes v1 actuales no asignan este estado a destinos ni elementos.
+- `unsupported`: reservado para una futura proyección específica de capacidades; los informes v2 actuales no asignan este estado a destinos ni elementos.
 
 `provider_support: "unknown"` significa que el informe no afirma que el proveedor admita nativamente la capacidad semántica. Es intencional: `inspect` no implementa adaptadores entre proveedores.
 
@@ -37,6 +37,6 @@ El comportamiento predeterminado prioriza generar el informe: devuelve `0` si pu
 
 ## Redacción y límites
 
-Los valores de variables de entorno y encabezados nunca se incluyen; solo se informan las claves y las clasificaciones de los valores. Se redactan los valores sensibles de argumentos y de consultas URL. La configuración MCP existente que no administra AgentSync solo se analiza para obtener los nombres de servidores; sus valores no se incluyen. `inspect` no lee el contenido arbitrario de instrucciones ni de skills dentro del informe JSON, pero esto no constituye un análisis general de secretos.
+Los nombres y valores de variables de entorno y encabezados nunca se incluyen. Sus objetos usan etiquetas deterministas `entry_N`, asignadas según el orden lexicográfico de las claves originales, y contienen solo clasificaciones (`environment-reference`, `redacted-literal` o `literal-redacted`). Se redactan los valores sensibles de argumentos y de consultas URL. La configuración MCP existente que no administra AgentSync solo se analiza para obtener los nombres de servidores; sus valores no se incluyen. `inspect` no lee el contenido arbitrario de instrucciones ni de skills dentro del informe JSON, pero esto no constituye un análisis general de secretos.
 
 El informe describe solo la configuración que pertenece a AgentSync. Los ajustes nativos globales, de usuario, de organización y de sesión que están fuera del control de AgentSync son desconocidos. El comando no ejecuta CLIs de proveedores, no inicia servidores MCP, no realiza solicitudes de red, no expande variables de entorno, no descarga instantáneas ni escribe archivos.

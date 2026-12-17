@@ -348,7 +348,7 @@ agentsync skill test <PATH|ID> [--json]
 
 The validator parses YAML frontmatter as a mapping and requires a valid `name` matching the skill
 directory plus a `description` of 1–1024 characters. It also checks optional `compatibility`,
-`metadata`, `license`, and `allowed-tools` field types. Local Markdown links and supported
+`metadata`, `license`, and `allowed-tools` field types. Markdown links in `SKILL.md` and supported
 `reference`, `file`, and `path` frontmatter values are checked; broken references and paths escaping
 the skill directory are errors with source locations. Scans are bounded and do not follow symbolic
 links. `version` is not validated by this command; see the
@@ -593,7 +593,7 @@ agentsync inspect --agent <id> [--json] [--strict] [--project-root <path>]
 
 **Flags**:
 - `--agent <id>`: Required. Selects one configured assistant, such as `opencode` or `codex`.
-- `--json`: Emit compact, deterministic JSON v1 on stdout.
+- `--json`: Emit compact, deterministic JSON v2 on stdout.
 - `--strict`: Exit with code `1` if the report contains an error-severity diagnostic.
 - `-p, --project-root <path>`: Project root; defaults to the current directory.
 
@@ -612,9 +612,11 @@ plugin contributions require approval in `plugins.allowed_mcp`. A differing expl
 collision is rejected by `apply`. Existing destination entries are preserved or replaced according
 to the configured merge strategy. Existing unmanaged server values are never emitted.
 
-Environment and header values are never included in the report. The output includes variable/header
-names and a value classification only. Do not treat the report as a secret scanner for arbitrary
-instruction or skill content.
+Environment and header names and values are omitted; their objects use deterministic `entry_N`
+labels and contain value classifications only. Project paths that escape the project root are shown
+as `<outside-project>`. Relative observed symlink targets are preserved only when they resolve
+lexically inside the project. Do not treat the report as a secret scanner for arbitrary instruction or skill
+content.
 
 Examples:
 - `agentsync inspect --agent opencode`

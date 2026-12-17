@@ -148,6 +148,14 @@ env = { "DEBUG" = "true" }
 - **`type`**: (Optional) The transport type (e.g., `stdio`, `http`, `sse`).
 - **`disabled`**: (Optional) Set to `true` to temporarily disable a server without removing it.
 
+### Handling Secret Values
+
+AgentSync does not replace authored plaintext with redacted values when generating provider MCP
+configuration. Generated files may therefore contain credentials or tokens from your configuration;
+treat those files as sensitive and avoid committing or sharing them. Prefer `${ENV_NAME}` references
+for sensitive values. CLI redaction applies to reports and diagnostics, not to generated provider
+files.
+
 ## Global Agents
 
 Some agents store their MCP configuration in a global (user-level) location rather than in the project directory. AgentSync calls these **global agents**.

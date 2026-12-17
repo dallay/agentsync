@@ -5,7 +5,7 @@ description: "Defines the ResolvedConfiguration contract for inspection, profile
 
 # ADR-001: ResolvedConfiguration Contract, Provenance, and Capability Boundaries
 
-**Status:** Accepted — maintainer ratification received 2026-12-14; independent inspection security review completed, with issue follow-ups remaining.
+**Status:** Accepted — maintainer ratification received 2026-12-14; independent inspection security review completed, with issue follow-ups remaining.  
 **Date:** 2026-11-23  
 **Issue:** #701  
 **Epic:** #686  
@@ -25,7 +25,7 @@ The `ResolvedConfiguration` struct in `src/inspect.rs` is the canonical represen
 
 ```rust
 pub struct ResolvedConfiguration {
-    pub schema_version: u32,      // Currently 1
+    pub schema_version: u32,      // Currently 2
     pub scope: String,            // "agentsync-managed"
     pub agent: String,            // Agent identifier
     pub items: Vec<ManagedItem>, // Configured targets
@@ -111,11 +111,14 @@ Every item carries explicit provenance:
 
 ### Relative-Path Portability
 
-All paths in `ResolvedConfiguration` are relative to the project root, using forward slashes regardless of platform. The `portable_path()` function in `src/inspect.rs` handles this conversion.
+Configured source, destination, and diagnostic paths are made project-relative with forward slashes.
+Lexical parent traversal is normalized; paths that escape the project root are represented as
+`"<outside-project>"`. Observed symlink target text remains relative to its destination when it
+resolves lexically inside the project, and is represented as `"<outside-project>"` when it escapes.
 
 ### Schema Versioning
 
-The `schema_version` field allows future breaking changes while maintaining backward compatibility for consumers. Current version is 1.
+The `schema_version` field allows future breaking changes while maintaining backward compatibility for consumers. Current version is 2. Version 2 anonymizes MCP environment/header map keys with deterministic `entry_N` labels; consumers must not interpret those labels as configured names.
 
 ### Redaction Hooks
 
@@ -127,13 +130,13 @@ in ADR-002:
   are redacted; other query keys are percent-decoded before sensitive-key matching
 - MCP command args: recognized sensitive flags and URL-valued arguments are redacted through the
   shared secret-handling implementation
-- Observed symlink targets: absolute targets inside the project are made relative; absolute targets
-  outside the project are represented as `"<outside-project>"`
+- Observed symlink targets: targets inside the project retain destination-relative text or become
+  project-relative paths; targets outside the project are represented as `"<outside-project>"`
 
-Environment and header map keys are retained in inspection output and may themselves reveal
-identifiers. Unclassified positional command arguments may also remain visible; inspection is not a
-general secret scanner. These limitations do not expose values classified as sensitive by the
-documented rules.
+Environment and header map keys are replaced with deterministic `entry_N` labels in inspection
+output; the report retains only value classifications. Unclassified positional command arguments
+may remain visible; inspection is not a general secret scanner. These limitations do not expose
+values classified as sensitive by the documented rules.
 
 See ADR-002 for the complete redaction contract.
 
@@ -155,7 +158,7 @@ See ADR-002 for the complete redaction contract.
 
 An independent review of inspection and its regression tests found and prompted fixes for URL
 signature query values, semicolon-delimited queries, fragments, protocol-relative userinfo, sensitive
-values in URL paths and MCP arguments, and absolute observed symlink targets. The contract test
+values in URL paths and MCP arguments, and observed symlink targets outside the project. The contract test
 `tests/contracts/test_inspect_output.rs::inspect_json_is_stable_read_only_and_secret_safe` now
 checks canaries for these cases, including inline and protocol-relative argument URLs.
 
@@ -165,9 +168,10 @@ checks canaries for these cases, including inline and protocol-relative argument
 - No network access during resolution
 - No script execution during resolution
 
-The review confirmed redaction occurs before serialization for these structured fields. Unclassified
-positional argument values and environment/header map keys remain visible limitations; inspection
-does not attempt general-purpose secret detection.
+The review confirmed redaction occurs before serialization for these structured fields. Environment
+and header map keys are anonymized as deterministic `entry_N` labels; project-path traversal and
+relative outside symlink targets are masked before serialization. Unclassified positional argument
+values remain a limitation because inspection does not attempt general-purpose secret detection.
 
 ## Ratification and Follow-ups
 

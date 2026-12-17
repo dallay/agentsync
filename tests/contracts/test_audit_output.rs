@@ -48,7 +48,7 @@ fn project_with_locked_plugin(approved: bool) -> TempDir {
     let mut mcp: Value = serde_json::from_slice(&std::fs::read(&mcp_path).unwrap()).unwrap();
     mcp["mcpServers"]["safe-fixture"]["command"] = Value::String("sudo".to_string());
     mcp["mcpServers"]["safe-fixture"]["args"] =
-        serde_json::json!(["--api-key", "SYNTHETIC_MCP_ARGUMENT_SECRET_847a"]);
+        serde_json::json!(["--api-key", "${SYNTHETIC_MCP_ARGUMENT_SECRET}"]);
     std::fs::write(&mcp_path, serde_json::to_vec_pretty(&mcp).unwrap()).unwrap();
 
     let skill_path = plugin_root.join("skills/review/SKILL.md");
@@ -720,6 +720,34 @@ fn skill_local_mcp_privilege_is_reported_from_structured_declaration() {
     );
     assert!(!String::from_utf8_lossy(&output.stdout).contains("SYNTHETIC_SKILL_MCP_SECRET_c0a1"));
     assert!(!String::from_utf8_lossy(&output.stderr).contains("SYNTHETIC_SKILL_MCP_SECRET_c0a1"));
+}
+
+#[test]
+fn skill_local_mcp_short_arguments_and_urls_are_audited_without_secret_output() {
+    let project = TempDir::new().unwrap();
+    let skill = project.path().join(".agents/skills/demo");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join(".mcp.json"),
+        r#"{"mcpServers":{"fixture":{"command":"fixture-mcp","args":["-pSYNTHETIC_SHORT_MCP_SECRET_9d2c"],"url":"https://example.invalid/mcp?mode=read;token=URL_QUERY_SECRET_0f6e"}}}"#,
+    )
+    .unwrap();
+
+    let output = audit(&project, &["--skill", "demo", "--format", "json"]);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let findings = report["findings"].as_array().unwrap();
+    let credential_findings = findings
+        .iter()
+        .filter(|finding| finding["rule_id"] == "credential-literal")
+        .collect::<Vec<_>>();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(credential_findings.len(), 2);
+    for canary in ["SYNTHETIC_SHORT_MCP_SECRET_9d2c", "URL_QUERY_SECRET_0f6e"] {
+        assert!(!stdout.contains(canary), "audit stdout leaked {canary}");
+        assert!(!stderr.contains(canary), "audit stderr leaked {canary}");
+    }
 }
 
 #[test]

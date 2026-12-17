@@ -40,6 +40,9 @@ url = "https://user:CANARY_USERINFO_SECRET@example.invalid/path?token=CANARY_URL
 [mcp_servers.fixture.env]
 API_TOKEN = "CANARY_ENV_SECRET"
 LOG_LEVEL = "debug"
+MCP_INSPECT_KEY_IDENTIFIER_CANARY_6d3 = "CANARY_ENV_KEY_VALUE"
+[mcp_servers.fixture.headers]
+Authorization = "Bearer CANARY_HEADER_SECRET"
 [agents.opencode]
 enabled = true
 [agents.opencode.targets.instructions]
@@ -576,7 +579,7 @@ fn inspect_json_is_stable_read_only_and_secret_safe() {
     assert_eq!(first.stdout, second.stdout);
     assert!(first.stderr.is_empty());
     let value: Value = serde_json::from_slice(&first.stdout).unwrap();
-    assert_eq!(value["schema_version"], 1);
+    assert_eq!(value["schema_version"], 2);
     assert_eq!(value["scope"], "agentsync-managed");
     assert!(
         value["scope_notice"]
@@ -605,6 +608,16 @@ fn inspect_json_is_stable_read_only_and_secret_safe() {
             .iter()
             .any(|item| item["kind"] == "commands")
     );
+    let fixture_server = value["mcp"]["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|server| server["name"] == "fixture")
+        .unwrap();
+    assert_eq!(fixture_server["environment"]["entry_1"], "redacted-literal");
+    assert_eq!(fixture_server["environment"]["entry_2"], "literal-redacted");
+    assert_eq!(fixture_server["environment"]["entry_3"], "literal-redacted");
+    assert_eq!(fixture_server["headers"]["entry_1"], "redacted-literal");
     assert!(
         String::from_utf8_lossy(&first.stdout)
             .find("CANARY_ENV_SECRET")
@@ -640,6 +653,12 @@ fn inspect_json_is_stable_read_only_and_secret_safe() {
         "CANARY_ARG_URL_SIGNATURE",
         "CANARY_PROTOCOL_RELATIVE_ARG_SECRET",
         "CANARY_ARG_PASSWORD",
+        "CANARY_HEADER_SECRET",
+        "CANARY_ENV_KEY_VALUE",
+        "API_TOKEN",
+        "LOG_LEVEL",
+        "Authorization",
+        "MCP_INSPECT_KEY_IDENTIFIER_CANARY_6d3",
     ] {
         assert!(
             !String::from_utf8_lossy(&first.stdout).contains(canary),
@@ -673,6 +692,29 @@ fn inspect_codex_projects_canonical_sources_and_destinations() {
     assert_eq!(instructions["sync_mode"], "symlink");
     assert_eq!(value["mcp"]["capability"], "managed");
     assert_eq!(value["mcp"]["servers"][0]["name"], "fixture");
+}
+
+#[test]
+fn inspect_redacts_environment_references_in_url_authorities() {
+    let project = project();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    let config = std::fs::read_to_string(&config_path).unwrap();
+    let config = config.replace(
+        "https://user:CANARY_USERINFO_SECRET@example.invalid/path?token=CANARY_URL_SECRET&api_key=CANARY_QUERY_KEY_SECRET",
+        "https://${MCP_HOST_REFERENCE_CANARY}/path?mode=read",
+    );
+    std::fs::write(config_path, config).unwrap();
+
+    let output = inspect(&project, "opencode", false);
+
+    assert!(output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("MCP_HOST_REFERENCE_CANARY"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("MCP_HOST_REFERENCE_CANARY"));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["mcp"]["servers"][0]["url"],
+        "https://<redacted>/<redacted>?mode=read"
+    );
 }
 
 #[test]
@@ -807,6 +849,21 @@ fn inspect_observed_symlink_targets_do_not_expose_absolute_paths() {
     assert_eq!(instructions["observed"]["points_to"], ".agents/AGENTS.md");
 
     std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(".agents/../.agents/AGENTS.md", &link).unwrap();
+    let output = inspect(&project, "codex", false);
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let instructions = value["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["target"] == "instructions")
+        .unwrap();
+    assert_eq!(
+        instructions["observed"]["points_to"],
+        ".agents/../.agents/AGENTS.md"
+    );
+
+    std::fs::remove_file(&link).unwrap();
     let outside = TempDir::new().unwrap();
     let external_target = outside.path().join("private-target");
     std::os::unix::fs::symlink(&external_target, &link).unwrap();
@@ -822,6 +879,119 @@ fn inspect_observed_symlink_targets_do_not_expose_absolute_paths() {
         .unwrap();
     assert_eq!(instructions["observed"]["points_to"], "<outside-project>");
     assert!(!String::from_utf8_lossy(&output.stdout).contains(outside.path().to_str().unwrap()));
+
+    std::fs::remove_file(&link).unwrap();
+    let relative_target = format!(
+        "../{}/private-target",
+        outside.path().file_name().unwrap().to_string_lossy()
+    );
+    std::os::unix::fs::symlink(relative_target, &link).unwrap();
+    let output = inspect(&project, "codex", false);
+    assert!(output.status.success());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let instructions = value["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["target"] == "instructions")
+        .unwrap();
+    assert_eq!(instructions["observed"]["points_to"], "<outside-project>");
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains(
+            &outside
+                .path()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_string()
+        )
+    );
+}
+
+#[test]
+fn inspect_masks_configured_paths_that_escape_the_project() {
+    let project = project();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    let mut config = std::fs::read_to_string(&config_path).unwrap();
+    config.push_str(
+        r#"
+[agents.codex.targets.escaped]
+source = "../../SOURCE_ESCAPE_CANARY"
+destination = "../DESTINATION_ESCAPE_CANARY"
+type = "symlink"
+"#,
+    );
+    std::fs::write(config_path, config).unwrap();
+
+    let output = inspect(&project, "codex", false);
+
+    assert!(output.status.success());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let item = value["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["target"] == "escaped")
+        .unwrap();
+    assert_eq!(item["source"], "<outside-project>");
+    assert_eq!(item["destination"], "<outside-project>");
+    let missing_source = value["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|diagnostic| {
+            diagnostic["target"] == "escaped" && diagnostic["code"] == "missing-source"
+        })
+        .unwrap();
+    assert_eq!(missing_source["path"], "<outside-project>");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("SOURCE_ESCAPE_CANARY"));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("DESTINATION_ESCAPE_CANARY"));
+
+    let output = Command::new(binary())
+        .current_dir(project.path())
+        .args([
+            "inspect",
+            "--agent",
+            "codex",
+            "--project-root",
+            ".",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let item = value["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["target"] == "escaped")
+        .unwrap();
+    assert_eq!(item["source"], "<outside-project>");
+    assert_eq!(item["destination"], "<outside-project>");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("SOURCE_ESCAPE_CANARY"));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("DESTINATION_ESCAPE_CANARY"));
+
+    let relative_root = project.path().file_name().unwrap().to_str().unwrap();
+    let output = Command::new(binary())
+        .current_dir(project.path().parent().unwrap())
+        .args(["inspect", "--agent", "codex", "--project-root"])
+        .arg(relative_root)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let item = value["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["target"] == "escaped")
+        .unwrap();
+    assert_eq!(item["source"], "<outside-project>");
+    assert_eq!(item["destination"], "<outside-project>");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("SOURCE_ESCAPE_CANARY"));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("DESTINATION_ESCAPE_CANARY"));
 }
 
 #[test]

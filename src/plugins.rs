@@ -5,7 +5,10 @@
 //! declarations for the existing configuration generator.
 
 use crate::config::McpServerConfig;
-use crate::diagnostics::{open_entry_nofollow, open_root_directory};
+use crate::diagnostics::{
+    DEFAULT_MAX_CONTENT_SIZE, DEFAULT_MAX_FILE_SIZE, DEFAULT_MAX_FILES,
+    DEFAULT_MAX_TRAVERSAL_DEPTH, ScanErrorCode, open_entry_nofollow, open_root_directory,
+};
 use anyhow::{Context, Result, bail, ensure};
 use cap_fs_ext::DirExt;
 use cap_std::fs::Dir as CapabilityDir;
@@ -30,8 +33,38 @@ const MAX_PLUGIN_DIRECTORY_DEPTH: usize = 64;
 const MAX_PLUGIN_CONTENT_SIZE: u64 = 500 * 1024 * 1024;
 const MAX_PLUGIN_LOCKFILE_SIZE: u64 = 10 * 1024 * 1024;
 const MAX_PLUGIN_AUDIT_TARGETS: usize = 1_000;
-type PluginAuditFile = (PathBuf, Vec<u8>);
-type PluginAuditFiles = Vec<PluginAuditFile>;
+
+#[derive(Debug, Clone)]
+pub(crate) struct PluginAuditFile {
+    pub(crate) path: PathBuf,
+    pub(crate) size: u64,
+    pub(crate) content: Option<Vec<u8>>,
+    pub(crate) skip_reason: Option<ScanErrorCode>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub(crate) struct PluginAuditFiles {
+    pub(crate) entries: Vec<PluginAuditFile>,
+    pub(crate) files_discovered: usize,
+    pub(crate) files_omitted: usize,
+    pub(crate) file_limit_error_path: Option<PathBuf>,
+}
+
+struct PluginAuditCaptureBudget {
+    files_remaining: usize,
+    content_bytes_remaining: u64,
+    file_limit_error_emitted: bool,
+}
+
+impl Default for PluginAuditCaptureBudget {
+    fn default() -> Self {
+        Self {
+            files_remaining: DEFAULT_MAX_FILES,
+            content_bytes_remaining: DEFAULT_MAX_CONTENT_SIZE as u64,
+            file_limit_error_emitted: false,
+        }
+    }
+}
 
 fn default_plugin_lockfile() -> String {
     DEFAULT_PLUGIN_LOCKFILE.to_string()
@@ -305,12 +338,64 @@ pub(crate) struct PluginAuditSnapshot {
     pub(crate) files: PluginAuditFiles,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct PluginMcpStatus {
     pub name: String,
     pub approval: PluginMcpApproval,
-    #[serde(flatten)]
     pub server: McpServerConfig,
+}
+
+impl Serialize for PluginMcpStatus {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+
+        let command = self.server.command.as_ref().map(|command| {
+            crate::secrets::redact_args(std::slice::from_ref(command))
+                .into_iter()
+                .next()
+                .unwrap_or_default()
+        });
+        let args = crate::secrets::redact_args(&self.server.args);
+        let environment = crate::secrets::classify_map_values(&self.server.env);
+        let headers = crate::secrets::classify_map_values(&self.server.headers);
+        let url = self.server.url.as_deref().map(crate::secrets::redact_url);
+        let field_count = 2
+            + usize::from(command.is_some())
+            + usize::from(!args.is_empty())
+            + usize::from(!environment.is_empty())
+            + usize::from(url.is_some())
+            + usize::from(!headers.is_empty())
+            + usize::from(self.server.transport_type.is_some())
+            + usize::from(self.server.disabled);
+        let mut state = serializer.serialize_struct("PluginMcpStatus", field_count)?;
+        state.serialize_field("name", &self.name)?;
+        state.serialize_field("approval", &self.approval)?;
+        if let Some(command) = command {
+            state.serialize_field("command", &command)?;
+        }
+        if !args.is_empty() {
+            state.serialize_field("args", &args)?;
+        }
+        if !environment.is_empty() {
+            state.serialize_field("env", &environment)?;
+        }
+        if let Some(url) = url {
+            state.serialize_field("url", &url)?;
+        }
+        if !headers.is_empty() {
+            state.serialize_field("headers", &headers)?;
+        }
+        if let Some(transport_type) = &self.server.transport_type {
+            state.serialize_field("type", transport_type)?;
+        }
+        if self.server.disabled {
+            state.serialize_field("disabled", &self.server.disabled)?;
+        }
+        state.end()
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -541,6 +626,7 @@ impl PluginManager {
         };
 
         let allowed = self.config.allowed_mcp.iter().collect::<BTreeSet<_>>();
+        let mut audit_capture_budget = PluginAuditCaptureBudget::default();
         let mut snapshots = Vec::new();
         for (key, locked) in selected {
             let source_root = match locked.source.kind {
@@ -572,8 +658,11 @@ impl PluginManager {
             let source_directory = open_root_directory(&source_root)
                 .context("failed to open plugin source for audit snapshot")?;
             let plugin_prefix = Path::new(&locked.provenance.plugin_path);
-            let (source_hash, files) =
-                hash_tree_directory_with_capture(&source_directory, Some(plugin_prefix))?;
+            let (source_hash, plugin_hash, files) = hash_tree_directory_with_capture(
+                &source_directory,
+                Some(plugin_prefix),
+                Some(&mut audit_capture_budget),
+            )?;
             if locked.source.kind == LockedSourceKind::Local {
                 let revision = format!("local:{source_hash}");
                 ensure!(
@@ -585,7 +674,7 @@ impl PluginManager {
             let discovered = discover_plugin(&source_root, &locked.marketplace, &locked.plugin)?;
             ensure_snapshot_discovery_matches_lock(&discovered, locked)?;
             ensure!(
-                hash_plugin_files(&files)? == locked.content_sha256,
+                plugin_hash.as_deref() == Some(locked.content_sha256.as_str()),
                 "plugin audit content does not match its locked hash"
             );
             ensure!(
@@ -1981,12 +2070,28 @@ fn read_plugin_mcp(plugin_root: &Path) -> Result<BTreeMap<String, McpServerConfi
 /// Plugin declarations are committed and fanned out to multiple agent configuration files, so
 /// literal tokens/passwords must never be copied into those files. Environment references remain
 /// portable while allowing the consuming agent to resolve the value locally.
-fn validate_plugin_mcp_server(name: &str, server: &McpServerConfig) -> Result<()> {
+fn validate_plugin_mcp_server(_name: &str, server: &McpServerConfig) -> Result<()> {
+    if let Some(command) = server.command.as_ref() {
+        ensure!(
+            !crate::secrets::has_opaque_sensitive_argument(std::slice::from_ref(command)),
+            "plugin MCP configuration contains a literal secret; use an environment reference"
+        );
+    }
+    ensure!(
+        !crate::secrets::has_opaque_sensitive_argument(&server.args),
+        "plugin MCP configuration contains a literal secret; use an environment reference"
+    );
+    if let Some(url) = server.url.as_deref() {
+        ensure!(
+            !crate::secrets::has_opaque_sensitive_url_value(url),
+            "plugin MCP configuration contains a literal secret; use an environment reference"
+        );
+    }
     for (key, value) in &server.env {
         if is_sensitive_mcp_key(key) {
             ensure!(
                 is_environment_reference(value),
-                "plugin MCP server {name} contains a literal secret in {key}; use an environment reference such as ${{TOKEN}}"
+                "plugin MCP configuration contains a literal secret; use an environment reference"
             );
         }
     }
@@ -1994,7 +2099,7 @@ fn validate_plugin_mcp_server(name: &str, server: &McpServerConfig) -> Result<()
         if is_sensitive_mcp_key(key) {
             ensure!(
                 is_header_environment_reference(value),
-                "plugin MCP server {name} contains a literal secret in {key}; use an environment reference such as ${{TOKEN}}"
+                "plugin MCP configuration contains a literal secret; use an environment reference"
             );
         }
     }
@@ -2774,6 +2879,43 @@ fn read_plugin_file_from_directory(
     Ok(content)
 }
 
+fn open_plugin_file_for_hash(
+    root_directory: &CapabilityDir,
+    relative_path: &Path,
+    expected_size: u64,
+) -> Result<cap_std::fs::File> {
+    ensure!(
+        !relative_path.is_absolute()
+            && relative_path
+                .components()
+                .all(|component| matches!(component, Component::Normal(_) | Component::CurDir)),
+        "plugin file path is not a safe relative path"
+    );
+    let file_name = relative_path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("plugin file path has no file name"))?;
+    let parent_path = relative_path.parent().unwrap_or_else(|| Path::new(""));
+    let mut directory = root_directory.try_clone()?;
+    for component in parent_path.components() {
+        match component {
+            Component::Normal(name) => directory = directory.open_dir_nofollow(name)?,
+            Component::CurDir => {}
+            _ => bail!("plugin file path contains an unsafe component"),
+        }
+    }
+    let file = open_entry_nofollow(&directory, file_name)?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file(),
+        "plugin source entry is not a regular file"
+    );
+    ensure!(
+        metadata.len() == expected_size,
+        "plugin source file changed during hashing"
+    );
+    Ok(file)
+}
+
 fn collect_plugin_tree_entries(
     directory: &CapabilityDir,
     relative_directory: &Path,
@@ -2837,13 +2979,18 @@ fn hash_tree(root: &Path) -> Result<String> {
 }
 
 fn hash_tree_directory(root_directory: &CapabilityDir) -> Result<String> {
-    hash_tree_directory_with_capture(root_directory, None).map(|(hash, _)| hash)
+    hash_tree_directory_with_capture(root_directory, None, None).map(|(hash, _, _)| hash)
 }
 
 fn hash_tree_directory_with_capture(
     root_directory: &CapabilityDir,
     capture_prefix: Option<&Path>,
-) -> Result<(String, PluginAuditFiles)> {
+    mut capture_budget: Option<&mut PluginAuditCaptureBudget>,
+) -> Result<(String, Option<String>, PluginAuditFiles)> {
+    ensure!(
+        capture_prefix.is_none() || capture_budget.is_some(),
+        "plugin audit capture requires a capture budget"
+    );
     let mut state = PluginTreeState::default();
     collect_plugin_tree_entries(root_directory, Path::new(""), 0, &mut state)?;
     state.entries.sort_by(|left, right| left.1.cmp(&right.1));
@@ -2856,60 +3003,108 @@ fn hash_tree_directory_with_capture(
     );
 
     let mut hasher = Sha256::new();
-    let mut captured_files = Vec::new();
+    let mut plugin_hasher = capture_prefix.map(|_| Sha256::new());
+    let mut captured_files = PluginAuditFiles::default();
     for (relative_path, portable_path, expected_size) in state.entries {
-        let bytes = read_plugin_file_from_directory(
-            root_directory,
-            &relative_path,
-            MAX_PLUGIN_CONTENT_SIZE,
-            Some(expected_size),
-        )?;
+        let plugin_relative_path = capture_prefix.and_then(|prefix| {
+            relative_path
+                .strip_prefix(prefix)
+                .ok()
+                .filter(|path| !path.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+        });
+        let audit_record = if let (Some(path), Some(budget)) =
+            (plugin_relative_path.as_ref(), capture_budget.as_deref_mut())
+        {
+            captured_files.files_discovered += 1;
+            if budget.files_remaining == 0 {
+                captured_files.files_omitted += 1;
+                if !budget.file_limit_error_emitted {
+                    captured_files.file_limit_error_path = Some(path.clone());
+                    budget.file_limit_error_emitted = true;
+                }
+                None
+            } else {
+                budget.files_remaining -= 1;
+                let skip_reason = if path.components().count() > DEFAULT_MAX_TRAVERSAL_DEPTH {
+                    Some(ScanErrorCode::MaxDepthExceeded)
+                } else if expected_size > DEFAULT_MAX_FILE_SIZE as u64 {
+                    Some(ScanErrorCode::MaxFileSizeExceeded)
+                } else if expected_size > budget.content_bytes_remaining {
+                    Some(ScanErrorCode::MaxContentSizeExceeded)
+                } else {
+                    budget.content_bytes_remaining -= expected_size;
+                    None
+                };
+                Some((path.clone(), skip_reason))
+            }
+        } else {
+            None
+        };
+
         hasher.update(portable_path.as_bytes());
         hasher.update([0]);
         hasher.update(expected_size.to_be_bytes());
-        hasher.update(&bytes);
-        if let Some(prefix) = capture_prefix
-            && let Ok(path) = relative_path.strip_prefix(prefix)
+        if let (Some(plugin_hasher), Some(path)) =
+            (plugin_hasher.as_mut(), plugin_relative_path.as_ref())
         {
-            captured_files.push((path.to_path_buf(), bytes));
+            plugin_hasher.update(path.to_string_lossy().replace('\\', "/").as_bytes());
+            plugin_hasher.update([0]);
+            plugin_hasher.update(expected_size.to_be_bytes());
+        }
+
+        let file = open_plugin_file_for_hash(root_directory, &relative_path, expected_size)?;
+        let mut reader = file.take(expected_size.saturating_add(1));
+        let should_capture = audit_record
+            .as_ref()
+            .is_some_and(|(_, skip_reason)| skip_reason.is_none());
+        let mut content = should_capture.then(|| Vec::with_capacity(expected_size as usize));
+        let mut bytes_read_total = 0u64;
+        let mut buffer = [0_u8; 64 * 1024];
+        loop {
+            let bytes_read = reader.read(&mut buffer).with_context(|| {
+                format!(
+                    "failed to read plugin source file: {}",
+                    relative_path.display()
+                )
+            })?;
+            if bytes_read == 0 {
+                break;
+            }
+            bytes_read_total += bytes_read as u64;
+            ensure!(
+                bytes_read_total <= expected_size,
+                "plugin source file changed during hashing"
+            );
+            hasher.update(&buffer[..bytes_read]);
+            if let Some(plugin_hasher) = plugin_hasher.as_mut()
+                && plugin_relative_path.is_some()
+            {
+                plugin_hasher.update(&buffer[..bytes_read]);
+            }
+            if let Some(content) = content.as_mut() {
+                content.extend_from_slice(&buffer[..bytes_read]);
+            }
+        }
+        ensure!(
+            bytes_read_total == expected_size,
+            "plugin source file changed during hashing"
+        );
+        if let Some((path, skip_reason)) = audit_record {
+            captured_files.entries.push(PluginAuditFile {
+                path,
+                size: expected_size,
+                content,
+                skip_reason,
+            });
         }
     }
-    Ok((format_digest(hasher.finalize()), captured_files))
-}
-
-fn hash_plugin_files(files: &[PluginAuditFile]) -> Result<String> {
-    let mut entries = files
-        .iter()
-        .map(|(path, content)| {
-            (
-                path.clone(),
-                path.to_string_lossy().replace('\\', "/"),
-                content,
-            )
-        })
-        .collect::<Vec<_>>();
-    entries.sort_by(|left, right| left.1.cmp(&right.1));
-    ensure!(
-        entries
-            .windows(2)
-            .all(|entries| entries[0].1 != entries[1].1),
-        "plugin audit snapshot contains ambiguous normalized file paths"
-    );
-    let mut hasher = Sha256::new();
-    for (path, portable_path, content) in entries {
-        ensure!(
-            !path.is_absolute()
-                && path
-                    .components()
-                    .all(|component| matches!(component, Component::Normal(_))),
-            "plugin audit snapshot contains an unsafe file path"
-        );
-        hasher.update(portable_path.as_bytes());
-        hasher.update([0]);
-        hasher.update((content.len() as u64).to_be_bytes());
-        hasher.update(content);
-    }
-    Ok(format_digest(hasher.finalize()))
+    let plugin_hash = plugin_hasher.map(|hasher| format_digest(hasher.finalize()));
+    Ok((
+        format_digest(hasher.finalize()),
+        plugin_hash,
+        captured_files,
+    ))
 }
 
 fn format_digest(digest: impl AsRef<[u8]>) -> String {
@@ -3087,6 +3282,60 @@ mod tests {
         }
 
         assert!(hash_tree(&root).is_err());
+    }
+
+    #[test]
+    fn plugin_mcp_validation_rejects_opaque_secrets_before_lock_hashing() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("source");
+        fs::create_dir(&root).unwrap();
+        let mcp_path = root.join(".mcp.json");
+        let write_mcp = |argument: &str, auth: &str| {
+            let declaration = serde_json::json!({
+                "mcpServers": {
+                    "remote": {
+                        "command": "fixture-mcp",
+                        "args": ["--token", argument],
+                        "url": format!("https://example.invalid/mcp?auth={auth}")
+                    }
+                }
+            });
+            fs::write(&mcp_path, serde_json::to_vec(&declaration).unwrap()).unwrap();
+        };
+
+        write_mcp("PLUGIN_HASH_ARG_CANARY", "${PLUGIN_AUTH_REFERENCE}");
+        let argument_error = read_plugin_mcp(&root).unwrap_err().to_string();
+        assert!(!argument_error.contains("PLUGIN_HASH_ARG_CANARY"));
+
+        write_mcp("${PLUGIN_TOKEN_REFERENCE}", "PLUGIN_HASH_URL_CANARY");
+        let url_error = read_plugin_mcp(&root).unwrap_err().to_string();
+        assert!(!url_error.contains("PLUGIN_HASH_URL_CANARY"));
+
+        write_mcp("${PLUGIN_TOKEN_REFERENCE}", "${PLUGIN_AUTH_REFERENCE}");
+        assert!(read_plugin_mcp(&root).is_ok());
+    }
+
+    #[test]
+    fn plugin_mcp_validation_error_does_not_include_sensitive_key_or_value() {
+        let server = McpServerConfig {
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::from([(
+                "PLUGIN_VALIDATION_SECRET_KEY".into(),
+                "PLUGIN_VALIDATION_SECRET_CANARY".into(),
+            )]),
+            url: None,
+            headers: BTreeMap::new(),
+            transport_type: None,
+            disabled: false,
+        };
+
+        let error = validate_plugin_mcp_server("fixture", &server)
+            .unwrap_err()
+            .to_string();
+
+        assert!(!error.contains("PLUGIN_VALIDATION_SECRET_KEY"));
+        assert!(!error.contains("PLUGIN_VALIDATION_SECRET_CANARY"));
     }
 
     #[cfg(unix)]
@@ -4140,6 +4389,128 @@ plugin = "engineering"
         file.set_len(MAX_PLUGIN_CONTENT_SIZE + 1).unwrap();
         let error = hash_tree(temp.path()).unwrap_err();
         assert!(error.to_string().contains("content is too large"));
+    }
+
+    #[test]
+    fn plugin_tree_hash_streams_large_files_and_captures_audit_within_bounds() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let temp = TempDir::new().unwrap();
+        let source_root = temp.path().join("source");
+        let plugin_root = source_root.join("plugin");
+        fs::create_dir_all(&plugin_root).unwrap();
+        let large_file = plugin_root.join("large.bin");
+        fs::File::create(&large_file)
+            .unwrap()
+            .set_len(DEFAULT_MAX_FILE_SIZE as u64 + 1)
+            .unwrap();
+        let lock_named_file = plugin_root.join("cache.lock");
+        fs::write(&lock_named_file, "plugin cache bytes").unwrap();
+
+        let source_directory = open_root_directory(&source_root).unwrap();
+        let mut budget = PluginAuditCaptureBudget::default();
+        let (source_hash, plugin_hash, files) = hash_tree_directory_with_capture(
+            &source_directory,
+            Some(Path::new("plugin")),
+            Some(&mut budget),
+        )
+        .unwrap();
+
+        assert_eq!(source_hash, hash_tree(&source_root).unwrap());
+        assert_eq!(
+            plugin_hash.as_deref(),
+            Some(hash_tree(&plugin_root).unwrap().as_str())
+        );
+        assert_eq!(files.files_discovered, 2);
+        let large = files
+            .entries
+            .iter()
+            .find(|file| file.path == Path::new("large.bin"))
+            .unwrap();
+        assert_eq!(large.skip_reason, Some(ScanErrorCode::MaxFileSizeExceeded));
+        assert!(large.content.is_none());
+        let lock_named = files
+            .entries
+            .iter()
+            .find(|file| file.path == Path::new("cache.lock"))
+            .unwrap();
+        assert_eq!(
+            lock_named.content.as_deref(),
+            Some(b"plugin cache bytes".as_slice())
+        );
+        assert!(
+            files
+                .entries
+                .iter()
+                .filter_map(|file| file.content.as_ref())
+                .map(Vec::len)
+                .sum::<usize>()
+                <= DEFAULT_MAX_CONTENT_SIZE
+        );
+
+        let original_plugin_hash = plugin_hash.unwrap();
+        fs::write(&lock_named_file, "changed plugin cache bytes").unwrap();
+        let changed_lock_hash = hash_tree(&plugin_root).unwrap();
+        assert_ne!(original_plugin_hash, changed_lock_hash);
+        let mut large_file_handle = fs::OpenOptions::new()
+            .write(true)
+            .open(&large_file)
+            .unwrap();
+        large_file_handle
+            .seek(SeekFrom::Start(DEFAULT_MAX_FILE_SIZE as u64))
+            .unwrap();
+        large_file_handle.write_all(b"x").unwrap();
+        let changed_large_hash = hash_tree(&plugin_root).unwrap();
+        assert_ne!(changed_lock_hash, changed_large_hash);
+    }
+
+    #[test]
+    fn plugin_audit_capture_budget_is_shared_across_snapshots() {
+        let temp = TempDir::new().unwrap();
+        let make_source = |name: &str, content: &str| {
+            let source = temp.path().join(name);
+            fs::create_dir_all(source.join("plugin")).unwrap();
+            fs::write(source.join("plugin/file.txt"), content).unwrap();
+            source
+        };
+        let first_source = make_source("first", "abc");
+        let second_source = make_source("second", "def");
+        let third_source = make_source("third", "g");
+        let mut budget = PluginAuditCaptureBudget {
+            files_remaining: 2,
+            content_bytes_remaining: 4,
+            file_limit_error_emitted: false,
+        };
+
+        let (_, _, first) = hash_tree_directory_with_capture(
+            &open_root_directory(&first_source).unwrap(),
+            Some(Path::new("plugin")),
+            Some(&mut budget),
+        )
+        .unwrap();
+        let (_, _, second) = hash_tree_directory_with_capture(
+            &open_root_directory(&second_source).unwrap(),
+            Some(Path::new("plugin")),
+            Some(&mut budget),
+        )
+        .unwrap();
+        let (_, _, third) = hash_tree_directory_with_capture(
+            &open_root_directory(&third_source).unwrap(),
+            Some(Path::new("plugin")),
+            Some(&mut budget),
+        )
+        .unwrap();
+
+        assert_eq!(first.entries[0].content.as_deref(), Some(b"abc".as_slice()));
+        assert_eq!(
+            second.entries[0].skip_reason,
+            Some(ScanErrorCode::MaxContentSizeExceeded)
+        );
+        assert!(second.entries[0].content.is_none());
+        assert!(third.entries.is_empty());
+        assert_eq!(third.files_discovered, 1);
+        assert_eq!(third.files_omitted, 1);
+        assert_eq!(third.file_limit_error_path, Some(PathBuf::from("file.txt")));
     }
 
     #[cfg(unix)]

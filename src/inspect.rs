@@ -17,7 +17,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
-pub const INSPECT_SCHEMA_VERSION: u32 = 1;
+pub const INSPECT_SCHEMA_VERSION: u32 = 2;
 pub const INSPECT_SCOPE: &str = "agentsync-managed";
 pub const SCOPE_NOTICE: &str = "This report describes only AgentSync-managed configuration. It is not a claim about full native runtime-effective settings; global, user, organization, and session overlays outside AgentSync's control are unknown.";
 
@@ -110,9 +110,9 @@ pub struct McpServerReport {
     pub command: Option<String>,
     pub args: Vec<String>,
     pub url: Option<String>,
-    /// Environment variable names and value classifications only. Values are never emitted.
+    /// Deterministic entry labels and value classifications only; names and values are omitted.
     pub environment: BTreeMap<String, String>,
-    /// Header names and value classifications only. Values are never emitted.
+    /// Deterministic entry labels and value classifications only; names and values are omitted.
     pub headers: BTreeMap<String, String>,
 }
 
@@ -771,7 +771,7 @@ fn append_plugin_mcp_servers(
                 .lock_path()
                 .ok()
                 .map(|path| portable_path(root, &path));
-            diagnostics.push(Diagnostic { code: if missing_snapshot { DiagnosticCode::MissingPluginSnapshot } else { DiagnosticCode::UnsupportedPluginComponent }, severity: DiagnosticSeverity::Warning, target: Some("plugins".into()), path, message: if missing_snapshot { "A required local plugin snapshot is unavailable; plugin MCP contributions are unknown.".into() } else { format!("Plugin contributions could not be resolved offline: {}", error.to_string().split(':').next().unwrap_or("plugin metadata error")) } });
+            diagnostics.push(Diagnostic { code: if missing_snapshot { DiagnosticCode::MissingPluginSnapshot } else { DiagnosticCode::UnsupportedPluginComponent }, severity: DiagnosticSeverity::Warning, target: Some("plugins".into()), path, message: if missing_snapshot { "A required local plugin snapshot is unavailable; plugin MCP contributions are unknown.".into() } else { "Plugin contributions could not be resolved offline; review the plugin state and configuration.".into() } });
         }
     }
     Ok(())
@@ -829,8 +829,8 @@ fn mcp_server_report(
         }),
         args: crate::secrets::redact_args(&server.args),
         url: server.url.as_deref().map(crate::secrets::redact_url),
-        environment: classify_values(&server.env),
-        headers: classify_values(&server.headers),
+        environment: crate::secrets::classify_map_values(&server.env),
+        headers: crate::secrets::classify_map_values(&server.headers),
     };
     if exists && !server.disabled {
         report.state = ItemState::Observed;
@@ -839,26 +839,6 @@ fn mcp_server_report(
     report
 }
 
-fn classify_values(values: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-    values
-        .iter()
-        .map(|(key, value)| {
-            (
-                key.clone(),
-                if crate::plugins::is_environment_reference(value) {
-                    "environment-reference".into()
-                } else if is_sensitive_key(key) {
-                    "redacted-literal".into()
-                } else {
-                    "literal-redacted".into()
-                },
-            )
-        })
-        .collect()
-}
-fn is_sensitive_key(key: &str) -> bool {
-    crate::plugins::is_sensitive_mcp_key(key)
-}
 fn plugin_owner(name: &str) -> String {
     let parts = name.split('/').collect::<Vec<_>>();
     if parts.len() >= 4 {
@@ -926,10 +906,9 @@ fn observed_for(entries: &[&AgentStatusEntry], project_root: &Path) -> ObservedS
     ObservedState {
         exists: entries.iter().any(|entry| entry.entry.exists),
         kind: format!("{:?}", e.destination_kind).to_ascii_lowercase(),
-        points_to: e
-            .points_to
-            .as_deref()
-            .map(|path| portable_path(project_root, Path::new(path))),
+        points_to: e.points_to.as_deref().map(|path| {
+            portable_link_target(project_root, Path::new(&e.destination), Path::new(path))
+        }),
         matches_projection: Some(matches),
     }
 }
@@ -958,105 +937,103 @@ fn classify_target(name: &str, target: &crate::config::TargetConfig) -> String {
     .into()
 }
 fn portable_path(root: &Path, path: &Path) -> String {
-    let current_dir = std::env::current_dir().ok();
-    let root_was_relative = !root.is_absolute();
-    let path_was_absolute = path.is_absolute();
-    let path_was_prefixed_by_relative_root =
-        root_was_relative && !path_was_absolute && path.starts_with(root);
-    let root = normalize_lexically(if root_was_relative {
-        current_dir
-            .as_ref()
-            .map(|current_dir| current_dir.join(root))
-            .unwrap_or_else(|| root.to_path_buf())
-    } else {
-        root.to_path_buf()
-    });
-    let path = if path_was_absolute {
-        normalize_lexically(path.to_path_buf())
-    } else if path_was_prefixed_by_relative_root {
-        current_dir
-            .as_ref()
-            .map(|current_dir| normalize_lexically(current_dir.join(path)))
-            .unwrap_or_else(|| path.to_path_buf())
-    } else {
-        path.to_path_buf()
-    };
-    let value = match path.strip_prefix(&root) {
+    let absolute_root = absolute_project_root(root);
+    let absolute_path = absolute_project_path(root, &absolute_root, path);
+    let value = match absolute_path.strip_prefix(&absolute_root) {
         Ok(relative) => relative,
-        Err(_) if path_was_absolute || path_was_prefixed_by_relative_root => {
-            return "<outside-project>".into();
-        }
-        Err(_) => path.as_path(),
+        Err(_) => return "<outside-project>".into(),
     };
-    let mut result = String::new();
+    let mut components = Vec::new();
     for component in value.components() {
         match component {
-            Component::Normal(part) => {
-                if !result.is_empty() && !result.ends_with('/') {
-                    result.push('/');
-                }
-                result.push_str(&part.to_string_lossy());
+            Component::Normal(part) => components.push(part.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            Component::ParentDir if components.pop().is_none() => {
+                return "<outside-project>".into();
             }
-            Component::CurDir => {
-                if !result.is_empty() && !result.ends_with('/') {
-                    result.push('/');
-                }
-                result.push('.');
-            }
-            Component::ParentDir => {
-                if !result.is_empty() && !result.ends_with('/') {
-                    result.push('/');
-                }
-                result.push_str("..");
-            }
-            Component::RootDir => result.push('/'),
-            Component::Prefix(prefix) => result.push_str(&prefix.as_os_str().to_string_lossy()),
+            Component::ParentDir => {}
+            Component::RootDir | Component::Prefix(_) => return "<outside-project>".into(),
         }
     }
-    result
+    components.join("/")
 }
 
-fn normalize_lexically(path: PathBuf) -> PathBuf {
-    let is_absolute = path.is_absolute();
+fn portable_link_target(root: &Path, destination: &Path, target: &Path) -> String {
+    if target.is_absolute() {
+        return portable_path(root, target);
+    }
+    let absolute_root = absolute_project_root(root);
+    let destination = absolute_project_path(root, &absolute_root, destination);
+    let resolved_target = destination.parent().unwrap_or(root).join(target);
+    if portable_path(&absolute_root, &resolved_target) == "<outside-project>" {
+        "<outside-project>".into()
+    } else {
+        target.to_string_lossy().replace('\\', "/")
+    }
+}
+
+fn absolute_project_root(root: &Path) -> PathBuf {
+    let absolute = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|current_dir| current_dir.join(root))
+            .unwrap_or_else(|_| root.to_path_buf())
+    };
+    normalize_project_path(&absolute)
+}
+
+fn absolute_project_path(root: &Path, absolute_root: &Path, path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(relative) = path.strip_prefix(root) {
+        absolute_root.join(relative)
+    } else {
+        absolute_root.join(path)
+    };
+    normalize_project_path(&absolute)
+}
+
+fn normalize_project_path(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
+    let has_root = path.has_root();
+
     for component in path.components() {
         match component {
-            Component::Prefix(_) | Component::RootDir => {
-                normalized.push(component.as_os_str());
-            }
+            Component::Prefix(_) | Component::RootDir => normalized.push(component.as_os_str()),
             Component::CurDir => {}
+            Component::Normal(_) => normalized.push(component.as_os_str()),
             Component::ParentDir => {
-                if !normalized.pop() && !is_absolute {
+                if matches!(
+                    normalized.components().next_back(),
+                    Some(Component::Normal(_))
+                ) {
+                    normalized.pop();
+                } else if !has_root {
                     normalized.push(component.as_os_str());
                 }
             }
-            Component::Normal(_) => normalized.push(component.as_os_str()),
         }
+    }
+
+    if normalized.as_os_str().is_empty() && !has_root {
+        normalized.push(".");
     }
     normalized
 }
 
 #[cfg(test)]
 mod tests {
-    use super::portable_path;
-    use std::path::Path;
+    use super::*;
 
     #[test]
-    fn portable_path_matches_paths_with_a_relative_project_root() {
-        assert_eq!(
-            portable_path(Path::new("repo"), Path::new("repo/.agents/AGENTS.md")),
-            ".agents/AGENTS.md"
-        );
-    }
+    fn portable_path_normalizes_root_and_candidate_before_containment_check() {
+        let base = std::env::temp_dir().join("agentsync-inspect-path-test");
+        let root = base.join("project").join("..").join("project");
+        let candidate = base.join("project/.agents/AGENTS.md");
+        let outside = base.join("outside/AGENTS.md");
 
-    #[test]
-    fn portable_path_rejects_absolute_targets_that_escape_lexically() {
-        assert_eq!(
-            portable_path(
-                Path::new("/tmp/project"),
-                Path::new("/tmp/project/../private/private-canary")
-            ),
-            "<outside-project>"
-        );
+        assert_eq!(portable_path(&root, &candidate), ".agents/AGENTS.md");
+        assert_eq!(portable_path(&root, &outside), "<outside-project>");
     }
 }

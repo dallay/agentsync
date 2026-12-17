@@ -65,9 +65,18 @@ pub fn resolve_level_filter(flag: Option<LevelFilter>, rust_log: Option<&str>) -
 /// Strip credentials and query strings from a URL for safe inclusion in log events.
 ///
 /// Removes `user:pass@` userinfo (up to and including the `@`) and drops anything
-/// after `?` (query params may hold tokens). URLs without a scheme are returned
-/// unchanged.
+/// after `?` (query params may hold tokens). URLs containing environment references
+/// use the shared redactor; other URLs without a scheme are returned unchanged.
 pub fn redact_url(url: &str) -> String {
+    if crate::secrets::contains_environment_reference(url) {
+        let redacted = crate::secrets::redact_url(url);
+        if crate::secrets::contains_environment_reference(&redacted) {
+            return "<redacted-url>".to_string();
+        }
+        let safe_end = redacted.find(['?', '#']).unwrap_or(redacted.len());
+        return redacted[..safe_end].to_string();
+    }
+
     let mut redacted = url.to_string();
     if let Some(at) = redacted.find('@') {
         // Only strip userinfo when it is preceded by a scheme (`://`), so plain
@@ -293,6 +302,13 @@ mod tests {
     #[test]
     fn redact_url_handles_url_without_scheme() {
         assert_eq!(redact_url("example.com/path"), "example.com/path");
+    }
+
+    #[test]
+    fn redact_url_hides_environment_references_in_authority() {
+        let redacted = redact_url("https://${SKILL_LOG_HOST_REFERENCE_CANARY}/repo?token=secret");
+
+        assert!(!redacted.contains("SKILL_LOG_HOST_REFERENCE_CANARY"));
     }
 
     #[test]

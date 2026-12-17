@@ -881,13 +881,6 @@ fn skill_inventory(
     project_root: &Path,
 ) -> std::result::Result<SkillInventory, SkillInventoryError> {
     let skills_root = project_root.join(".agents/skills");
-    let registry_path = skills_root.join("registry.json");
-    let registry_data = if registry_path.exists() {
-        Some(registry::read_registry(&registry_path).map_err(SkillInventoryError::Registry)?)
-    } else {
-        None
-    };
-    let entries = registry_data.as_ref().and_then(|reg| reg.skills.as_ref());
     let skills_root_metadata = match std::fs::symlink_metadata(&skills_root).with_context(|| {
         format!(
             "failed to inspect skills directory {}",
@@ -912,6 +905,21 @@ fn skill_inventory(
             skills_root.display()
         )));
     }
+    let registry_path = skills_root.join("registry.json");
+    let registry_data = match std::fs::symlink_metadata(&registry_path) {
+        Ok(_) => {
+            Some(registry::read_registry(&registry_path).map_err(SkillInventoryError::Registry)?)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            let error = anyhow::Error::new(error).context(format!(
+                "failed to inspect registry metadata {}",
+                registry_path.display()
+            ));
+            return Err(SkillInventoryError::Registry(error));
+        }
+    };
+    let entries = registry_data.as_ref().and_then(|reg| reg.skills.as_ref());
     let mut found = std::collections::BTreeMap::<String, InventorySkill>::new();
     let mut manifest_ids = std::collections::BTreeMap::<String, Vec<String>>::new();
     let mut diagnostics = Vec::new();
@@ -1300,12 +1308,11 @@ fn print_skill_test_report(report: &DiagnosticReport, json: bool, incomplete: bo
 
 fn skill_finding_location(finding: &Diagnostic) -> String {
     let source_path = escape_skill_test_terminal_controls(&finding.source_path);
-    match finding
-        .span
-        .as_ref()
-        .and_then(|span| span.column.map(|column| (span.line, column)))
-    {
-        Some((line, column)) => format!("{source_path}:{line}:{column}"),
+    match &finding.span {
+        Some(span) => match span.column {
+            Some(column) => format!("{source_path}:{}:{column}", span.line),
+            None => format!("{source_path}:{}", span.line),
+        },
         None => source_path,
     }
 }
@@ -2082,36 +2089,6 @@ mod tests {
     }
 
     #[test]
-    fn skill_finding_location_includes_span_and_escapes_terminal_controls() {
-        let mut finding = Diagnostic {
-            rule_id: "test-rule".into(),
-            target: None,
-            severity: Severity::Error,
-            fingerprint: String::new(),
-            source_path: "skill\nname/SKILL.md".into(),
-            span: Some(agentsync::diagnostics::Span {
-                line: 2,
-                column: Some(3),
-                byte_offset: Some(10),
-            }),
-            message: "untrusted\nmessage".into(),
-            evidence: None,
-        };
-
-        assert_eq!(
-            skill_finding_location(&finding),
-            "skill\\nname/SKILL.md:2:3"
-        );
-        assert_eq!(
-            escape_skill_test_terminal_controls(&finding.message),
-            "untrusted\\nmessage"
-        );
-
-        finding.span.as_mut().unwrap().column = None;
-        assert_eq!(skill_finding_location(&finding), "skill\\nname/SKILL.md");
-    }
-
-    #[test]
     fn direct_catalog_install_resolution_uses_the_sibling_agents_skills_checkout() {
         let _lock = SOURCE_ENV_LOCK.lock().unwrap();
         let _env = SourceOverrideEnvGuard::new();
@@ -2846,5 +2823,35 @@ mod tests {
         let msg = "some unknown error";
         let remediation = remediation_for_error(msg);
         assert!(remediation.contains("above error"));
+    }
+
+    #[test]
+    fn skill_finding_location_includes_span_and_escapes_terminal_controls() {
+        let mut finding = Diagnostic {
+            rule_id: "test-rule".into(),
+            target: None,
+            severity: Severity::Error,
+            fingerprint: String::new(),
+            source_path: "skill\nname/SKILL.md".into(),
+            span: Some(agentsync::diagnostics::Span {
+                line: 2,
+                column: Some(3),
+                byte_offset: Some(10),
+            }),
+            message: "untrusted\nmessage".into(),
+            evidence: None,
+        };
+
+        assert_eq!(
+            skill_finding_location(&finding),
+            "skill\\nname/SKILL.md:2:3"
+        );
+        assert_eq!(
+            escape_skill_test_terminal_controls(&finding.message),
+            "untrusted\\nmessage"
+        );
+
+        finding.span.as_mut().unwrap().column = None;
+        assert_eq!(skill_finding_location(&finding), "skill\\nname/SKILL.md:2");
     }
 }

@@ -295,8 +295,8 @@ agentsync skill test <PATH|ID> [--json]
 - Código `1`: la validación terminó y encontró errores.
 - Código `2`: no se pudo validar el destino o el recorrido acotado quedó incompleto.
 
-Comprueba el frontmatter YAML, los campos requeridos `name` y `description`, los enlaces Markdown
-locales y los escapes de ruta. El escaneo tiene límites y no sigue symlinks. La guía de
+Comprueba el frontmatter YAML, los campos requeridos `name` y `description`, los enlaces Markdown en
+`SKILL.md` y los escapes de ruta. El escaneo tiene límites y no sigue symlinks. La guía de
 <BaseLink href="/guides/skills/">skills</BaseLink> describe los requisitos de metadatos y las reglas
 de referencias.
 
@@ -522,7 +522,7 @@ agentsync inspect --agent <id> [--json] [--strict] [--project-root <path>]
 **Flags**:
 
 - `--agent <id>`: obligatorio. Selecciona un asistente configurado, como `opencode` o `codex`.
-- `--json`: emite JSON v1 compacto y determinista en stdout.
+- `--json`: emite JSON v2 compacto y determinista en stdout.
 - `--strict`: termina con código `1` si el informe contiene un diagnóstico con severidad de error.
 - `-p, --project-root <path>`: raíz del proyecto; de forma predeterminada usa el directorio actual.
 
@@ -532,7 +532,7 @@ El informe separa la configuración declarada, los destinos planificados, el est
 
 Los informes MCP muestran declaraciones explícitas, contribuciones de plugins aprobadas o pendientes, servidores deshabilitados y nombres de servidores existentes en el destino. Las declaraciones MCP explícitas del proyecto son la entrada base; las contribuciones de plugins requieren aprobación en `plugins.allowed_mcp`. `apply` rechaza una colisión de nombres entre una declaración explícita y un plugin si sus definiciones difieren. Las entradas existentes del destino se conservan o reemplazan según la estrategia de combinación configurada. Nunca se incluyen valores existentes de servidores que AgentSync no administra.
 
-El informe nunca incluye valores de variables de entorno ni de encabezados. Solo contiene los nombres de las variables y los encabezados, y una clasificación de sus valores. No uses el informe como detector de secretos en instrucciones o contenido arbitrario de skills.
+El informe omite los nombres y valores de variables de entorno y encabezados; sus objetos usan etiquetas deterministas `entry_N` y solo incluyen clasificaciones de valores. Las rutas que salen de la raíz del proyecto se muestran como `<outside-project>`. Los destinos relativos observados de symlinks se conservan solo si se resuelven léxicamente dentro del proyecto. No uses el informe como detector de secretos en instrucciones o contenido arbitrario de skills.
 
 Ejemplos:
 

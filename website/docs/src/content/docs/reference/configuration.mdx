@@ -79,6 +79,32 @@ plugin = "engineering"
 - `reference` is used only by explicit `agentsync plugin add` and `agentsync plugin update`.
 - `plugins.lock.toml` records the immutable revision, content hash, selected skills, MCP servers,
   and provenance. `agentsync apply` and `agentsync plugin restore` never resolve a new revision.
+- Plugin source trees and all regular files under `.agents/skills`, including locally authored
+  skills, are fingerprinted with deterministic SHA-256 hashes in the applicable plugin and
+  environment lock entries. These hashes are integrity metadata, not redaction, and may let someone
+  verify guesses about low-entropy content offline. Large files and files named with a `.lock`
+  suffix are included; symlinked content is excluded from environment-lock traversal. Do not put
+  credentials or other secrets in marketplace/plugin files or any skill under `.agents/skills`; use
+  environment references for supported MCP fields. Plugin source trees are limited to 500 MiB.
+- Environment-lock URL fingerprints for the MCP `url` field retain the scheme, authority,
+  non-sensitive query values, and reference identities in included URL components, while omitting
+  paths, fragments, credentials, and sensitive query values. A path-only change to this field does
+  not produce drift. URLs in command arguments use command-argument redaction instead: paths,
+  fragments, credentials, sensitive query values, and query values that are exactly an unencoded
+  environment reference are redacted; non-sensitive query values are included unless the query
+  contains `;`, in which case the entire query is redacted and changes to its values do not produce
+  drift. For URL arguments, changing between two non-empty paths or changing only the identifier in
+  an exact unencoded reference does not produce drift; adding or removing a path can produce drift
+  because path presence is retained. In queries without `;`, partial references with surrounding
+  text are retained and can produce drift, as can changes to non-sensitive values.
+  In queries without `;`, percent-encoded environment-reference values in URL arguments (for example,
+  `tenant=%24%7BFOO%7D`) are retained and changing the encoded identifier can produce drift.
+  Existing locks may report MCP `url` entries modified once after this normalization change;
+  regenerate them to use the new fingerprint. Non-sensitive query values are included in the
+  unkeyed digest and may be guessable offline; only the digest is stored, not the normalized URL. Do
+  not put secrets in URL query values, even under unclassified parameter names. Static plugin audit
+  retains at most 10 MiB and 1,000 files across selected plugins and reports skipped content in
+  coverage/errors.
 - `allowed_mcp` is a default-deny approval list using names such as
   `plugin/internal/engineering/safe-fixture`. It approves a logical server identity, not a
   revision; an explicit plugin update can therefore change the approved definition and must be

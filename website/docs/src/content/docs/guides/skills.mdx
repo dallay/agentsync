@@ -167,8 +167,8 @@ Prompts and examples...
   version requirements.
 
 The offline validator parses the YAML frontmatter, requires a valid directory-matching `name` and
-non-empty `description`,
-and checks local Markdown links and supported `reference`, `file`, and `path` frontmatter values.
+non-empty `description`, and checks Markdown links in `SKILL.md` plus supported `reference`, `file`,
+and `path` frontmatter values.
 Broken local references and links that escape the skill directory are errors with source locations.
 Traversal scans do not follow symbolic links and remain bounded by fixed depth, file-count, and size
 limits.
