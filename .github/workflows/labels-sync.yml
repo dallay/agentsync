@@ -13,6 +13,6 @@ permissions:
 
 jobs:
   sync:
-    uses: dallay/common-actions/.github/workflows/labels-sync.yml@41955beeb4a91c4d982d4811b07cd7ffa347ecd2 # v2.9.3
+    uses: dallay/common-actions/.github/workflows/labels-sync.yml@86e865951b0d2f10b547318035f14da57f794703 # v2.9.5
     secrets:
       github-token: ${{ secrets.GITHUB_TOKEN }}
