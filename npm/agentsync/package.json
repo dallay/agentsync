@@ -38,7 +38,7 @@
 	],
 	"scripts": {
 		"test": "pnpm run typecheck",
-		"typecheck": "tsc --noEmit",
+		"typecheck": "bun check --no-script",
 		"build": "tsc",
 		"clean": "node -e \"require('fs').rmSync('lib', {recursive: true, force: true})\"",
 		"prepublishOnly": "npm run build"
