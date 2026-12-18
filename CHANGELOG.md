@@ -21,6 +21,24 @@
 
 * `BoundedTraversal::traverse` returns success when its callback stops early; symlinks and unsupported entries remain traversal errors.
 
+## [1.56.0](https://github.com/dallay/agentsync/compare/v1.55.0...v1.56.0) (2026-12-18)
+
+
+### Features
+
+* complete Release 1 and ratify ADR-002 ([#814](https://github.com/dallay/agentsync/issues/814)) ([b63065a](https://github.com/dallay/agentsync/commit/b63065a287ea437fe800f0bc606789aeb17746fc))
+* **skill:** add offline skill validation ([#809](https://github.com/dallay/agentsync/issues/809)) ([07fdd08](https://github.com/dallay/agentsync/commit/07fdd0833deedf80224f7263309aacc0ab179fa6))
+
+
+### Chores
+
+* **deps:** update alpine docker tag to v3.25 ([#808](https://github.com/dallay/agentsync/issues/808)) ([52368f6](https://github.com/dallay/agentsync/commit/52368f6feeea3e00719ae6f861e12d2103d6bd84))
+* **deps:** update cargo dependencies ([#810](https://github.com/dallay/agentsync/issues/810)) ([847ac02](https://github.com/dallay/agentsync/commit/847ac0281b923e2929ab2a93e354b8acf128f1ab))
+* **deps:** update dependency @astrojs/starlight to v0.43.3 ([#815](https://github.com/dallay/agentsync/issues/815)) ([7576150](https://github.com/dallay/agentsync/commit/7576150fded3b476b6e291e50d9550188709cc0e))
+* **deps:** update dependency lefthook to v2.3.2 ([#811](https://github.com/dallay/agentsync/issues/811)) ([066f63c](https://github.com/dallay/agentsync/commit/066f63cdabe27d71668e502af4e97107620ec853))
+* **deps:** update github actions ([#813](https://github.com/dallay/agentsync/issues/813)) ([8bad23a](https://github.com/dallay/agentsync/commit/8bad23adda635f2d4deb1afaa703fea71056eaeb))
+* **npm:** use Bun for wrapper type checking ([#820](https://github.com/dallay/agentsync/issues/820)) ([3308194](https://github.com/dallay/agentsync/commit/330819486e44b125311e648002d1aba32649695b))
+
 ## [1.55.0](https://github.com/dallay/agentsync/compare/v1.54.0...v1.55.0) (2026-12-14)
 
 
