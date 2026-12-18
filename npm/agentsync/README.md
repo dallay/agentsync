@@ -145,6 +145,7 @@ This package is part of the [AgentSync mono-repo](https://github.com/dallay/agen
 
 - [pnpm](https://pnpm.io/): Dependency manager.
 - [Node.js](https://nodejs.org/) >= 22.22.0 (for development).
+- [Bun](https://bun.com/) 1.4.4: Type checking only. pnpm still manages dependencies, and TypeScript still emits the Node.js wrapper.
 - [Rust](https://www.rust-lang.org/): For building the core CLI.
 
 ### Steps
