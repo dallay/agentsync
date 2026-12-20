@@ -37,7 +37,7 @@ importers:
         version: 5.3.1
       '@iconify/json':
         specifier: ^2.2.468
-        version: 2.2.568
+        version: 2.2.569
       astro:
         specifier: ^7.3.3
         version: 7.5.0(@types/node@26.6.11)(yaml@2.9.1)
@@ -430,8 +430,8 @@ packages:
   '@fontsource/geist-sans@5.3.1':
     resolution: {integrity: sha512-uSKsOZOxmOnGwLeliFyzojmLwTrVoi45AzY2bOPUOwQP7dBl14y8ck0TpwX9filu59SjdLUOZMItNxBL1xzRRA==}
 
-  '@iconify/json@2.2.568':
-    resolution: {integrity: sha512-q2oo2xxFJFsN1C/HOtZhQgwjMuZa1giodfmVVnkEryamd/Lnv7EZMqPqsFRTG3TXY6xrHYT/McEDkEd1RHDzMg==}
+  '@iconify/json@2.2.569':
+    resolution: {integrity: sha512-1D24JubrWUIYHcMNuG+VVF7P/FIrhXTMR4wKWHjeBuSAWCjEtmDQTTXFL0IyOfIrIZvkwat7czu+1Egr83T/XQ==}
 
   '@iconify/types@2.0.0':
     resolution: {integrity: sha512-+wluvCrRhXrhyOmRDJ3q8mux9JkKy5SJ/v8ol2tu4FVjyYvtEzkc/3pK15ET6RKg4b4w4BmTk1+gsCUhf21Ykg==}
@@ -2460,7 +2460,7 @@ snapshots:
 
   '@fontsource/geist-sans@5.3.1': {}
 
-  '@iconify/json@2.2.568':
+  '@iconify/json@2.2.569':
     dependencies:
       '@iconify/types': 2.0.0
       pathe: 2.0.3
