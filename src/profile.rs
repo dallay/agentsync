@@ -1844,8 +1844,8 @@ destination = "child.md"
         let result = apply_profile(&base_config(), &profiles_dir, "child").unwrap();
         assert_eq!(result.applied_profiles, vec!["base", "child"]);
         assert_eq!(
-            result.config.agents["test"].targets["instructions"].source,
-            "profiles/base.md"
+            Path::new(&result.config.agents["test"].targets["instructions"].source),
+            Path::new("profiles/base.md")
         );
         assert_eq!(
             result.config.agents["test"].targets["instructions"].destination,
