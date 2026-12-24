@@ -119,6 +119,11 @@ impl Linker {
                 }
             }
 
+            #[cfg(test)]
+            if let Some(hook) = self.symlink_after_create_hook.borrow_mut().take() {
+                hook(dest);
+            }
+
             // Scoped invalidation: only the mutated dest's canonical identity
             // can have changed; sibling/ancestor entries stay cached.
             self.invalidate_path(dest);
@@ -420,17 +425,18 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn symlink_intent_is_persisted_before_the_destination_is_created() {
+    fn revert_recovers_symlink_update_interrupted_after_creation() {
         use std::panic::{AssertUnwindSafe, catch_unwind};
 
         let temp = TempDir::new().unwrap();
         let project_root = temp.path().join("project");
         let data_root = temp.path().join("data");
         fs::create_dir_all(project_root.join(".agents")).unwrap();
-        fs::write(project_root.join(".agents/source.md"), "source\n").unwrap();
+        fs::write(project_root.join(".agents/old.md"), "old source\n").unwrap();
+        fs::write(project_root.join(".agents/new.md"), "new source\n").unwrap();
         let dest = project_root.join("dest.md");
         let config_path = project_root.join("agentsync.toml");
-        let config = Config {
+        let config_for = |source: &str| Config {
             source_dir: ".agents".into(),
             agents: BTreeMap::from([(
                 "test".into(),
@@ -438,7 +444,7 @@ mod tests {
                     targets: BTreeMap::from([(
                         "instructions".into(),
                         TargetConfig {
-                            source: "source.md".into(),
+                            source: source.into(),
                             destination: "dest.md".into(),
                             sync_type: SyncType::Symlink,
                             pattern: None,
@@ -451,22 +457,39 @@ mod tests {
             )]),
             ..Default::default()
         };
-        let linker = Linker::new(config, config_path.clone())
+        let old_linker = Linker::new(config_for("old.md"), config_path.clone())
             .with_mcp_ownership_data_root_for_tests(data_root.clone());
-        linker.set_symlink_after_intent_hook_for_tests(|_| panic!("simulated interruption"));
+        assert!(old_linker.sync(&SyncOptions::default()).unwrap().created > 0);
+        drop(old_linker);
 
-        let interrupted = catch_unwind(AssertUnwindSafe(|| linker.sync(&SyncOptions::default())));
+        let new_linker = Linker::new(config_for("new.md"), config_path.clone())
+            .with_mcp_ownership_data_root_for_tests(data_root.clone());
+        new_linker.set_symlink_after_create_hook_for_tests(|_| panic!("simulated interruption"));
+        let interrupted = catch_unwind(AssertUnwindSafe(|| {
+            new_linker.sync(&SyncOptions::default())
+        }));
         assert!(interrupted.is_err());
-        drop(linker);
-        assert!(!dest.is_symlink());
+        assert!(dest.is_symlink());
+        assert_eq!(
+            fs::read_link(&dest).unwrap(),
+            PathBuf::from(".agents/new.md")
+        );
+        drop(new_linker);
 
         let store = McpOwnershipStore::open_at(&project_root, &data_root).unwrap();
         let manifest = store.read_existing_read_only().unwrap().unwrap();
         let config_id = store.config_path_id(&project_root, &config_path);
         let record = &manifest.managed_symlink_targets[&config_id]["dest.md"];
-        assert_eq!(record.agent_id, "test");
-        assert_eq!(record.expected_target, ".agents/source.md");
-        assert_eq!(record.pending_target, None);
+        assert!(record.agent_ids.contains("test"));
+        assert_eq!(record.expected_target, ".agents/old.md");
+        assert_eq!(record.pending_target.as_deref(), Some(".agents/new.md"));
+
+        let recovery = Linker::new(config_for("new.md"), config_path)
+            .with_mcp_ownership_data_root_for_tests(data_root);
+        let result = recovery.revert(&SyncOptions::default()).unwrap();
+        assert_eq!(result.errors, 0);
+        assert!(!dest.is_symlink());
+        assert!(!dest.exists());
     }
 
     // ==========================================================================

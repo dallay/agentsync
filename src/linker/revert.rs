@@ -465,19 +465,27 @@ impl Linker {
         }
 
         for (destination, record) in self.unprocessed_managed_symlink_records() {
-            if !self.agent_selected_for_managed_symlink(&record.agent_id, options) {
+            let selected_owners = record
+                .agent_ids
+                .iter()
+                .filter(|agent_id| self.agent_selected_for_managed_symlink(agent_id, options))
+                .collect::<Vec<_>>();
+            if selected_owners.is_empty() {
                 continue;
             }
-            // The ledger narrows cleanup to one exact destination and expected target, so source
-            // discovery completeness is not needed to authorize removal.
             match self.resolve_managed_symlink_destination(&destination) {
-                Ok(dest) => self.revert_destination_for_agent(
-                    &dest,
-                    None,
-                    &record.agent_id,
-                    options,
-                    &mut result,
-                )?,
+                Ok(dest) if selected_owners.len() == record.agent_ids.len() => {
+                    // The ledger narrows cleanup to one exact destination and expected target,
+                    // so source discovery completeness is not needed to authorize removal.
+                    self.revert_destination_all_owners(&dest, options, &mut result)?;
+                }
+                Ok(dest) => {
+                    for agent_id in selected_owners {
+                        self.forget_managed_symlink_owner(&dest, agent_id);
+                    }
+                    result.skipped += 1;
+                    tracing::warn!(path = %dest.display(), owners = ?record.agent_ids, "Keeping a shared symlink owned by agents outside the revert filter");
+                }
                 Err(error) => {
                     result.errors += 1;
                     tracing::warn!(destination = %destination, error = %error, "Skipping unsafe stale managed symlink during revert");
@@ -1159,6 +1167,15 @@ impl Linker {
         self.revert_destination_with_owner(dest, expected, Some(agent_id), options, result)
     }
 
+    pub(super) fn revert_destination_all_owners(
+        &self,
+        dest: &Path,
+        options: &SyncOptions,
+        result: &mut SyncResult,
+    ) -> Result<()> {
+        self.revert_destination_with_owner(dest, None, None, options, result)
+    }
+
     fn revert_destination_with_owner(
         &self,
         dest: &Path,
@@ -1168,14 +1185,27 @@ impl Linker {
         result: &mut SyncResult,
     ) -> Result<()> {
         if let Some((_, record)) = self.peek_managed_symlink_record(dest)
-            && expected_owner.is_some_and(|owner| owner != record.agent_id)
+            && expected_owner.is_some_and(|owner| !record.agent_ids.contains(owner))
         {
             result.skipped += 1;
             tracing::warn!(
                 path = %dest.display(),
                 expected_owner,
-                ledger_owner = %record.agent_id,
+                ledger_owners = ?record.agent_ids,
                 "Preserving managed symlink recorded for a different agent"
+            );
+            return Ok(());
+        }
+        if let (Some(owner), Some((_, record))) =
+            (expected_owner, self.peek_managed_symlink_record(dest))
+            && record.agent_ids.len() > 1
+        {
+            self.forget_managed_symlink_owner(dest, owner);
+            result.skipped += 1;
+            tracing::info!(
+                path = %dest.display(),
+                remaining_owners = record.agent_ids.len() - 1,
+                "Keeping shared symlink while another agent still owns the destination"
             );
             return Ok(());
         }

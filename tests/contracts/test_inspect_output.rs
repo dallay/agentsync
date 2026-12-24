@@ -826,6 +826,74 @@ fn revert_agent_filter_does_not_consume_another_agents_ledger_entry() {
     assert_eq!(std::fs::read_link(destination).unwrap(), original_target);
 }
 
+#[cfg(unix)]
+#[test]
+fn shared_destination_stays_until_all_agent_owners_revert() {
+    let project = project();
+    let data_root = TempDir::new().unwrap();
+    let profiles_dir = project.path().join(".agents/profiles");
+    std::fs::create_dir_all(&profiles_dir).unwrap();
+    std::fs::write(
+        profiles_dir.join("shared.toml"),
+        r#"
+schema_version = 1
+
+[agents.codex.targets.shared]
+source = "../skills/demo/SKILL.md"
+destination = "../../shared.md"
+type = "symlink"
+
+[agents.opencode.targets.shared]
+source = "../skills/demo/SKILL.md"
+destination = "../../shared.md"
+type = "symlink"
+"#,
+    )
+    .unwrap();
+    let selection = Command::new(binary())
+        .args(["profile", "--project-root"])
+        .arg(project.path())
+        .env("AGENTSYNC_DATA_DIR", data_root.path())
+        .args(["use", "shared"])
+        .output()
+        .unwrap();
+    assert!(selection.status.success());
+    let apply = Command::new(binary())
+        .args(["--log-level", "off", "apply", "--path"])
+        .arg(project.path())
+        .env("AGENTSYNC_DATA_DIR", data_root.path())
+        .args(["--offline", "--no-gitignore"])
+        .output()
+        .unwrap();
+    assert!(
+        apply.status.success(),
+        "{}",
+        String::from_utf8_lossy(&apply.stderr)
+    );
+    let destination = project.path().join("shared.md");
+    assert!(destination.is_symlink());
+
+    for agent in ["opencode", "codex"] {
+        let revert = Command::new(binary())
+            .args(["--log-level", "off", "revert", "--path"])
+            .arg(project.path())
+            .env("AGENTSYNC_DATA_DIR", data_root.path())
+            .args(["--agents", agent])
+            .output()
+            .unwrap();
+        assert!(
+            revert.status.success(),
+            "{}",
+            String::from_utf8_lossy(&revert.stderr)
+        );
+        if agent == "opencode" {
+            assert!(destination.is_symlink());
+        }
+    }
+    assert!(!destination.is_symlink());
+    assert!(!destination.exists());
+}
+
 #[test]
 fn profile_use_persists_active_profiles_and_preserves_other_configuration() {
     let project = project();

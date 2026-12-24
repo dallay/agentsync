@@ -59,7 +59,7 @@ type QuarantineBeforeMoveHook = Rc<dyn Fn(&Path)>;
 #[cfg(test)]
 type QuarantineAfterMoveHook = Rc<dyn Fn(&Path)>;
 #[cfg(test)]
-type SymlinkAfterIntentHook = Rc<dyn Fn(&Path)>;
+type SymlinkAfterCreateHook = Rc<dyn Fn(&Path)>;
 
 /// Options for the sync operation
 #[derive(Debug, Default)]
@@ -141,7 +141,7 @@ pub struct Linker {
     #[cfg(test)]
     quarantine_after_move_hook: RefCell<Option<QuarantineAfterMoveHook>>,
     #[cfg(test)]
-    symlink_after_intent_hook: RefCell<Option<SymlinkAfterIntentHook>>,
+    symlink_after_create_hook: RefCell<Option<SymlinkAfterCreateHook>>,
     #[cfg(test)]
     clean_metadata_error_path: RefCell<Option<PathBuf>>,
     #[cfg(test)]
@@ -198,7 +198,7 @@ impl Linker {
             #[cfg(test)]
             quarantine_after_move_hook: RefCell::new(None),
             #[cfg(test)]
-            symlink_after_intent_hook: RefCell::new(None),
+            symlink_after_create_hook: RefCell::new(None),
             #[cfg(test)]
             clean_metadata_error_path: RefCell::new(None),
             #[cfg(test)]
@@ -229,11 +229,11 @@ impl Linker {
     }
 
     #[cfg(test)]
-    pub(super) fn set_symlink_after_intent_hook_for_tests<F>(&self, hook: F)
+    pub(super) fn set_symlink_after_create_hook_for_tests<F>(&self, hook: F)
     where
         F: Fn(&Path) + 'static,
     {
-        *self.symlink_after_intent_hook.borrow_mut() = Some(Rc::new(hook));
+        *self.symlink_after_create_hook.borrow_mut() = Some(Rc::new(hook));
     }
 
     pub(super) fn begin_managed_symlink_operation(
@@ -283,7 +283,9 @@ impl Linker {
             return Ok(());
         };
         let records = self.managed_symlink_records.borrow();
-        if ownership.set_managed_symlink_targets(&self.project_root, &self.config_path, &records) {
+        let changed =
+            ownership.set_managed_symlink_targets(&self.project_root, &self.config_path, &records);
+        if changed || ownership.has_pending_symlink_intents() {
             ownership.persist_or_remove_empty()?;
         }
         Ok(())
@@ -319,13 +321,20 @@ impl Linker {
                 anyhow::bail!("managed symlink intent was not recorded before creation");
             };
             anyhow::ensure!(
-                record.agent_id == agent_id,
-                "destination {destination} is already owned by a different agent"
+                record.agent_ids.contains(agent_id),
+                "destination {destination} was not prepared for agent {agent_id}"
             );
-            record.expected_target = expected_target.to_string_lossy().into_owned();
+            let expected_target = expected_target.to_string_lossy().into_owned();
+            anyhow::ensure!(
+                record.expected_target == expected_target
+                    || record.pending_target.as_deref() == Some(expected_target.as_str()),
+                "destination {destination} has a different pending symlink target"
+            );
+            record.expected_target = expected_target;
             record.pending_target = None;
         }
-        self.persist_managed_symlink_records()
+        self.update_locked_managed_symlink_snapshot()?;
+        Ok(())
     }
 
     pub(super) fn prepare_managed_symlink(
@@ -351,21 +360,22 @@ impl Linker {
         let mut records = self.managed_symlink_records.borrow_mut();
         match records.get_mut(&destination) {
             Some(record) => {
-                anyhow::ensure!(
-                    record.agent_id == agent_id,
-                    "destination {destination} is already owned by a different agent"
-                );
-                if record.expected_target != expected_target {
+                let target_is_known = record.expected_target == expected_target
+                    || record.pending_target.as_deref() == Some(expected_target.as_str());
+                if !target_is_known {
+                    anyhow::ensure!(
+                        record.agent_ids.len() == 1 && record.agent_ids.contains(agent_id),
+                        "destination {destination} is shared by agents with different symlink targets"
+                    );
                     record.pending_target = Some(expected_target);
-                } else {
-                    record.pending_target = None;
                 }
+                record.agent_ids.insert(agent_id.to_string());
             }
             None => {
                 records.insert(
-                    destination,
+                    destination.clone(),
                     ManagedSymlinkRecord {
-                        agent_id: agent_id.to_string(),
+                        agent_ids: std::collections::BTreeSet::from([agent_id.to_string()]),
                         expected_target,
                         pending_target: None,
                     },
@@ -373,23 +383,32 @@ impl Linker {
             }
         }
         drop(records);
-        self.persist_managed_symlink_records()?;
-        #[cfg(test)]
-        if let Some(hook) = self.symlink_after_intent_hook.borrow_mut().take() {
-            hook(dest);
-        }
+        let record = self
+            .managed_symlink_records
+            .borrow()
+            .get(&destination)
+            .cloned()
+            .context("managed symlink intent disappeared before journaling")?;
+        let mut ownership = self.managed_symlink_ownership.borrow_mut();
+        let Some(ownership) = ownership.as_mut() else {
+            return Ok(());
+        };
+        ownership.append_managed_symlink_intent(
+            &self.project_root,
+            &self.config_path,
+            &destination,
+            &record,
+        )?;
         Ok(())
     }
 
-    fn persist_managed_symlink_records(&self) -> Result<()> {
+    fn update_locked_managed_symlink_snapshot(&self) -> Result<()> {
         let records = self.managed_symlink_records.borrow().clone();
         let mut ownership = self.managed_symlink_ownership.borrow_mut();
         let Some(ownership) = ownership.as_mut() else {
             return Ok(());
         };
-        if ownership.set_managed_symlink_targets(&self.project_root, &self.config_path, &records) {
-            ownership.persist()?;
-        }
+        ownership.set_managed_symlink_targets(&self.project_root, &self.config_path, &records);
         Ok(())
     }
 
@@ -399,6 +418,21 @@ impl Linker {
             self.managed_symlink_records
                 .borrow_mut()
                 .remove(&destination);
+        }
+    }
+
+    pub(super) fn forget_managed_symlink_owner(&self, dest: &Path, agent_id: &str) {
+        let Some(relative) = dest.strip_prefix(&self.project_root).ok() else {
+            return;
+        };
+        let destination = relative.to_string_lossy().replace('\\', "/");
+        let mut records = self.managed_symlink_records.borrow_mut();
+        let Some(record) = records.get_mut(&destination) else {
+            return;
+        };
+        record.agent_ids.remove(agent_id);
+        if record.agent_ids.is_empty() {
+            records.remove(&destination);
         }
     }
 

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
 const SCHEMA_VERSION: u32 = 4;
+const SYMLINK_INTENT_LOG_FILE: &str = "symlink-intents.jsonl";
 const PROJECT_CONFIG_PATH_DOMAIN: &[u8] = b"agentsync:mcp-config:project-relative:v1\0";
 const GLOBAL_CONFIG_PATH_DOMAIN: &[u8] = b"agentsync:mcp-config:global-absolute:v1\0";
 const CONFIG_DESTINATION_LOCK_DOMAIN: &[u8] = b"agentsync:mcp-config-destination-lock:v1\0";
@@ -29,10 +30,37 @@ pub(crate) struct OwnershipManifest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ManagedSymlinkRecord {
-    pub agent_id: String,
+    #[serde(alias = "agent_id", deserialize_with = "deserialize_agent_ids")]
+    pub agent_ids: BTreeSet<String>,
     pub expected_target: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_target: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedSymlinkIntent {
+    project_id: String,
+    config_id: String,
+    destination: String,
+    record: ManagedSymlinkRecord,
+}
+
+fn deserialize_agent_ids<'de, D>(deserializer: D) -> Result<BTreeSet<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StoredAgentIds {
+        Single(String),
+        Multiple(BTreeSet<String>),
+    }
+
+    match StoredAgentIds::deserialize(deserializer)? {
+        StoredAgentIds::Single(agent_id) => Ok(BTreeSet::from([agent_id])),
+        StoredAgentIds::Multiple(agent_ids) => Ok(agent_ids),
+    }
 }
 
 impl OwnershipManifest {
@@ -107,6 +135,7 @@ pub(crate) struct McpOwnershipStore {
     data_root: PathBuf,
     state_path: PathBuf,
     lock_path: PathBuf,
+    symlink_intent_log_path: PathBuf,
     project_id: String,
 }
 
@@ -114,12 +143,25 @@ pub(crate) struct LockedOwnership {
     _lock_file: File,
     data_root: PathBuf,
     state_path: PathBuf,
+    symlink_intent_log_path: PathBuf,
+    has_pending_symlink_intents: bool,
     project_id: String,
     manifest: OwnershipManifest,
 }
 
 pub(crate) struct ConfigPathLock {
     _lock_file: File,
+}
+
+fn empty_manifest(project_id: &str) -> OwnershipManifest {
+    OwnershipManifest {
+        schema_version: SCHEMA_VERSION,
+        project_id: project_id.to_string(),
+        configs: BTreeMap::new(),
+        managed_server_names: BTreeMap::new(),
+        pending_managed_server_names: BTreeMap::new(),
+        managed_symlink_targets: BTreeMap::new(),
+    }
 }
 
 impl McpOwnershipStore {
@@ -151,6 +193,7 @@ impl McpOwnershipStore {
             data_root,
             state_path: state_dir.join("ownership.json"),
             lock_path: state_dir.join("ownership.lock"),
+            symlink_intent_log_path: state_dir.join(SYMLINK_INTENT_LOG_FILE),
             project_id,
         })
     }
@@ -161,30 +204,18 @@ impl McpOwnershipStore {
         lock_file
             .lock()
             .context("failed to lock MCP ownership store")?;
-
-        let manifest = if let Some(metadata) = existing_non_symlink(&self.state_path)? {
-            if !metadata.is_file() {
-                bail!("MCP ownership manifest is not a regular file");
-            }
-            set_private_file_permissions(&self.state_path)?;
-            let contents =
-                fs::read(&self.state_path).context("failed to read MCP ownership manifest")?;
-            parse_manifest(&contents, &self.project_id)?
-        } else {
-            OwnershipManifest {
-                schema_version: SCHEMA_VERSION,
-                project_id: self.project_id.clone(),
-                configs: BTreeMap::new(),
-                managed_server_names: BTreeMap::new(),
-                pending_managed_server_names: BTreeMap::new(),
-                managed_symlink_targets: BTreeMap::new(),
-            }
-        };
+        let manifest = self
+            .read_existing_with_permission_hardening(true)?
+            .unwrap_or_else(|| empty_manifest(&self.project_id));
+        let has_pending_symlink_intents =
+            existing_non_symlink(&self.symlink_intent_log_path)?.is_some();
 
         Ok(LockedOwnership {
             _lock_file: lock_file,
             data_root: self.data_root.clone(),
             state_path: self.state_path.clone(),
+            symlink_intent_log_path: self.symlink_intent_log_path.clone(),
+            has_pending_symlink_intents,
             project_id: self.project_id.clone(),
             manifest,
         })
@@ -228,18 +259,42 @@ impl McpOwnershipStore {
         {
             return Ok(None);
         }
-        let Some(metadata) = existing_non_symlink(&self.state_path)? else {
-            return Ok(None);
+        let manifest = if let Some(metadata) = existing_non_symlink(&self.state_path)? {
+            if !metadata.is_file() {
+                bail!("MCP ownership manifest is not a regular file");
+            }
+            if harden_permissions {
+                set_private_file_permissions(&self.state_path)?;
+            }
+            let contents =
+                fs::read(&self.state_path).context("failed to read MCP ownership manifest")?;
+            Some(parse_manifest(&contents, &self.project_id)?)
+        } else {
+            None
         };
-        if !metadata.is_file() {
-            bail!("MCP ownership manifest is not a regular file");
+        let intent_log =
+            if let Some(metadata) = existing_non_symlink(&self.symlink_intent_log_path)? {
+                if !metadata.is_file() {
+                    bail!("MCP symlink intent log is not a regular file");
+                }
+                if harden_permissions {
+                    set_private_file_permissions(&self.symlink_intent_log_path)?;
+                }
+                Some(
+                    fs::read(&self.symlink_intent_log_path)
+                        .context("failed to read symlink intent log")?,
+                )
+            } else {
+                None
+            };
+        if manifest.is_none() && intent_log.is_none() {
+            return Ok(None);
         }
-        if harden_permissions {
-            set_private_file_permissions(&self.state_path)?;
+        let mut manifest = manifest.unwrap_or_else(|| empty_manifest(&self.project_id));
+        if let Some(intent_log) = intent_log {
+            replay_symlink_intents(&intent_log, &self.project_id, &mut manifest)?;
         }
-        let contents =
-            fs::read(&self.state_path).context("failed to read MCP ownership manifest")?;
-        parse_manifest(&contents, &self.project_id).map(Some)
+        Ok(Some(manifest))
     }
 
     pub(crate) fn project_id(&self) -> &str {
@@ -289,6 +344,51 @@ impl LockedOwnership {
                 .as_ref()
                 != Some(targets)
         }
+    }
+
+    pub(crate) fn append_managed_symlink_intent(
+        &mut self,
+        project_root: &Path,
+        config_path: &Path,
+        destination: &str,
+        record: &ManagedSymlinkRecord,
+    ) -> Result<()> {
+        let intent = ManagedSymlinkIntent {
+            project_id: self.project_id.clone(),
+            config_id: config_path_id(project_root, config_path),
+            destination: destination.to_string(),
+            record: record.clone(),
+        };
+        let mut line =
+            serde_json::to_vec(&intent).context("failed to serialize managed symlink intent")?;
+        line.push(b'\n');
+        let already_exists = existing_non_symlink(&self.symlink_intent_log_path)?.is_some();
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.symlink_intent_log_path)
+            .context("failed to open managed symlink intent log")?;
+        if !already_exists {
+            set_private_file_permissions(&self.symlink_intent_log_path)?;
+            if let Some(parent) = self.symlink_intent_log_path.parent() {
+                sync_directory(parent)?;
+            }
+        }
+        file.write_all(&line)
+            .context("failed to append managed symlink intent")?;
+        file.sync_all()
+            .context("failed to sync managed symlink intent")?;
+        self.manifest
+            .managed_symlink_targets
+            .entry(intent.config_id)
+            .or_default()
+            .insert(intent.destination, intent.record);
+        self.has_pending_symlink_intents = true;
+        Ok(())
+    }
+
+    pub(crate) fn has_pending_symlink_intents(&self) -> bool {
+        self.has_pending_symlink_intents
     }
 
     pub(crate) fn record_before_write(
@@ -501,7 +601,8 @@ impl LockedOwnership {
     }
 
     pub(crate) fn persist(&mut self) -> Result<()> {
-        self.persist_with_prewrite_hook(|_| Ok(()))
+        self.persist_with_prewrite_hook(|_| Ok(()))?;
+        self.clear_symlink_intent_log()
     }
 
     fn persist_with_prewrite_hook<F>(&mut self, before_write: F) -> Result<()>
@@ -542,6 +643,7 @@ impl LockedOwnership {
             .persist(&self.state_path)
             .map_err(|error| error.error)
             .context("failed to persist MCP ownership manifest")?;
+        sync_directory(parent)?;
         Ok(())
     }
 
@@ -553,14 +655,42 @@ impl LockedOwnership {
         {
             return self.persist();
         }
-        let Some(metadata) = existing_non_symlink(&self.state_path)? else {
-            return Ok(());
-        };
-        if !metadata.is_file() {
-            bail!("MCP ownership manifest is not a regular file");
+        if let Some(metadata) = existing_non_symlink(&self.state_path)? {
+            if !metadata.is_file() {
+                bail!("MCP ownership manifest is not a regular file");
+            }
+            fs::remove_file(&self.state_path)
+                .context("failed to remove empty MCP ownership manifest")?;
         }
-        fs::remove_file(&self.state_path).context("failed to remove empty MCP ownership manifest")
+        self.clear_symlink_intent_log()
     }
+
+    fn clear_symlink_intent_log(&mut self) -> Result<()> {
+        if let Some(metadata) = existing_non_symlink(&self.symlink_intent_log_path)? {
+            if !metadata.is_file() {
+                bail!("MCP symlink intent log is not a regular file");
+            }
+            fs::remove_file(&self.symlink_intent_log_path)
+                .context("failed to remove persisted symlink intents")?;
+            if let Some(parent) = self.symlink_intent_log_path.parent() {
+                sync_directory(parent)?;
+            }
+        }
+        self.has_pending_symlink_intents = false;
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn sync_directory(path: &Path) -> Result<()> {
+    File::open(path)
+        .and_then(|directory| directory.sync_all())
+        .with_context(|| format!("failed to sync ownership directory {}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn sync_directory(_path: &Path) -> Result<()> {
+    Ok(())
 }
 
 fn sha256_text(value: &str) -> String {
@@ -734,6 +864,40 @@ fn parse_manifest(contents: &[u8], project_id: &str) -> Result<OwnershipManifest
         bail!("MCP ownership manifest belongs to a different project");
     }
     Ok(manifest)
+}
+
+fn replay_symlink_intents(
+    contents: &[u8],
+    project_id: &str,
+    manifest: &mut OwnershipManifest,
+) -> Result<()> {
+    let text = std::str::from_utf8(contents).context("MCP symlink intent log is not UTF-8")?;
+    let complete_length = if text.ends_with('\n') {
+        text.len()
+    } else {
+        text.rfind('\n').map_or(0, |index| index + 1)
+    };
+    for line in text[..complete_length]
+        .lines()
+        .filter(|line| !line.is_empty())
+    {
+        let intent: ManagedSymlinkIntent =
+            serde_json::from_str(line).context("MCP symlink intent log is malformed")?;
+        anyhow::ensure!(
+            intent.project_id == project_id && !intent.config_id.is_empty(),
+            "MCP symlink intent log belongs to a different project or config"
+        );
+        anyhow::ensure!(
+            !intent.destination.is_empty() && !intent.record.agent_ids.is_empty(),
+            "MCP symlink intent log contains an invalid owner or destination"
+        );
+        manifest
+            .managed_symlink_targets
+            .entry(intent.config_id)
+            .or_default()
+            .insert(intent.destination, intent.record);
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1236,7 +1400,7 @@ mod tests {
         let targets = BTreeMap::from([(
             ".opencode/backend.md".into(),
             ManagedSymlinkRecord {
-                agent_id: "opencode".into(),
+                agent_ids: BTreeSet::from(["opencode".into()]),
                 expected_target: "../.agents/skills/backend.md".into(),
                 pending_target: None,
             },
