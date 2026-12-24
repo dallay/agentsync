@@ -131,6 +131,8 @@ pub struct McpReport {
     pub capability: String,
     pub enabled: bool,
     pub merge_strategy: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     pub destination: Option<String>,
     pub config_exists: bool,
     pub servers: Vec<McpServerReport>,
@@ -519,6 +521,7 @@ fn empty_mcp_report() -> McpReport {
         capability: "not-configured".into(),
         enabled: false,
         merge_strategy: "merge".into(),
+        profile: None,
         destination: None,
         config_exists: false,
         servers: vec![],
@@ -555,6 +558,7 @@ fn resolve_mcp(
                 crate::config::McpMergeStrategy::Overwrite => "overwrite",
             }
             .into(),
+            profile: profile_origins.get("mcp").cloned(),
             destination: None,
             config_exists: false,
             servers: vec![],
@@ -623,10 +627,7 @@ fn resolve_mcp(
                 }
                 _ => false,
             };
-            let profile = profile_origins
-                .get(&format!("mcp_servers.{name}"))
-                .or_else(|| profile_origins.get("mcp"))
-                .cloned();
+            let profile = profile_origins.get(&format!("mcp_servers.{name}")).cloned();
             let mut server_report = mcp_server_report(
                 name,
                 server,
@@ -710,6 +711,7 @@ fn resolve_mcp(
             crate::config::McpMergeStrategy::Overwrite => "overwrite",
         }
         .into(),
+        profile: profile_origins.get("mcp").cloned(),
         destination: Some(dest),
         config_exists,
         servers,

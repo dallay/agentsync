@@ -62,7 +62,7 @@ impl Linker {
                 match action {
                     ExistingSymlinkAction::AlreadyCorrect => {
                         if !options.dry_run {
-                            self.record_managed_symlink(agent_id, dest, &relative_source)?;
+                            self.record_managed_symlink(agent_id, dest, &relative_source, true)?;
                         }
                         result.skipped += 1;
                         return Ok(result);
@@ -127,7 +127,8 @@ impl Linker {
             // Scoped invalidation: only the mutated dest's canonical identity
             // can have changed; sibling/ancestor entries stay cached.
             self.invalidate_path(dest);
-            self.record_managed_symlink(agent_id, dest, &relative_source)?;
+            self.note_created_managed_symlink(dest)?;
+            self.record_managed_symlink(agent_id, dest, &relative_source, false)?;
 
             println!(
                 "  {} Linked: {} -> {}",

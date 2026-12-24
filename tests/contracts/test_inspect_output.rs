@@ -121,6 +121,57 @@ type = "symlink"
 }
 
 #[test]
+fn inspect_separates_global_and_server_profile_provenance() {
+    let global_project = project();
+    let global_config_path = global_project.path().join(".agents/agentsync.toml");
+    let mut global_config = std::fs::read_to_string(&global_config_path).unwrap();
+    global_config.push_str("\n[profiles]\nactive = [\"mcp-off\"]\n");
+    std::fs::write(&global_config_path, global_config).unwrap();
+    let global_profiles = global_project.path().join(".agents/profiles");
+    std::fs::create_dir_all(&global_profiles).unwrap();
+    std::fs::write(
+        global_profiles.join("mcp-off.toml"),
+        "schema_version = 1\n\n[mcp]\nenabled = false\n",
+    )
+    .unwrap();
+
+    let global_output = inspect(&global_project, "opencode", false);
+    let global_report: Value = serde_json::from_slice(&global_output.stdout).unwrap();
+    assert_eq!(global_report["mcp"]["profile"], "mcp-off");
+    assert!(
+        global_report["mcp"]["servers"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let server_project = project();
+    let server_config_path = server_project.path().join(".agents/agentsync.toml");
+    let mut server_config = std::fs::read_to_string(&server_config_path).unwrap();
+    server_config.push_str("\n[profiles]\nactive = [\"server-only\"]\n");
+    std::fs::write(&server_config_path, server_config).unwrap();
+    let server_profiles = server_project.path().join(".agents/profiles");
+    std::fs::create_dir_all(&server_profiles).unwrap();
+    std::fs::write(
+        server_profiles.join("server-only.toml"),
+        "schema_version = 1\n\n[mcp_servers.fixture]\ncommand = \"profile-mcp\"\n",
+    )
+    .unwrap();
+
+    let server_output = inspect(&server_project, "opencode", false);
+    let server_report: Value = serde_json::from_slice(&server_output.stdout).unwrap();
+    assert!(server_report["mcp"].get("profile").is_none());
+    let fixture = server_report["mcp"]["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|server| server["name"] == "fixture")
+        .unwrap();
+    assert_eq!(fixture["origin"], "config");
+    assert_eq!(fixture["profile"], "server-only");
+}
+
+#[test]
 fn profile_selection_is_shared_by_inspect_apply_status_and_doctor() {
     let project = project();
     let data_root = TempDir::new().unwrap();
@@ -382,7 +433,6 @@ type = "symlink"
     );
     let destination = project.path().join(".opencode/backend.md");
     assert!(destination.is_symlink());
-    std::fs::remove_dir_all(project.path().join(".opencode")).unwrap();
 
     std::fs::write(
         &profile_path,
@@ -408,6 +458,59 @@ type = "symlink"
     );
     assert!(!destination.is_symlink());
     assert!(!destination.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn revert_retires_ledger_record_when_destination_parent_is_missing() {
+    let project = project();
+    let data_root = TempDir::new().unwrap();
+    let source = project.path().join(".agents/skills/demo/backend.md");
+    std::fs::write(&source, "backend profile content\n").unwrap();
+    let profiles_dir = project.path().join(".agents/profiles");
+    std::fs::create_dir_all(&profiles_dir).unwrap();
+    std::fs::write(
+        profiles_dir.join("backend.toml"),
+        r#"
+schema_version = 1
+
+[agents.opencode.targets.backend]
+source = "../skills/demo/backend.md"
+destination = "../../.opencode/backend.md"
+type = "symlink"
+"#,
+    )
+    .unwrap();
+    let select = Command::new(binary())
+        .args(["profile", "--project-root"])
+        .arg(project.path())
+        .env("AGENTSYNC_DATA_DIR", data_root.path())
+        .args(["use", "backend"])
+        .output()
+        .unwrap();
+    assert!(select.status.success());
+    let apply = Command::new(binary())
+        .args(["--log-level", "off", "apply", "--path"])
+        .arg(project.path())
+        .env("AGENTSYNC_DATA_DIR", data_root.path())
+        .args(["--offline", "--no-gitignore", "--agents", "opencode"])
+        .output()
+        .unwrap();
+    assert!(apply.status.success());
+    std::fs::remove_dir_all(project.path().join(".opencode")).unwrap();
+
+    let revert = Command::new(binary())
+        .args(["--log-level", "off", "revert", "--path"])
+        .arg(project.path())
+        .env("AGENTSYNC_DATA_DIR", data_root.path())
+        .args(["--agents", "opencode"])
+        .output()
+        .unwrap();
+    assert!(
+        revert.status.success(),
+        "{}",
+        String::from_utf8_lossy(&revert.stderr)
+    );
 }
 
 #[cfg(unix)]
@@ -973,6 +1076,78 @@ fn apply_refuses_to_overwrite_an_unowned_backup() {
         std::fs::read_to_string(backup).unwrap(),
         "UNOWNED_BACKUP_CANARY\n"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn apply_adopts_an_existing_correct_symlink_and_its_legacy_backup() {
+    let project = project();
+    let data_root = TempDir::new().unwrap();
+    let profiles_dir = project.path().join(".agents/profiles");
+    std::fs::create_dir_all(&profiles_dir).unwrap();
+    std::fs::write(
+        profiles_dir.join("backend.toml"),
+        r#"
+schema_version = 1
+
+[agents.opencode.targets.backend]
+source = "../skills/demo/SKILL.md"
+destination = "../../.opencode/backend.md"
+type = "symlink"
+"#,
+    )
+    .unwrap();
+    let destination = project.path().join(".opencode/backend.md");
+    let backup = project.path().join(".opencode/backend.md.bak");
+    std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink("../.agents/skills/demo/SKILL.md", &destination).unwrap();
+    std::fs::write(&backup, "legacy original content\n").unwrap();
+
+    let selection = Command::new(binary())
+        .args(["profile", "--project-root"])
+        .arg(project.path())
+        .env("AGENTSYNC_DATA_DIR", data_root.path())
+        .args(["use", "backend"])
+        .output()
+        .unwrap();
+    assert!(selection.status.success());
+    let apply = Command::new(binary())
+        .args(["--log-level", "off", "apply", "--path"])
+        .arg(project.path())
+        .env("AGENTSYNC_DATA_DIR", data_root.path())
+        .args(["--offline", "--no-gitignore", "--agents", "opencode"])
+        .output()
+        .unwrap();
+    assert!(
+        apply.status.success(),
+        "{}",
+        String::from_utf8_lossy(&apply.stderr)
+    );
+    assert!(destination.is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(&backup).unwrap(),
+        "legacy original content\n"
+    );
+
+    let revert = Command::new(binary())
+        .args(["--log-level", "off", "revert", "--path"])
+        .arg(project.path())
+        .env("AGENTSYNC_DATA_DIR", data_root.path())
+        .args(["--agents", "opencode"])
+        .output()
+        .unwrap();
+
+    assert!(
+        revert.status.success(),
+        "{}",
+        String::from_utf8_lossy(&revert.stderr)
+    );
+    assert!(!destination.is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(&destination).unwrap(),
+        "legacy original content\n"
+    );
+    assert!(!backup.exists());
 }
 
 #[test]

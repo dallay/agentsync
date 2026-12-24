@@ -39,6 +39,8 @@ pub(crate) struct ManagedSymlinkRecord {
     pub backup_identity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_backup_identity: Option<String>,
+    #[serde(default)]
+    pub legacy_backup_restore: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -210,7 +212,7 @@ impl McpOwnershipStore {
             .lock()
             .context("failed to lock MCP ownership store")?;
         let manifest = self
-            .read_existing_with_permission_hardening(true)?
+            .read_existing_with_permission_hardening(true, true)?
             .unwrap_or_else(|| empty_manifest(&self.project_id));
         let has_pending_symlink_intents =
             existing_non_symlink(&self.symlink_intent_log_path)?.is_some();
@@ -246,18 +248,19 @@ impl McpOwnershipStore {
     }
 
     pub(crate) fn read_existing(&self) -> Result<Option<OwnershipManifest>> {
-        self.read_existing_with_permission_hardening(true)
+        self.read_existing_with_permission_hardening(true, false)
     }
 
     /// Read the ownership journal without changing filesystem permissions.
     /// Used by dry-run commands, which must not mutate state while inspecting it.
     pub(crate) fn read_existing_read_only(&self) -> Result<Option<OwnershipManifest>> {
-        self.read_existing_with_permission_hardening(false)
+        self.read_existing_with_permission_hardening(false, false)
     }
 
     fn read_existing_with_permission_hardening(
         &self,
         harden_permissions: bool,
+        truncate_incomplete_intent_tail: bool,
     ) -> Result<Option<OwnershipManifest>> {
         if existing_state_directory(&self.data_root, &self.project_id, harden_permissions)?
             .is_none()
@@ -297,7 +300,21 @@ impl McpOwnershipStore {
         }
         let mut manifest = manifest.unwrap_or_else(|| empty_manifest(&self.project_id));
         if let Some(intent_log) = intent_log {
-            replay_symlink_intents(&intent_log, &self.project_id, &mut manifest)?;
+            let complete_length =
+                replay_symlink_intents(&intent_log, &self.project_id, &mut manifest)?;
+            if truncate_incomplete_intent_tail && complete_length < intent_log.len() {
+                let file = OpenOptions::new()
+                    .write(true)
+                    .open(&self.symlink_intent_log_path)
+                    .context("failed to open incomplete symlink intent log for truncation")?;
+                file.set_len(complete_length as u64)
+                    .context("failed to truncate incomplete symlink intent log")?;
+                file.sync_all()
+                    .context("failed to sync truncated symlink intent log")?;
+                if let Some(parent) = self.symlink_intent_log_path.parent() {
+                    sync_directory(parent)?;
+                }
+            }
         }
         Ok(Some(manifest))
     }
@@ -397,21 +414,6 @@ impl LockedOwnership {
             serde_json::to_vec(&intent).context("failed to serialize managed symlink intent")?;
         line.push(b'\n');
         let already_exists = existing_non_symlink(&self.symlink_intent_log_path)?.is_some();
-        if already_exists {
-            let contents = fs::read(&self.symlink_intent_log_path)
-                .context("failed to inspect managed symlink intent log")?;
-            let complete_length = intent_log_complete_length(&contents);
-            if complete_length < contents.len() {
-                let file = OpenOptions::new()
-                    .write(true)
-                    .open(&self.symlink_intent_log_path)
-                    .context("failed to truncate incomplete symlink intent")?;
-                file.set_len(complete_length as u64)
-                    .context("failed to truncate incomplete symlink intent")?;
-                file.sync_all()
-                    .context("failed to sync truncated symlink intent log")?;
-            }
-        }
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -918,10 +920,18 @@ pub(crate) fn sha256_bytes(bytes: &[u8]) -> String {
 fn parse_manifest(contents: &[u8], project_id: &str) -> Result<OwnershipManifest> {
     let mut manifest: OwnershipManifest =
         serde_json::from_slice(contents).context("MCP ownership manifest is malformed")?;
+    let original_version = manifest.schema_version;
     match manifest.schema_version {
         1..=3 => manifest.schema_version = SCHEMA_VERSION,
         SCHEMA_VERSION => {}
         version => bail!("unsupported MCP ownership schema version {version}"),
+    }
+    if original_version <= 3 {
+        for records in manifest.managed_symlink_targets.values_mut() {
+            for record in records.values_mut() {
+                record.legacy_backup_restore = record.backup_identity.is_none();
+            }
+        }
     }
     if manifest.project_id != project_id {
         bail!("MCP ownership manifest belongs to a different project");
@@ -933,7 +943,7 @@ fn replay_symlink_intents(
     contents: &[u8],
     project_id: &str,
     manifest: &mut OwnershipManifest,
-) -> Result<()> {
+) -> Result<usize> {
     let complete_length = intent_log_complete_length(contents);
     let text = std::str::from_utf8(&contents[..complete_length])
         .context("MCP symlink intent log is not UTF-8")?;
@@ -967,7 +977,7 @@ fn replay_symlink_intents(
             }
         }
     }
-    Ok(())
+    Ok(complete_length)
 }
 
 fn intent_log_complete_length(contents: &[u8]) -> usize {
@@ -1486,6 +1496,7 @@ mod tests {
                 pending_target: None,
                 backup_identity: None,
                 pending_backup_identity: None,
+                legacy_backup_restore: false,
             },
         )]);
 
@@ -1530,6 +1541,7 @@ mod tests {
                     pending_target: None,
                     backup_identity: None,
                     pending_backup_identity: None,
+                    legacy_backup_restore: false,
                 },
             )
             .unwrap();

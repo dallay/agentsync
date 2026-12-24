@@ -125,6 +125,8 @@ pub struct Linker {
     managed_symlink_records: RefCell<BTreeMap<String, ManagedSymlinkRecord>>,
     managed_symlink_ownership: RefCell<Option<LockedOwnership>>,
     processed_symlink_destinations: RefCell<HashSet<String>>,
+    preexisting_managed_symlink_destinations: RefCell<HashSet<String>>,
+    created_managed_symlink_destinations: RefCell<HashSet<String>>,
     managed_symlink_tracking_enabled: bool,
     #[cfg(test)]
     mcp_ownership_data_root: Option<PathBuf>,
@@ -182,6 +184,8 @@ impl Linker {
             managed_symlink_records: RefCell::new(BTreeMap::new()),
             managed_symlink_ownership: RefCell::new(None),
             processed_symlink_destinations: RefCell::new(HashSet::new()),
+            preexisting_managed_symlink_destinations: RefCell::new(HashSet::new()),
+            created_managed_symlink_destinations: RefCell::new(HashSet::new()),
             managed_symlink_tracking_enabled: !cfg!(test),
             #[cfg(test)]
             mcp_ownership_data_root,
@@ -243,6 +247,12 @@ impl Linker {
     ) -> Result<()> {
         self.managed_symlink_records.borrow_mut().clear();
         self.processed_symlink_destinations.borrow_mut().clear();
+        self.preexisting_managed_symlink_destinations
+            .borrow_mut()
+            .clear();
+        self.created_managed_symlink_destinations
+            .borrow_mut()
+            .clear();
         *self.managed_symlink_ownership.borrow_mut() = None;
         if !self.managed_symlink_tracking_enabled {
             return Ok(());
@@ -260,6 +270,8 @@ impl Linker {
             if let Some(manifest) = existing {
                 let config_id = store.config_path_id(&self.project_root, &self.config_path);
                 if let Some(records) = manifest.managed_symlink_targets.get(&config_id) {
+                    *self.preexisting_managed_symlink_destinations.borrow_mut() =
+                        records.keys().cloned().collect();
                     *self.managed_symlink_records.borrow_mut() = records.clone();
                 }
             }
@@ -268,6 +280,8 @@ impl Linker {
             if let Some(records) =
                 ownership.managed_symlink_targets(&self.project_root, &self.config_path)
             {
+                *self.preexisting_managed_symlink_destinations.borrow_mut() =
+                    records.keys().cloned().collect();
                 *self.managed_symlink_records.borrow_mut() = records.clone();
             }
             *self.managed_symlink_ownership.borrow_mut() = Some(ownership);
@@ -304,6 +318,7 @@ impl Linker {
         agent_id: &str,
         dest: &Path,
         expected_target: &Path,
+        adopt_legacy_backup: bool,
     ) -> Result<()> {
         if self.managed_symlink_ownership.borrow().is_none() {
             return Ok(());
@@ -315,6 +330,20 @@ impl Linker {
             )
         })?;
         let destination = relative.to_string_lossy().replace('\\', "/");
+        let legacy_backup_identity = if adopt_legacy_backup
+            && !self
+                .preexisting_managed_symlink_destinations
+                .borrow()
+                .contains(&destination)
+            && !self
+                .created_managed_symlink_destinations
+                .borrow()
+                .contains(&destination)
+        {
+            self.project_entry_identity_if_exists(&symlinks::backup_path_for_destination(dest))?
+        } else {
+            None
+        };
         {
             let mut records = self.managed_symlink_records.borrow_mut();
             let Some(record) = records.get_mut(&destination) else {
@@ -332,6 +361,13 @@ impl Linker {
             );
             record.expected_target = expected_target;
             record.pending_target = None;
+            if let Some(backup_identity) = legacy_backup_identity
+                && record.backup_identity.is_none()
+                && record.pending_backup_identity.is_none()
+            {
+                record.backup_identity = Some(backup_identity);
+                record.legacy_backup_restore = false;
+            }
             if let Some(backup_identity) = record.pending_backup_identity.take() {
                 record.backup_identity = Some(backup_identity);
             }
@@ -383,6 +419,7 @@ impl Linker {
                         pending_target: None,
                         backup_identity: None,
                         pending_backup_identity: None,
+                        legacy_backup_restore: false,
                     },
                 );
             }
@@ -551,6 +588,14 @@ impl Linker {
                 )?,
             }
         }
+        Ok(())
+    }
+
+    pub(super) fn note_created_managed_symlink(&self, dest: &Path) -> Result<()> {
+        let destination = self.managed_destination_key(dest)?;
+        self.created_managed_symlink_destinations
+            .borrow_mut()
+            .insert(destination);
         Ok(())
     }
 

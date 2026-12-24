@@ -1223,12 +1223,15 @@ impl Linker {
             })
             .or_else(|| expected.map(|expected| vec![expected]));
         let expected_backup_identities = ledger_record.as_ref().map(|(_, record)| {
-            record
-                .backup_identity
-                .iter()
-                .chain(record.pending_backup_identity.iter())
-                .cloned()
-                .collect::<Vec<_>>()
+            (
+                record
+                    .backup_identity
+                    .iter()
+                    .chain(record.pending_backup_identity.iter())
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                record.legacy_backup_restore,
+            )
         });
         let skipped_before = result.skipped;
         let errors_before = result.errors;
@@ -1249,7 +1252,7 @@ impl Linker {
         &self,
         dest: &Path,
         expected_targets: Option<Vec<PathBuf>>,
-        expected_backup_identities: Option<Vec<String>>,
+        expected_backup_identities: Option<(Vec<String>, bool)>,
         options: &SyncOptions,
         result: &mut SyncResult,
     ) -> Result<()> {
@@ -1428,15 +1431,15 @@ impl Linker {
         };
         match self.revert_parent_symlink_metadata(&parent, backup_name, &backup) {
             Ok(metadata) => {
-                if let Some(expected_identities) = &expected_backup_identities
-                    && !expected_identities.iter().any(|expected| {
-                        expected == &quarantine::EntryIdentity::stable_key(&metadata)
-                    })
-                {
-                    result.skipped += 1;
-                    span.record("outcome", "skipped");
-                    tracing::warn!(path = %backup.display(), "Preserving backup that is not owned by the managed symlink ledger");
-                    return Ok(());
+                if let Some((expected_identities, legacy_restore)) = &expected_backup_identities {
+                    let identity = quarantine::EntryIdentity::stable_key(&metadata);
+                    let identity_matches = expected_identities.contains(&identity);
+                    if !identity_matches && !(*legacy_restore && expected_identities.is_empty()) {
+                        result.skipped += 1;
+                        span.record("outcome", "skipped");
+                        tracing::warn!(path = %backup.display(), "Preserving backup that is not owned by the managed symlink ledger");
+                        return Ok(());
+                    }
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
