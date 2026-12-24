@@ -366,9 +366,7 @@ pub fn apply_profile(
         } else {
             parent
         };
-    let project_root = project_root
-        .canonicalize()
-        .with_context(|| format!("Project root not found: {}", project_root.display()))?;
+    let project_root = absolute_lexical_path(project_root)?;
     apply_profiles(
         base,
         profiles_dir,
@@ -512,7 +510,7 @@ pub fn set_active_profiles(config_path: &Path, selected_profiles: &[String]) -> 
 }
 
 fn load_project_config(config_path: &Path) -> Result<(Config, PathBuf, PathBuf, PathBuf)> {
-    let project_root = Config::project_root(config_path);
+    let project_root = absolute_lexical_path(&Config::project_root(config_path))?;
     let canonical_root = project_root
         .canonicalize()
         .with_context(|| format!("Project root not found: {}", project_root.display()))?;
@@ -525,8 +523,7 @@ fn load_project_config(config_path: &Path) -> Result<(Config, PathBuf, PathBuf, 
         config_path.display()
     );
     let config = Config::load(&canonical_config_path)?;
-    let source_root = absolute_lexical_path(&config.source_dir(&canonical_config_path))?;
-    let source_root = source_root.canonicalize().unwrap_or(source_root);
+    let source_root = absolute_lexical_path(&config.source_dir(config_path))?;
     Ok((config, canonical_root, canonical_config_path, source_root))
 }
 
@@ -536,9 +533,7 @@ fn apply_profiles(
     selected_profiles: &[String],
     project_root: &Path,
 ) -> Result<ProfileApplyResult> {
-    let project_root = project_root
-        .canonicalize()
-        .with_context(|| format!("Project root not found: {}", project_root.display()))?;
+    let project_root = absolute_lexical_path(project_root)?;
     let source_root = absolute_lexical_path(&project_root.join(&base.source_dir))?;
     let source_root = source_root.canonicalize().unwrap_or(source_root);
     apply_profiles_with_source_root(
@@ -616,6 +611,9 @@ fn apply_profiles_with_source_root(
         )?;
         applied_profiles.push(name.clone());
     }
+    if !applied_profiles.is_empty() {
+        rebase_effective_source_paths(&mut current, base_source_root, project_root)?;
+    }
 
     Ok(ProfileApplyResult {
         config: current,
@@ -623,6 +621,38 @@ fn apply_profiles_with_source_root(
         warnings,
         origins,
     })
+}
+
+fn rebase_effective_source_paths(
+    config: &mut Config,
+    base_source_root: &Path,
+    project_root: &Path,
+) -> Result<()> {
+    for agent in config.agents.values_mut() {
+        for target in agent.targets.values_mut() {
+            let source_root = if target.sync_type == SyncType::NestedGlob {
+                project_root
+            } else {
+                base_source_root
+            };
+            target.source = absolute_effective_source(&target.source, source_root)?;
+            for mapping in &mut target.mappings {
+                mapping.source = absolute_effective_source(&mapping.source, base_source_root)?;
+            }
+        }
+    }
+    config.source_dir = project_root.to_string_lossy().into_owned();
+    Ok(())
+}
+
+fn absolute_effective_source(source: &str, source_root: &Path) -> Result<String> {
+    let path = Path::new(source);
+    let resolved = if path.is_absolute() {
+        absolute_lexical_path(path)?
+    } else {
+        absolute_lexical_path(&source_root.join(path))?
+    };
+    Ok(resolved.to_string_lossy().into_owned())
 }
 
 fn normalize_profile_document_paths(document: &mut toml::Value, profile: &Profile) -> Result<()> {
@@ -1275,15 +1305,13 @@ fn resolve_profile_paths(
 ) -> Result<()> {
     let profile_dir = profile_path
         .parent()
-        .context("profile path has no parent directory")?
-        .canonicalize()
-        .context("profile directory could not be resolved")?;
+        .context("profile path has no parent directory")?;
     for (agent_name, agent) in &mut profile.agents {
         for (target_name, target) in &mut agent.targets {
             if let Some(source) = &mut target.source {
                 *source = resolve_profile_source(
                     source,
-                    &profile_dir,
+                    profile_dir,
                     project_root,
                     &format!("agents.{agent_name}.targets.{target_name}.source"),
                 )?;
@@ -1291,7 +1319,7 @@ fn resolve_profile_paths(
             if let Some(destination) = &mut target.destination {
                 *destination = resolve_profile_destination(
                     destination,
-                    &profile_dir,
+                    profile_dir,
                     project_root,
                     &format!("agents.{agent_name}.targets.{target_name}.destination"),
                 )?;
@@ -1299,13 +1327,13 @@ fn resolve_profile_paths(
             for (index, mapping) in target.mappings.iter_mut().flatten().enumerate() {
                 mapping.source = resolve_profile_source(
                     &mapping.source,
-                    &profile_dir,
+                    profile_dir,
                     project_root,
                     &format!("agents.{agent_name}.targets.{target_name}.mappings[{index}].source"),
                 )?;
                 mapping.destination = resolve_profile_destination(
                     &mapping.destination,
-                    &profile_dir,
+                    profile_dir,
                     project_root,
                     &format!(
                         "agents.{agent_name}.targets.{target_name}.mappings[{index}].destination"
@@ -1334,7 +1362,7 @@ fn resolve_profile_paths(
         {
             let resolved = resolve_profile_destination(
                 command,
-                &profile_dir,
+                profile_dir,
                 project_root,
                 &format!("mcp_servers.{server_name}.command"),
             )?;
@@ -1847,10 +1875,11 @@ destination = "child.md"
         let profiles_dir = temp_dir.path().join(PROFILES_DIR);
 
         let result = apply_profile(&base_config(), &profiles_dir, "child").unwrap();
+        let expected_source = absolute_lexical_path(&profiles_dir.join("base.md")).unwrap();
         assert_eq!(result.applied_profiles, vec!["base", "child"]);
         assert_eq!(
             Path::new(&result.config.agents["test"].targets["instructions"].source),
-            Path::new("profiles/base.md")
+            expected_source.as_path()
         );
         assert_eq!(
             result.config.agents["test"].targets["instructions"].destination,
@@ -2439,13 +2468,20 @@ description = "Overridden agent"
 
         let result = apply_profile(&base, &profiles_dir, "destination-override").unwrap();
         let target = &result.config.agents["test"].targets["instructions"];
-        assert_eq!(target.source, original.source);
+        let project_root = temp_dir.path().canonicalize().unwrap();
+        assert_eq!(
+            target.source,
+            project_root.join("source.md").to_string_lossy()
+        );
         assert_eq!(target.destination, "profiles/overridden.md");
         assert_eq!(target.sync_type, original.sync_type);
         assert_eq!(target.pattern, original.pattern);
         assert_eq!(target.exclude, original.exclude);
         assert_eq!(target.mappings.len(), original.mappings.len());
-        assert_eq!(target.mappings[0].source, original.mappings[0].source);
+        assert_eq!(
+            target.mappings[0].source,
+            project_root.join("module.md").to_string_lossy()
+        );
         assert_eq!(
             target.mappings[0].destination,
             original.mappings[0].destination

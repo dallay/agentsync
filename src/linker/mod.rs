@@ -58,6 +58,8 @@ type ProjectRootBeforeOpenHook = Box<dyn FnOnce(&Path)>;
 type QuarantineBeforeMoveHook = Rc<dyn Fn(&Path)>;
 #[cfg(test)]
 type QuarantineAfterMoveHook = Rc<dyn Fn(&Path)>;
+#[cfg(test)]
+type SymlinkAfterIntentHook = Rc<dyn Fn(&Path)>;
 
 /// Options for the sync operation
 #[derive(Debug, Default)]
@@ -139,6 +141,8 @@ pub struct Linker {
     #[cfg(test)]
     quarantine_after_move_hook: RefCell<Option<QuarantineAfterMoveHook>>,
     #[cfg(test)]
+    symlink_after_intent_hook: RefCell<Option<SymlinkAfterIntentHook>>,
+    #[cfg(test)]
     clean_metadata_error_path: RefCell<Option<PathBuf>>,
     #[cfg(test)]
     revert_metadata_error_path: RefCell<Option<PathBuf>>,
@@ -194,6 +198,8 @@ impl Linker {
             #[cfg(test)]
             quarantine_after_move_hook: RefCell::new(None),
             #[cfg(test)]
+            symlink_after_intent_hook: RefCell::new(None),
+            #[cfg(test)]
             clean_metadata_error_path: RefCell::new(None),
             #[cfg(test)]
             revert_metadata_error_path: RefCell::new(None),
@@ -220,6 +226,14 @@ impl Linker {
     /// `Instant::now` cost.
     pub fn set_timing(&self, sink: Option<Rc<RefCell<TimingSink>>>) {
         *self.timing.borrow_mut() = sink;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_symlink_after_intent_hook_for_tests<F>(&self, hook: F)
+    where
+        F: Fn(&Path) + 'static,
+    {
+        *self.symlink_after_intent_hook.borrow_mut() = Some(Rc::new(hook));
     }
 
     pub(super) fn begin_managed_symlink_operation(
@@ -299,13 +313,83 @@ impl Linker {
             )
         })?;
         let destination = relative.to_string_lossy().replace('\\', "/");
-        self.managed_symlink_records.borrow_mut().insert(
-            destination,
-            ManagedSymlinkRecord {
-                agent_id: agent_id.to_string(),
-                expected_target: expected_target.to_string_lossy().into_owned(),
-            },
-        );
+        {
+            let mut records = self.managed_symlink_records.borrow_mut();
+            let Some(record) = records.get_mut(&destination) else {
+                anyhow::bail!("managed symlink intent was not recorded before creation");
+            };
+            anyhow::ensure!(
+                record.agent_id == agent_id,
+                "destination {destination} is already owned by a different agent"
+            );
+            record.expected_target = expected_target.to_string_lossy().into_owned();
+            record.pending_target = None;
+        }
+        self.persist_managed_symlink_records()
+    }
+
+    pub(super) fn prepare_managed_symlink(
+        &self,
+        agent_id: &str,
+        dest: &Path,
+        expected_target: &Path,
+    ) -> Result<()> {
+        if !self.managed_symlink_tracking_enabled {
+            return Ok(());
+        }
+        if self.managed_symlink_ownership.borrow().is_none() {
+            self.begin_managed_symlink_operation(false, true)?;
+        }
+        let relative = dest.strip_prefix(&self.project_root).with_context(|| {
+            format!(
+                "managed symlink escapes the project root: {}",
+                dest.display()
+            )
+        })?;
+        let destination = relative.to_string_lossy().replace('\\', "/");
+        let expected_target = expected_target.to_string_lossy().into_owned();
+        let mut records = self.managed_symlink_records.borrow_mut();
+        match records.get_mut(&destination) {
+            Some(record) => {
+                anyhow::ensure!(
+                    record.agent_id == agent_id,
+                    "destination {destination} is already owned by a different agent"
+                );
+                if record.expected_target != expected_target {
+                    record.pending_target = Some(expected_target);
+                } else {
+                    record.pending_target = None;
+                }
+            }
+            None => {
+                records.insert(
+                    destination,
+                    ManagedSymlinkRecord {
+                        agent_id: agent_id.to_string(),
+                        expected_target,
+                        pending_target: None,
+                    },
+                );
+            }
+        }
+        drop(records);
+        self.persist_managed_symlink_records()?;
+        #[cfg(test)]
+        if let Some(hook) = self.symlink_after_intent_hook.borrow_mut().take() {
+            hook(dest);
+        }
+        Ok(())
+    }
+
+    fn persist_managed_symlink_records(&self) -> Result<()> {
+        let records = self.managed_symlink_records.borrow().clone();
+        let mut ownership = self.managed_symlink_ownership.borrow_mut();
+        let Some(ownership) = ownership.as_mut() else {
+            return Ok(());
+        };
+        if ownership.set_managed_symlink_targets(&self.project_root, &self.config_path, &records) {
+            ownership.persist()?;
+        }
         Ok(())
     }
 

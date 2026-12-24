@@ -90,8 +90,9 @@ replacement.
 The following implementation and regression coverage were checked on 2026-12-16:
 
 - `inspect` and native-config import classify environment/header values under deterministic
-  `entry_N` labels, without emitting the original keys or values. Inspect's semantic contract change
-  is published as schema version 2. Import's JSON and `Debug` output use the same redaction boundary.
+  `entry_N` labels, without emitting the original keys or values. Inspect's redaction contract was
+  published in schema version 2; schema version 3 later adds profile provenance without changing
+  that boundary. Import's JSON and `Debug` output use the same redaction boundary.
 - `McpServerConfig::Debug` redacts command arguments and URLs and omits environment/header keys and
   values. Plaintext-secret warnings describe the affected configuration generically, without the
   key, reference identifier, or literal value.

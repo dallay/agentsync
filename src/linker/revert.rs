@@ -1180,13 +1180,17 @@ impl Linker {
             return Ok(());
         }
         let ledger_record = self.managed_symlink_record(dest);
-        let expected = ledger_record
+        let expected_targets = ledger_record
             .as_ref()
-            .map(|(_, record)| PathBuf::from(&record.expected_target))
-            .or(expected);
+            .map(|(_, record)| {
+                std::iter::once(PathBuf::from(&record.expected_target))
+                    .chain(record.pending_target.as_deref().map(PathBuf::from))
+                    .collect::<Vec<_>>()
+            })
+            .or_else(|| expected.map(|expected| vec![expected]));
         let skipped_before = result.skipped;
         let errors_before = result.errors;
-        self.revert_destination_inner(dest, expected, options, result)?;
+        self.revert_destination_inner(dest, expected_targets, options, result)?;
         if !options.dry_run && result.skipped == skipped_before && result.errors == errors_before {
             self.forget_managed_symlink(dest);
         }
@@ -1196,7 +1200,7 @@ impl Linker {
     fn revert_destination_inner(
         &self,
         dest: &Path,
-        expected: Option<PathBuf>,
+        expected_targets: Option<Vec<PathBuf>>,
         options: &SyncOptions,
         result: &mut SyncResult,
     ) -> Result<()> {
@@ -1242,7 +1246,7 @@ impl Linker {
             .as_ref()
             .filter(|metadata| metadata.file_type().is_symlink())
         {
-            match &expected {
+            match &expected_targets {
                 Some(want) => {
                     let actual = match parent.read_link(name) {
                         Ok(target) => target,
@@ -1264,13 +1268,18 @@ impl Linker {
                             return Ok(());
                         }
                     };
-                    if actual != *want {
+                    if !want.contains(&actual) {
+                        let expected = want
+                            .iter()
+                            .map(|target| target.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ");
                         println!(
                             "  {} Skipping unmanaged symlink (target differs from applied source): {}",
                             "!".yellow(),
                             dest.display()
                         );
-                        tracing::warn!(path = %dest.display(), actual = %actual.display(), expected = %want.display(), "Skipping revert: symlink target differs from applied source");
+                        tracing::warn!(path = %dest.display(), actual = %actual.display(), expected = %expected, "Skipping revert: symlink target differs from applied source");
                         result.skipped += 1;
                         span.record("outcome", "skipped");
                         return Ok(());

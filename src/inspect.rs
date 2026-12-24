@@ -986,7 +986,9 @@ fn classify_target(name: &str, target: &crate::config::TargetConfig) -> String {
 fn portable_path(root: &Path, path: &Path) -> String {
     let absolute_root = absolute_project_root(root);
     let absolute_path = absolute_project_path(root, &absolute_root, path);
-    let value = match absolute_path.strip_prefix(&absolute_root) {
+    let contained_root = canonicalize_with_missing_tail(&absolute_root).unwrap_or(absolute_root);
+    let contained_path = canonicalize_entry_path(&absolute_path).unwrap_or(absolute_path);
+    let value = match contained_path.strip_prefix(&contained_root) {
         Ok(relative) => relative,
         Err(_) => return "<outside-project>".into(),
     };
@@ -1003,6 +1005,35 @@ fn portable_path(root: &Path, path: &Path) -> String {
         }
     }
     components.join("/")
+}
+
+fn canonicalize_entry_path(path: &Path) -> Option<PathBuf> {
+    if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        let parent = path.parent()?;
+        return Some(canonicalize_with_missing_tail(parent)?.join(path.file_name()?));
+    }
+    canonicalize_with_missing_tail(path)
+}
+
+fn canonicalize_with_missing_tail(path: &Path) -> Option<PathBuf> {
+    let mut existing = path.to_path_buf();
+    let mut missing_components = Vec::new();
+    loop {
+        match std::fs::symlink_metadata(&existing) {
+            Ok(_) => {
+                let mut canonical = existing.canonicalize().ok()?;
+                for component in missing_components.iter().rev() {
+                    canonical.push(component);
+                }
+                return Some(canonical);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing_components.push(existing.file_name()?.to_os_string());
+                existing = existing.parent()?.to_path_buf();
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 fn portable_link_target(root: &Path, destination: &Path, target: &Path) -> String {
@@ -1082,5 +1113,21 @@ mod tests {
 
         assert_eq!(portable_path(&root, &candidate), ".agents/AGENTS.md");
         assert_eq!(portable_path(&root, &outside), "<outside-project>");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn portable_path_accepts_symlink_alias_for_project_root() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let project = temp.path().join("project");
+        let alias = temp.path().join("project-alias");
+        std::fs::create_dir_all(project.join(".agents")).unwrap();
+        std::fs::write(project.join(".agents/AGENTS.md"), "instructions\n").unwrap();
+        std::os::unix::fs::symlink(&project, &alias).unwrap();
+
+        assert_eq!(
+            portable_path(&alias, &alias.join(".agents/AGENTS.md")),
+            ".agents/AGENTS.md"
+        );
     }
 }

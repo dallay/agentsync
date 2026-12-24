@@ -762,6 +762,70 @@ type = "symlink"
     assert_eq!(std::fs::read_link(destination).unwrap(), user_target);
 }
 
+#[cfg(unix)]
+#[test]
+fn revert_agent_filter_does_not_consume_another_agents_ledger_entry() {
+    let project = project();
+    let data_root = TempDir::new().unwrap();
+    let profiles_dir = project.path().join(".agents/profiles");
+    std::fs::create_dir_all(&profiles_dir).unwrap();
+    for (profile, agent) in [("opencode-profile", "opencode"), ("codex-profile", "codex")] {
+        std::fs::write(
+            profiles_dir.join(format!("{profile}.toml")),
+            format!(
+                "schema_version = 1\n\n[agents.{agent}.targets.backend]\nsource = \"../skills/demo/SKILL.md\"\ndestination = \"../../.opencode/backend.md\"\ntype = \"symlink\"\n"
+            ),
+        )
+        .unwrap();
+    }
+    let use_opencode = Command::new(binary())
+        .args(["profile", "--project-root"])
+        .arg(project.path())
+        .env("AGENTSYNC_DATA_DIR", data_root.path())
+        .args(["use", "opencode-profile"])
+        .output()
+        .unwrap();
+    assert!(use_opencode.status.success());
+    let apply = Command::new(binary())
+        .args(["--log-level", "off", "apply", "--path"])
+        .arg(project.path())
+        .env("AGENTSYNC_DATA_DIR", data_root.path())
+        .args(["--offline", "--no-gitignore", "--agents", "opencode"])
+        .output()
+        .unwrap();
+    assert!(
+        apply.status.success(),
+        "{}",
+        String::from_utf8_lossy(&apply.stderr)
+    );
+
+    let destination = project.path().join(".opencode/backend.md");
+    let original_target = std::fs::read_link(&destination).unwrap();
+    let use_codex = Command::new(binary())
+        .args(["profile", "--project-root"])
+        .arg(project.path())
+        .env("AGENTSYNC_DATA_DIR", data_root.path())
+        .args(["use", "codex-profile"])
+        .output()
+        .unwrap();
+    assert!(use_codex.status.success());
+
+    let revert = Command::new(binary())
+        .args(["--log-level", "off", "revert", "--path"])
+        .arg(project.path())
+        .env("AGENTSYNC_DATA_DIR", data_root.path())
+        .args(["--agents", "codex"])
+        .output()
+        .unwrap();
+    assert!(
+        revert.status.success(),
+        "{}",
+        String::from_utf8_lossy(&revert.stderr)
+    );
+    assert!(destination.is_symlink());
+    assert_eq!(std::fs::read_link(destination).unwrap(), original_target);
+}
+
 #[test]
 fn profile_use_persists_active_profiles_and_preserves_other_configuration() {
     let project = project();

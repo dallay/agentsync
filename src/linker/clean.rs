@@ -244,7 +244,12 @@ impl Linker {
                     return Ok(());
                 }
             };
-            if actual_target != Path::new(&record.expected_target) {
+            let target_matches = actual_target == Path::new(&record.expected_target)
+                || record
+                    .pending_target
+                    .as_deref()
+                    .is_some_and(|pending| actual_target == Path::new(pending));
+            if !target_matches {
                 result.skipped += 1;
                 span.record("outcome", "skipped");
                 tracing::warn!(path = %dest.display(), "Managed symlink target changed; preserving it");

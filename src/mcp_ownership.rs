@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
-const SCHEMA_VERSION: u32 = 3;
+const SCHEMA_VERSION: u32 = 4;
 const PROJECT_CONFIG_PATH_DOMAIN: &[u8] = b"agentsync:mcp-config:project-relative:v1\0";
 const GLOBAL_CONFIG_PATH_DOMAIN: &[u8] = b"agentsync:mcp-config:global-absolute:v1\0";
 const CONFIG_DESTINATION_LOCK_DOMAIN: &[u8] = b"agentsync:mcp-config-destination-lock:v1\0";
@@ -31,6 +31,8 @@ pub(crate) struct OwnershipManifest {
 pub(crate) struct ManagedSymlinkRecord {
     pub agent_id: String,
     pub expected_target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_target: Option<String>,
 }
 
 impl OwnershipManifest {
@@ -724,7 +726,7 @@ fn parse_manifest(contents: &[u8], project_id: &str) -> Result<OwnershipManifest
     let mut manifest: OwnershipManifest =
         serde_json::from_slice(contents).context("MCP ownership manifest is malformed")?;
     match manifest.schema_version {
-        1 | 2 => manifest.schema_version = SCHEMA_VERSION,
+        1..=3 => manifest.schema_version = SCHEMA_VERSION,
         SCHEMA_VERSION => {}
         version => bail!("unsupported MCP ownership schema version {version}"),
     }
@@ -1163,7 +1165,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_two_manifest_migrates_to_schema_three() {
+    fn schema_two_manifest_migrates_to_schema_four() {
         let temp = TempDir::new().unwrap();
         let project = temp.path().join("project");
         let data_root = temp.path().join("local-data");
@@ -1192,6 +1194,37 @@ mod tests {
     }
 
     #[test]
+    fn schema_three_manifest_migrates_to_schema_four_with_no_pending_target() {
+        let temp = TempDir::new().unwrap();
+        let project = temp.path().join("project");
+        let data_root = temp.path().join("local-data");
+        fs::create_dir_all(&project).unwrap();
+        let store = McpOwnershipStore::open_at(&project, &data_root).unwrap();
+        fs::create_dir_all(store.state_path.parent().unwrap()).unwrap();
+        let manifest = serde_json::json!({
+            "schema_version": 3,
+            "project_id": store.project_id(),
+            "configs": {},
+            "managed_symlink_targets": {
+                "config-id": {
+                    "dest.md": {
+                        "agent_id": "opencode",
+                        "expected_target": ".agents/source.md"
+                    }
+                }
+            }
+        });
+        fs::write(&store.state_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+        let migrated = store.read_existing_read_only().unwrap().unwrap();
+        assert_eq!(migrated.schema_version, SCHEMA_VERSION);
+        assert_eq!(
+            migrated.managed_symlink_targets["config-id"]["dest.md"].pending_target,
+            None
+        );
+    }
+
+    #[test]
     fn managed_symlink_targets_persist_without_mcp_config_records() {
         let temp = TempDir::new().unwrap();
         let project = temp.path().join("project");
@@ -1205,6 +1238,7 @@ mod tests {
             ManagedSymlinkRecord {
                 agent_id: "opencode".into(),
                 expected_target: "../.agents/skills/backend.md".into(),
+                pending_target: None,
             },
         )]);
 

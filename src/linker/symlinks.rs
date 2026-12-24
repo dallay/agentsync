@@ -44,6 +44,9 @@ impl Linker {
         // Calculate relative path from dest to source
         let allow_missing = options.dry_run && !source.path.exists();
         let relative_source = self.relative_path(dest, &source.path, allow_missing)?;
+        if !options.dry_run {
+            self.prepare_managed_symlink(agent_id, dest, &relative_source)?;
+        }
 
         // Handle existing destination with a SINGLE existence-class probe.
         // `symlink_metadata` does not follow the final component: a broken
@@ -366,7 +369,8 @@ pub(super) fn remove_symlink(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
+    use crate::config::{AgentConfig, Config, SyncType, TargetConfig};
+    use crate::mcp_ownership::McpOwnershipStore;
     use std::collections::BTreeMap;
     use tempfile::TempDir;
 
@@ -412,6 +416,57 @@ mod tests {
         let dest = root.join("dest.md");
 
         (temp, linker, source, dest)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn symlink_intent_is_persisted_before_the_destination_is_created() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let temp = TempDir::new().unwrap();
+        let project_root = temp.path().join("project");
+        let data_root = temp.path().join("data");
+        fs::create_dir_all(project_root.join(".agents")).unwrap();
+        fs::write(project_root.join(".agents/source.md"), "source\n").unwrap();
+        let dest = project_root.join("dest.md");
+        let config_path = project_root.join("agentsync.toml");
+        let config = Config {
+            source_dir: ".agents".into(),
+            agents: BTreeMap::from([(
+                "test".into(),
+                AgentConfig {
+                    targets: BTreeMap::from([(
+                        "instructions".into(),
+                        TargetConfig {
+                            source: "source.md".into(),
+                            destination: "dest.md".into(),
+                            sync_type: SyncType::Symlink,
+                            pattern: None,
+                            exclude: Vec::new(),
+                            mappings: Vec::new(),
+                        },
+                    )]),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        let linker = Linker::new(config, config_path.clone())
+            .with_mcp_ownership_data_root_for_tests(data_root.clone());
+        linker.set_symlink_after_intent_hook_for_tests(|_| panic!("simulated interruption"));
+
+        let interrupted = catch_unwind(AssertUnwindSafe(|| linker.sync(&SyncOptions::default())));
+        assert!(interrupted.is_err());
+        drop(linker);
+        assert!(!dest.is_symlink());
+
+        let store = McpOwnershipStore::open_at(&project_root, &data_root).unwrap();
+        let manifest = store.read_existing_read_only().unwrap().unwrap();
+        let config_id = store.config_path_id(&project_root, &config_path);
+        let record = &manifest.managed_symlink_targets[&config_id]["dest.md"];
+        assert_eq!(record.agent_id, "test");
+        assert_eq!(record.expected_target, ".agents/source.md");
+        assert_eq!(record.pending_target, None);
     }
 
     // ==========================================================================

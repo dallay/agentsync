@@ -35,7 +35,7 @@ impl Linker {
 
     /// Perform the sync operation.
     pub fn sync(&self, options: &SyncOptions) -> Result<SyncResult> {
-        self.begin_managed_symlink_operation(options.dry_run, true)?;
+        self.begin_managed_symlink_operation(options.dry_run, false)?;
         let result = self.sync_inner(options);
         let ledger_result = self.finish_managed_symlink_operation(options.dry_run);
         match (result, ledger_result) {
