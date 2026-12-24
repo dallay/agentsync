@@ -1223,8 +1223,8 @@ fn merge_profile_target(
 }
 
 fn relative_path_from(path: &Path, base: &Path) -> Result<String> {
-    let path = absolute_lexical_path(path)?;
-    let base = absolute_lexical_path(base)?;
+    let path = canonicalize_profile_path_with_missing_tail(path)?;
+    let base = canonicalize_profile_path_with_missing_tail(base)?;
     let path_components = path.components().collect::<Vec<_>>();
     let base_components = base.components().collect::<Vec<_>>();
     let common = path_components
@@ -1251,6 +1251,36 @@ fn relative_path_from(path: &Path, base: &Path) -> Result<String> {
         Ok(".".into())
     } else {
         Ok(relative.to_string_lossy().into_owned())
+    }
+}
+
+fn canonicalize_profile_path_with_missing_tail(path: &Path) -> Result<PathBuf> {
+    let absolute = absolute_lexical_path(path)?;
+    let mut existing = absolute.as_path();
+    let mut missing_components = Vec::new();
+    loop {
+        match fs::symlink_metadata(existing) {
+            Ok(_) => {
+                let mut canonical = existing
+                    .canonicalize()
+                    .with_context(|| format!("Failed to canonicalize {}", existing.display()))?;
+                for component in missing_components.iter().rev() {
+                    canonical.push(component);
+                }
+                return Ok(canonical);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing_components.push(PathBuf::from(
+                    existing
+                        .file_name()
+                        .context("profile path has no existing parent")?,
+                ));
+                existing = existing
+                    .parent()
+                    .context("profile path has no existing ancestor")?;
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
 }
 
