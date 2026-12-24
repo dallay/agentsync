@@ -25,7 +25,8 @@ type = "symlink"
 the child. A profile path such as `source` or `destination` is relative to the file that declares
 it. An executable `command` containing a path separator uses the same rule; a bare command name
 continues to use `PATH`. The resolved path must remain inside the project root. Profile paths do not
-change the path semantics of the base `agentsync.toml`.
+change the path semantics of the base `agentsync.toml`. If a resolved local executable is one path
+component, AgentSync prefixes `./` so the consumer does not search `PATH` for another executable.
 
 ## Select profiles
 

@@ -322,11 +322,19 @@ impl Linker {
         &self,
         dest: &Path,
     ) -> Option<(String, ManagedSymlinkRecord)> {
-        let relative = dest.strip_prefix(&self.project_root).ok()?;
-        let destination = relative.to_string_lossy().replace('\\', "/");
+        let record = self.peek_managed_symlink_record(dest)?;
         self.processed_symlink_destinations
             .borrow_mut()
-            .insert(destination.clone());
+            .insert(record.0.clone());
+        Some(record)
+    }
+
+    pub(super) fn peek_managed_symlink_record(
+        &self,
+        dest: &Path,
+    ) -> Option<(String, ManagedSymlinkRecord)> {
+        let relative = dest.strip_prefix(&self.project_root).ok()?;
+        let destination = relative.to_string_lossy().replace('\\', "/");
         self.managed_symlink_records
             .borrow()
             .get(&destination)

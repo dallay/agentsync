@@ -421,7 +421,12 @@ impl Linker {
             for target_config in agent_config.targets.values() {
                 match target_config.sync_type {
                     SyncType::Symlink => {
-                        self.revert_symlink_target(target_config, options, &mut result)?;
+                        self.revert_symlink_target(
+                            agent_name,
+                            target_config,
+                            options,
+                            &mut result,
+                        )?;
                     }
                     SyncType::SymlinkContents => {
                         self.revert_symlink_contents_target(
@@ -432,7 +437,12 @@ impl Linker {
                         )?;
                     }
                     SyncType::NestedGlob => {
-                        self.revert_nested_glob_target(target_config, options, &mut result)?;
+                        self.revert_nested_glob_target(
+                            agent_name,
+                            target_config,
+                            options,
+                            &mut result,
+                        )?;
                     }
                     SyncType::ModuleMap => {
                         self.revert_module_map_target(
@@ -461,7 +471,13 @@ impl Linker {
             // The ledger narrows cleanup to one exact destination and expected target, so source
             // discovery completeness is not needed to authorize removal.
             match self.resolve_managed_symlink_destination(&destination) {
-                Ok(dest) => self.revert_destination(&dest, None, options, &mut result)?,
+                Ok(dest) => self.revert_destination_for_agent(
+                    &dest,
+                    None,
+                    &record.agent_id,
+                    options,
+                    &mut result,
+                )?,
                 Err(error) => {
                     result.errors += 1;
                     tracing::warn!(destination = %destination, error = %error, "Skipping unsafe stale managed symlink during revert");
@@ -476,6 +492,7 @@ impl Linker {
     /// restore the `.bak` backup if one exists.
     fn revert_symlink_target(
         &self,
+        agent_name: &str,
         target_config: &crate::config::TargetConfig,
         options: &SyncOptions,
         result: &mut SyncResult,
@@ -489,7 +506,7 @@ impl Linker {
             }
         };
         let expected = self.symlink_expected_target(&dest, target_config);
-        self.revert_destination(&dest, expected, options, result)
+        self.revert_destination_for_agent(&dest, expected, agent_name, options, result)
     }
 
     /// Expected link content `apply` would have written for a `symlink`
@@ -632,7 +649,7 @@ impl Linker {
             }
         };
         if metadata.file_type().is_symlink() {
-            return self.revert_destination(&dest, None, options, result);
+            return self.revert_destination_for_agent(&dest, None, agent_name, options, result);
         }
         if !metadata.is_dir() {
             return Ok(());
@@ -672,7 +689,13 @@ impl Linker {
                 }
                 let expected =
                     self.symlink_contents_expected_target(agent_name, target_config, &entry_path);
-                self.revert_destination(&entry_path, expected, options, result)?;
+                self.revert_destination_for_agent(
+                    &entry_path,
+                    expected,
+                    agent_name,
+                    options,
+                    result,
+                )?;
             } else if entry_path
                 .file_name()
                 .and_then(OsStr::to_str)
@@ -738,12 +761,16 @@ impl Linker {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                         let expected =
                             self.symlink_contents_expected_target(agent_name, target_config, &twin);
-                        self.revert_destination(&twin, expected, options, result)?;
+                        self.revert_destination_for_agent(
+                            &twin, expected, agent_name, options, result,
+                        )?;
                     }
                     Ok(metadata) if metadata.file_type().is_symlink() => {
                         let expected =
                             self.symlink_contents_expected_target(agent_name, target_config, &twin);
-                        self.revert_destination(&twin, expected, options, result)?;
+                        self.revert_destination_for_agent(
+                            &twin, expected, agent_name, options, result,
+                        )?;
                     }
                     Ok(_) => {
                         // Orphan backup whose twin is a real file: left in place,
@@ -770,6 +797,7 @@ impl Linker {
     /// generated symlink, restoring backups where present.
     fn revert_nested_glob_target(
         &self,
+        agent_name: &str,
         target_config: &crate::config::TargetConfig,
         options: &SyncOptions,
         result: &mut SyncResult,
@@ -811,7 +839,13 @@ impl Linker {
                     "Source discovery root missing; attempting dest-side orphan restore"
                 );
                 let handled = HashSet::new();
-                self.revert_nested_glob_orphans(target_config, options, result, &handled)?;
+                self.revert_nested_glob_orphans(
+                    agent_name,
+                    target_config,
+                    options,
+                    result,
+                    &handled,
+                )?;
                 return Ok(());
             }
             enumerate::NestedGlobDiscoveryStatus::Incomplete {
@@ -860,7 +894,7 @@ impl Linker {
             };
             // The match's source full path is exactly what apply linked from.
             let expected = self.relative_path(dest, &item.source, false).ok();
-            self.revert_destination(dest, expected, options, result)?;
+            self.revert_destination_for_agent(dest, expected, agent_name, options, result)?;
         }
         // Phase 2 (issue #635.3): source discovery only sees live sources, so a
         // source file deleted after apply leaves its symlink plus `.bak` twin
@@ -873,7 +907,7 @@ impl Linker {
                 handled.insert(dest.clone());
             }
         }
-        self.revert_nested_glob_orphans(target_config, options, result, &handled)?;
+        self.revert_nested_glob_orphans(agent_name, target_config, options, result, &handled)?;
         Ok(())
     }
 
@@ -918,6 +952,7 @@ impl Linker {
     /// so user-owned `.bak` files never inflate skip counters.
     fn revert_nested_glob_orphans(
         &self,
+        agent_name: &str,
         target_config: &crate::config::TargetConfig,
         options: &SyncOptions,
         result: &mut SyncResult,
@@ -1052,7 +1087,7 @@ impl Linker {
 
         for (dest, stored) in candidates {
             tracing::debug!(path = %dest.display(), "Restoring nested-glob orphan with dangling source");
-            self.revert_destination(&dest, Some(stored), options, result)?;
+            self.revert_destination_for_agent(&dest, Some(stored), agent_name, options, result)?;
         }
         Ok(())
     }
@@ -1089,7 +1124,7 @@ impl Linker {
             } else {
                 None
             };
-            self.revert_destination(&dest, expected, options, result)?;
+            self.revert_destination_for_agent(&dest, expected, agent_name, options, result)?;
         }
         Ok(())
     }
@@ -1102,6 +1137,7 @@ impl Linker {
     /// the user after apply: warn, count a skip, and touch neither the link
     /// nor its `.bak`. `None` means the applied source is uncomputable (the
     /// source vanished): warn and skip the same way.
+    #[cfg(test)]
     pub(super) fn revert_destination(
         &self,
         dest: &Path,
@@ -1109,6 +1145,40 @@ impl Linker {
         options: &SyncOptions,
         result: &mut SyncResult,
     ) -> Result<()> {
+        self.revert_destination_with_owner(dest, expected, None, options, result)
+    }
+
+    pub(super) fn revert_destination_for_agent(
+        &self,
+        dest: &Path,
+        expected: Option<PathBuf>,
+        agent_id: &str,
+        options: &SyncOptions,
+        result: &mut SyncResult,
+    ) -> Result<()> {
+        self.revert_destination_with_owner(dest, expected, Some(agent_id), options, result)
+    }
+
+    fn revert_destination_with_owner(
+        &self,
+        dest: &Path,
+        expected: Option<PathBuf>,
+        expected_owner: Option<&str>,
+        options: &SyncOptions,
+        result: &mut SyncResult,
+    ) -> Result<()> {
+        if let Some((_, record)) = self.peek_managed_symlink_record(dest)
+            && expected_owner.is_some_and(|owner| owner != record.agent_id)
+        {
+            result.skipped += 1;
+            tracing::warn!(
+                path = %dest.display(),
+                expected_owner,
+                ledger_owner = %record.agent_id,
+                "Preserving managed symlink recorded for a different agent"
+            );
+            return Ok(());
+        }
         let ledger_record = self.managed_symlink_record(dest);
         let expected = ledger_record
             .as_ref()

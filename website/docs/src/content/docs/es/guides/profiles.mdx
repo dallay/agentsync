@@ -25,7 +25,9 @@ type = "symlink"
 hijo. Un path del perfil, como `source` o `destination`, se resuelve respecto al archivo que lo
 declara. Un `command` ejecutable que incluya un separador de ruta sigue la misma regla; un nombre de
 comando simple continúa usando `PATH`. El path resultante debe permanecer dentro de la raíz del
-proyecto. Los perfiles no cambian las reglas de paths de `agentsync.toml`.
+proyecto. Los perfiles no cambian las reglas de paths de `agentsync.toml`. Si el ejecutable local
+resuelto tiene un solo componente, AgentSync antepone `./` para que el consumidor no busque otro
+ejecutable en `PATH`.
 
 ## Seleccionar perfiles
 

@@ -1332,12 +1332,17 @@ fn resolve_profile_paths(
         if let Some(command) = &mut server.command
             && (command.contains('/') || command.contains('\\') || command.contains(':'))
         {
-            *command = resolve_profile_destination(
+            let resolved = resolve_profile_destination(
                 command,
                 &profile_dir,
                 project_root,
                 &format!("mcp_servers.{server_name}.command"),
             )?;
+            *command = if resolved.contains('/') {
+                resolved
+            } else {
+                format!("./{resolved}")
+            };
         }
     }
     Ok(())
@@ -2174,6 +2179,10 @@ type = "symlink"
                     "escape-command",
                     "[mcp_servers.fixture]\ncommand = \"../../outside/bin/server\"\n",
                 ),
+                (
+                    "root-command",
+                    "[mcp_servers.fixture]\ncommand = \"../local-server\"\n",
+                ),
             ],
         );
         let profiles_dir = temp_dir.path().join(PROFILES_DIR);
@@ -2182,6 +2191,13 @@ type = "symlink"
         assert_eq!(
             local.config.mcp_servers["fixture"].command.as_deref(),
             Some("profiles/bin/server")
+        );
+        let root_command = apply_profile(&base_config(), &profiles_dir, "root-command").unwrap();
+        assert_eq!(
+            root_command.config.mcp_servers["fixture"]
+                .command
+                .as_deref(),
+            Some("./local-server")
         );
         let escape = apply_profile(&base_config(), &profiles_dir, "escape-command").unwrap_err();
         assert!(escape.to_string().contains("escapes the project root"));
