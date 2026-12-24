@@ -235,7 +235,8 @@ impl McpOwnershipStore {
     /// holding a destination lock.
     pub(crate) fn lock_config_path(&self, path: &Path) -> Result<ConfigPathLock> {
         let destination = canonical_normalized_destination_path(path)?;
-        let lock_id = sha256_native_path(CONFIG_DESTINATION_LOCK_DOMAIN, &destination);
+        let lock_key = config_destination_lock_key(&destination);
+        let lock_id = sha256_native_path(CONFIG_DESTINATION_LOCK_DOMAIN, &lock_key);
         let lock_dir = ensure_destination_lock_directory(&self.data_root)?;
         let lock_path = lock_dir.join(format!("{lock_id}.lock"));
         let lock_file = open_lock_file(&lock_path)?;
@@ -795,6 +796,16 @@ fn config_path_id(project_root: &Path, path: &Path) -> String {
         Some(path) => sha256_native_path(PROJECT_CONFIG_PATH_DOMAIN, &path),
         None => sha256_native_path(GLOBAL_CONFIG_PATH_DOMAIN, &normalized_path),
     }
+}
+
+#[cfg(windows)]
+fn config_destination_lock_key(path: &Path) -> PathBuf {
+    PathBuf::from(path.to_string_lossy().to_lowercase())
+}
+
+#[cfg(not(windows))]
+fn config_destination_lock_key(path: &Path) -> PathBuf {
+    path.to_path_buf()
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
