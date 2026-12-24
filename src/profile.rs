@@ -426,8 +426,18 @@ pub fn validate_project_profile(config_path: &Path, profile_name: &str) -> Resul
 
 /// Persist an explicit profile selection after validating the complete resolution.
 pub fn set_active_profiles(config_path: &Path, selected_profiles: &[String]) -> Result<()> {
-    let (base, project_root, canonical_config_path, source_root) =
-        load_project_config(config_path)?;
+    let project_root = absolute_lexical_path(&Config::project_root(config_path))?;
+    let canonical_root = project_root
+        .canonicalize()
+        .with_context(|| format!("Project root not found: {}", project_root.display()))?;
+    let canonical_config_path = config_path
+        .canonicalize()
+        .with_context(|| format!("Failed to resolve config path: {}", config_path.display()))?;
+    anyhow::ensure!(
+        canonical_config_path.starts_with(&canonical_root),
+        "Config file resolves outside the project root: {}",
+        config_path.display()
+    );
     let metadata = fs::symlink_metadata(config_path)
         .with_context(|| format!("Failed to inspect config file: {}", config_path.display()))?;
     anyhow::ensure!(
@@ -435,8 +445,10 @@ pub fn set_active_profiles(config_path: &Path, selected_profiles: &[String]) -> 
         "Refusing to update config file that is not a regular file: {}",
         config_path.display()
     );
-    let ownership_store = McpOwnershipStore::open(&project_root)?;
+    let ownership_store = McpOwnershipStore::open(&canonical_root)?;
     let _config_lock = ownership_store.lock_config_path(&canonical_config_path)?;
+    let base = Config::load(&canonical_config_path)?;
+    let source_root = absolute_lexical_path(&base.source_dir(config_path))?;
     if !selected_profiles.is_empty() {
         let profiles_dir = profiles_dir_for_project(&project_root);
         apply_profiles_with_source_root(
@@ -645,6 +657,7 @@ fn rebase_effective_source_paths(
 }
 
 fn absolute_effective_source(source: &str, source_root: &Path) -> Result<String> {
+    // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- profile sources are resolved and contained before merge; base paths retain existing config semantics and are revalidated by Linker before filesystem access.
     let path = Path::new(source);
     let resolved = if path.is_absolute() {
         absolute_lexical_path(path)?
@@ -1271,6 +1284,7 @@ fn canonicalize_profile_path_with_missing_tail(path: &Path) -> Result<PathBuf> {
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 missing_components.push(PathBuf::from(
+                    // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- existing is an absolute lexically normalized path; this basename is appended only while resolving a canonical existing prefix.
                     existing
                         .file_name()
                         .context("profile path has no existing parent")?,

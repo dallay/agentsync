@@ -1253,8 +1253,14 @@ impl Linker {
             tracing::warn!(path = %dest.display(), "Skipping revert: destination has no parent");
             return Ok(());
         };
+        let has_ledger_record = self.peek_managed_symlink_record(dest).is_some();
         let parent = match self.open_project_relative_directory(parent_path) {
             Ok(parent) => parent,
+            Err(error) if has_ledger_record && self.is_not_found_error(&error) => {
+                self.forget_managed_symlink(dest);
+                span.record("outcome", "already_absent");
+                return Ok(());
+            }
             Err(error) => {
                 result.errors += 1;
                 span.record("outcome", "error");

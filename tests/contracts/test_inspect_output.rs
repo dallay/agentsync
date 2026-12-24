@@ -382,6 +382,7 @@ type = "symlink"
     );
     let destination = project.path().join(".opencode/backend.md");
     assert!(destination.is_symlink());
+    std::fs::remove_dir_all(project.path().join(".opencode")).unwrap();
 
     std::fs::write(
         &profile_path,

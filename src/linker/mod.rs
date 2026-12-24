@@ -491,6 +491,14 @@ impl Linker {
         revert_agent_selected(&self.config, agent_id, options)
     }
 
+    pub(super) fn is_not_found_error(&self, error: &anyhow::Error) -> bool {
+        error.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io_error| io_error.kind() == std::io::ErrorKind::NotFound)
+        })
+    }
+
     /// Get the project root path
     pub fn project_root(&self) -> &Path {
         &self.project_root

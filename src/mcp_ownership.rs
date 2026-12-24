@@ -363,6 +363,21 @@ impl LockedOwnership {
             serde_json::to_vec(&intent).context("failed to serialize managed symlink intent")?;
         line.push(b'\n');
         let already_exists = existing_non_symlink(&self.symlink_intent_log_path)?.is_some();
+        if already_exists {
+            let contents = fs::read(&self.symlink_intent_log_path)
+                .context("failed to inspect managed symlink intent log")?;
+            let complete_length = intent_log_complete_length(&contents);
+            if complete_length < contents.len() {
+                let file = OpenOptions::new()
+                    .write(true)
+                    .open(&self.symlink_intent_log_path)
+                    .context("failed to truncate incomplete symlink intent")?;
+                file.set_len(complete_length as u64)
+                    .context("failed to truncate incomplete symlink intent")?;
+                file.sync_all()
+                    .context("failed to sync truncated symlink intent log")?;
+            }
+        }
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -683,6 +698,7 @@ impl LockedOwnership {
 
 #[cfg(unix)]
 fn sync_directory(path: &Path) -> Result<()> {
+    // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- path is the already validated private ownership state directory.
     File::open(path)
         .and_then(|directory| directory.sync_all())
         .with_context(|| format!("failed to sync ownership directory {}", path.display()))
@@ -871,12 +887,9 @@ fn replay_symlink_intents(
     project_id: &str,
     manifest: &mut OwnershipManifest,
 ) -> Result<()> {
-    let text = std::str::from_utf8(contents).context("MCP symlink intent log is not UTF-8")?;
-    let complete_length = if text.ends_with('\n') {
-        text.len()
-    } else {
-        text.rfind('\n').map_or(0, |index| index + 1)
-    };
+    let complete_length = intent_log_complete_length(contents);
+    let text = std::str::from_utf8(&contents[..complete_length])
+        .context("MCP symlink intent log is not UTF-8")?;
     for line in text[..complete_length]
         .lines()
         .filter(|line| !line.is_empty())
@@ -898,6 +911,17 @@ fn replay_symlink_intents(
             .insert(intent.destination, intent.record);
     }
     Ok(())
+}
+
+fn intent_log_complete_length(contents: &[u8]) -> usize {
+    if contents.ends_with(b"\n") {
+        contents.len()
+    } else {
+        contents
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |index| index + 1)
+    }
 }
 
 #[cfg(unix)]
@@ -1416,6 +1440,47 @@ mod tests {
             manifest.managed_symlink_targets[&store.config_path_id(&project, config_path)],
             targets
         );
+    }
+
+    #[test]
+    fn incomplete_intent_log_suffix_is_discarded_before_appending() {
+        let temp = TempDir::new().unwrap();
+        let project = temp.path().join("project");
+        let data_root = temp.path().join("local-data");
+        fs::create_dir_all(&project).unwrap();
+        let config_path = Path::new("agentsync.toml");
+        let store = McpOwnershipStore::open_at(&project, &data_root).unwrap();
+        let initial_lock = store.lock().unwrap();
+        let intent_log = store
+            .state_path
+            .parent()
+            .unwrap()
+            .join(super::SYMLINK_INTENT_LOG_FILE);
+        fs::write(&intent_log, b"{\"partial\":").unwrap();
+        drop(initial_lock);
+
+        let mut locked = store.lock().unwrap();
+        locked
+            .append_managed_symlink_intent(
+                &project,
+                config_path,
+                "dest.md",
+                &ManagedSymlinkRecord {
+                    agent_ids: BTreeSet::from(["opencode".into()]),
+                    expected_target: ".agents/source.md".into(),
+                    pending_target: None,
+                },
+            )
+            .unwrap();
+        locked.persist_or_remove_empty().unwrap();
+        drop(locked);
+
+        let manifest = store.read_existing_read_only().unwrap().unwrap();
+        assert!(
+            manifest.managed_symlink_targets[&store.config_path_id(&project, config_path)]
+                .contains_key("dest.md")
+        );
+        assert!(!intent_log.exists());
     }
 
     #[test]
@@ -1958,6 +2023,7 @@ mod tests {
         fs::create_dir_all(&fallback_data_root).unwrap();
         fs::create_dir_all(&fake_home).unwrap();
 
+        // nosemgrep: rust.lang.security.current-exe.current-exe -- the test launches itself as a child to isolate environment variables.
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .arg("--exact")
             .arg("mcp_ownership::tests::ownership_store_uses_agentsync_data_dir_override")
@@ -2005,6 +2071,7 @@ mod tests {
         let project_root = temp.path().join("home-project");
         let data_root = project_root.join("tracked-data");
         fs::create_dir_all(&project_root).unwrap();
+        // nosemgrep: rust.lang.security.current-exe.current-exe -- the test launches itself as a child to isolate environment variables.
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .arg("--exact")
             .arg("mcp_ownership::tests::explicit_data_dir_override_inside_home_project_is_rejected")

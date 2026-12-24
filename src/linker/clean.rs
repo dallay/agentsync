@@ -198,6 +198,11 @@ impl Linker {
         };
         let parent = match self.open_project_relative_directory(parent_path) {
             Ok(parent) => parent,
+            Err(error) if ledger_record.is_some() && self.is_not_found_error(&error) => {
+                self.forget_managed_symlink(dest);
+                span.record("outcome", "already_absent");
+                return Ok(());
+            }
             Err(error) => {
                 result.skipped += 1;
                 span.record("outcome", "skipped");

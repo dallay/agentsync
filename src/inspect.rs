@@ -1106,7 +1106,8 @@ mod tests {
 
     #[test]
     fn portable_path_normalizes_root_and_candidate_before_containment_check() {
-        let base = std::env::temp_dir().join("agentsync-inspect-path-test");
+        let temp = tempfile::TempDir::new().unwrap();
+        let base = temp.path();
         let root = base.join("project").join("..").join("project");
         let candidate = base.join("project/.agents/AGENTS.md");
         let outside = base.join("outside/AGENTS.md");
