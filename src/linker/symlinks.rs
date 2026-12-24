@@ -17,6 +17,7 @@ impl Linker {
     /// Create a single symlink
     pub(super) fn create_symlink(
         &self,
+        agent_id: &str,
         source: &ResolvedSource,
         dest: &Path,
         options: &SyncOptions,
@@ -57,6 +58,9 @@ impl Linker {
                 let action = self.handle_existing_symlink(dest, &relative_source, options)?;
                 match action {
                     ExistingSymlinkAction::AlreadyCorrect => {
+                        if !options.dry_run {
+                            self.record_managed_symlink(agent_id, dest, &relative_source)?;
+                        }
                         result.skipped += 1;
                         return Ok(result);
                     }
@@ -115,6 +119,7 @@ impl Linker {
             // Scoped invalidation: only the mutated dest's canonical identity
             // can have changed; sibling/ancestor entries stay cached.
             self.invalidate_path(dest);
+            self.record_managed_symlink(agent_id, dest, &relative_source)?;
 
             println!(
                 "  {} Linked: {} -> {}",
@@ -298,7 +303,7 @@ impl Linker {
                 self.resolve_source_path_with_hint(&source_path, target, options, source_exists)?;
             // SECURITY: Validate each child source entry before creating symlink
             self.revalidate_path(&resolved.path)?;
-            let item_result = self.create_symlink(&resolved, &dest_path, options)?;
+            let item_result = self.create_symlink(agent_name, &resolved, &dest_path, options)?;
             result.created += item_result.created;
             result.updated += item_result.updated;
             result.skipped += item_result.skipped;
@@ -456,7 +461,7 @@ mod tests {
         };
 
         let result = linker
-            .create_symlink(&resolved, &dest, &SyncOptions::default())
+            .create_symlink("test", &resolved, &dest, &SyncOptions::default())
             .unwrap();
 
         assert_eq!(result.created, 1);
@@ -479,7 +484,7 @@ mod tests {
         };
 
         let result = linker
-            .create_symlink(&resolved, &dest, &SyncOptions::default())
+            .create_symlink("test", &resolved, &dest, &SyncOptions::default())
             .unwrap();
 
         assert_eq!(result.updated, 1, "regular file must be backed up");
@@ -511,7 +516,7 @@ mod tests {
         };
 
         let result = linker
-            .create_symlink(&resolved, &dest, &SyncOptions::default())
+            .create_symlink("test", &resolved, &dest, &SyncOptions::default())
             .unwrap();
 
         assert_eq!(result.updated, 1, "broken symlink must be updated");
@@ -542,7 +547,7 @@ mod tests {
         };
 
         let result = linker
-            .create_symlink(&resolved, &dest, &SyncOptions::default())
+            .create_symlink("test", &resolved, &dest, &SyncOptions::default())
             .unwrap();
 
         assert_eq!(result.skipped, 1);
@@ -567,7 +572,7 @@ mod tests {
         };
 
         let result = linker
-            .create_symlink(&resolved, &dest, &SyncOptions::default())
+            .create_symlink("test", &resolved, &dest, &SyncOptions::default())
             .unwrap();
 
         assert_eq!(result.updated, 1, "wrong-target symlink must be updated");
@@ -601,6 +606,7 @@ mod tests {
         };
 
         let result = linker.create_symlink(
+            "test",
             &resolved,
             &dest,
             &SyncOptions {

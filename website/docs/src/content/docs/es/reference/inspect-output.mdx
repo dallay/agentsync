@@ -1,6 +1,6 @@
 ---
 title: Salida de inspect
-description: Contrato estable JSON v2 para la salida de agentsync inspect.
+description: Contrato estable JSON v3 para la salida de agentsync inspect.
 ---
 
 # Salida de `agentsync inspect --json`
@@ -9,7 +9,7 @@ description: Contrato estable JSON v2 para la salida de agentsync inspect.
 
 ## Estructura principal
 
-- `schema_version`: versión del contrato JSON (`2`).
+- `schema_version`: versión del contrato JSON (`3`).
 - `scope`: siempre `agentsync-managed`.
 - `agent`: identificador del asistente configurado seleccionado (en minúsculas si no está configurado).
 - `items`: destinos configurados de instrucciones, skills, comandos y otros elementos.
@@ -17,7 +17,7 @@ description: Contrato estable JSON v2 para la salida de agentsync inspect.
 - `diagnostics`: hallazgos tipados y ordenados.
 - `scope_notice`: límite explícito frente a la configuración efectiva del proveedor en tiempo de ejecución.
 
-Cada elemento informa `kind`, `target`, `sync_mode`, `source`, `destination`, `origin`, `owner`, `provider_support`, `state`, `observed` y el arreglo `children`, que siempre está presente y queda vacío cuando no aplica una proyección secundaria. En `module-map`, cada asociación se representa como un elemento secundario. Las rutas dentro de la raíz del proyecto son relativas y usan `/` como separador. Los valores `points_to` de symlinks corresponden al texto observado del enlace y pueden ser relativos al destino.
+Cada elemento informa `kind`, `target`, `sync_mode`, `source`, `destination`, `origin`, `owner`, `provider_support`, `state`, `observed` y el arreglo `children`, que siempre está presente y queda vacío cuando no aplica una proyección secundaria. `profile` es opcional e identifica el perfil seleccionado que aportó el elemento resuelto. `origin` conserva los valores `config` o `plugin`; `profile` no lo reemplaza. Las filas de servidores MCP configurados también pueden incluir `profile`. En `module-map`, cada asociación se representa como un elemento secundario. Las rutas dentro de la raíz del proyecto son relativas y usan `/` como separador. Los valores `points_to` de symlinks corresponden al texto observado del enlace y pueden ser relativos al destino.
 
 Los estados de los elementos son:
 
@@ -25,7 +25,7 @@ Los estados de los elementos son:
 - `projected`: existe la fuente, pero el destino todavía no está materializado.
 - `observed`: el destino materializado coincide con la proyección.
 - `conflicted`: el destino materializado difiere de la proyección o existe una colisión.
-- `unsupported`: reservado para una futura proyección específica de capacidades; los informes v2 actuales no asignan este estado a destinos ni elementos.
+- `unsupported`: reservado para una futura proyección específica de capacidades; los informes v3 actuales no asignan este estado a destinos ni elementos.
 
 `provider_support: "unknown"` significa que el informe no afirma que el proveedor admita nativamente la capacidad semántica. Es intencional: `inspect` no implementa adaptadores entre proveedores.
 

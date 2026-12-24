@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::config::{Config, TargetConfig};
-use crate::mcp_ownership::{LockedOwnership, McpOwnershipStore, OwnershipRecord, sha256_bytes};
+use crate::mcp_ownership::{
+    LockedOwnership, ManagedSymlinkRecord, McpOwnershipStore, OwnershipRecord, sha256_bytes,
+};
 
 #[cfg(test)]
 use discovery::matches_path_glob;
@@ -118,6 +120,10 @@ pub struct Linker {
     /// runs, where the guarded spans short-circuit without any `Instant::now`
     /// cost.
     timing: RefCell<Option<Rc<RefCell<TimingSink>>>>,
+    managed_symlink_records: RefCell<BTreeMap<String, ManagedSymlinkRecord>>,
+    managed_symlink_ownership: RefCell<Option<LockedOwnership>>,
+    processed_symlink_destinations: RefCell<HashSet<String>>,
+    managed_symlink_tracking_enabled: bool,
     #[cfg(test)]
     mcp_ownership_data_root: Option<PathBuf>,
     #[cfg(test)]
@@ -169,6 +175,10 @@ impl Linker {
             canonical_project_root: RefCell::new(None),
             project_root_capability: RefCell::new(None),
             timing: RefCell::new(None),
+            managed_symlink_records: RefCell::new(BTreeMap::new()),
+            managed_symlink_ownership: RefCell::new(None),
+            processed_symlink_destinations: RefCell::new(HashSet::new()),
+            managed_symlink_tracking_enabled: !cfg!(test),
             #[cfg(test)]
             mcp_ownership_data_root,
             #[cfg(test)]
@@ -198,6 +208,7 @@ impl Linker {
     #[cfg(test)]
     pub(crate) fn with_mcp_ownership_data_root_for_tests(mut self, data_root: PathBuf) -> Self {
         self.mcp_ownership_data_root = Some(data_root);
+        self.managed_symlink_tracking_enabled = true;
         self
     }
 
@@ -209,6 +220,149 @@ impl Linker {
     /// `Instant::now` cost.
     pub fn set_timing(&self, sink: Option<Rc<RefCell<TimingSink>>>) {
         *self.timing.borrow_mut() = sink;
+    }
+
+    pub(super) fn begin_managed_symlink_operation(
+        &self,
+        dry_run: bool,
+        create_if_missing: bool,
+    ) -> Result<()> {
+        self.managed_symlink_records.borrow_mut().clear();
+        self.processed_symlink_destinations.borrow_mut().clear();
+        *self.managed_symlink_ownership.borrow_mut() = None;
+        if !self.managed_symlink_tracking_enabled {
+            return Ok(());
+        }
+        let store = self.mcp_ownership_store()?;
+        let existing = if dry_run || !create_if_missing {
+            store.read_existing_read_only()?
+        } else {
+            None
+        };
+        if !dry_run && !create_if_missing && existing.is_none() {
+            return Ok(());
+        }
+        if dry_run {
+            if let Some(manifest) = existing {
+                let config_id = store.config_path_id(&self.project_root, &self.config_path);
+                if let Some(records) = manifest.managed_symlink_targets.get(&config_id) {
+                    *self.managed_symlink_records.borrow_mut() = records.clone();
+                }
+            }
+        } else {
+            let ownership = store.lock()?;
+            if let Some(records) =
+                ownership.managed_symlink_targets(&self.project_root, &self.config_path)
+            {
+                *self.managed_symlink_records.borrow_mut() = records.clone();
+            }
+            *self.managed_symlink_ownership.borrow_mut() = Some(ownership);
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish_managed_symlink_operation(&self, dry_run: bool) -> Result<()> {
+        if dry_run {
+            return Ok(());
+        }
+        let Some(mut ownership) = self.managed_symlink_ownership.borrow_mut().take() else {
+            return Ok(());
+        };
+        let records = self.managed_symlink_records.borrow();
+        if ownership.set_managed_symlink_targets(&self.project_root, &self.config_path, &records) {
+            ownership.persist_or_remove_empty()?;
+        }
+        Ok(())
+    }
+
+    fn mcp_ownership_store(&self) -> Result<McpOwnershipStore> {
+        #[cfg(test)]
+        if let Some(data_root) = self.mcp_ownership_data_root.as_deref() {
+            return McpOwnershipStore::open_at(&self.project_root, data_root);
+        }
+        McpOwnershipStore::open(&self.project_root)
+    }
+
+    pub(super) fn record_managed_symlink(
+        &self,
+        agent_id: &str,
+        dest: &Path,
+        expected_target: &Path,
+    ) -> Result<()> {
+        if self.managed_symlink_ownership.borrow().is_none() {
+            return Ok(());
+        }
+        let relative = dest.strip_prefix(&self.project_root).with_context(|| {
+            format!(
+                "managed symlink escapes the project root: {}",
+                dest.display()
+            )
+        })?;
+        let destination = relative.to_string_lossy().replace('\\', "/");
+        self.managed_symlink_records.borrow_mut().insert(
+            destination,
+            ManagedSymlinkRecord {
+                agent_id: agent_id.to_string(),
+                expected_target: expected_target.to_string_lossy().into_owned(),
+            },
+        );
+        Ok(())
+    }
+
+    pub(super) fn forget_managed_symlink(&self, dest: &Path) {
+        if let Ok(relative) = dest.strip_prefix(&self.project_root) {
+            let destination = relative.to_string_lossy().replace('\\', "/");
+            self.managed_symlink_records
+                .borrow_mut()
+                .remove(&destination);
+        }
+    }
+
+    pub(super) fn managed_symlink_record(
+        &self,
+        dest: &Path,
+    ) -> Option<(String, ManagedSymlinkRecord)> {
+        let relative = dest.strip_prefix(&self.project_root).ok()?;
+        let destination = relative.to_string_lossy().replace('\\', "/");
+        self.processed_symlink_destinations
+            .borrow_mut()
+            .insert(destination.clone());
+        self.managed_symlink_records
+            .borrow()
+            .get(&destination)
+            .cloned()
+            .map(|record| (destination, record))
+    }
+
+    pub(super) fn unprocessed_managed_symlink_records(
+        &self,
+    ) -> Vec<(String, ManagedSymlinkRecord)> {
+        let processed = self.processed_symlink_destinations.borrow();
+        self.managed_symlink_records
+            .borrow()
+            .iter()
+            .filter(|(destination, _)| !processed.contains(*destination))
+            .map(|(destination, record)| (destination.clone(), record.clone()))
+            .collect()
+    }
+
+    pub(super) fn resolve_managed_symlink_destination(&self, destination: &str) -> Result<PathBuf> {
+        match self.resolve_destination(destination) {
+            Ok(path) => Ok(path),
+            Err(skipped) => anyhow::bail!(
+                "unsafe managed symlink destination {}: {}",
+                skipped.dest,
+                skipped.error
+            ),
+        }
+    }
+
+    pub(super) fn agent_selected_for_managed_symlink(
+        &self,
+        agent_id: &str,
+        options: &SyncOptions,
+    ) -> bool {
+        revert_agent_selected(&self.config, agent_id, options)
     }
 
     /// Get the project root path
@@ -3425,6 +3579,7 @@ mod tests {
 
         linker
             .process_nested_glob(
+                "opencode",
                 &search_root,
                 "**/*.compact.md",
                 &[],
@@ -3448,6 +3603,7 @@ mod tests {
 
         let result = linker
             .process_nested_glob(
+                "opencode",
                 &search_root,
                 "**/*.compact.md",
                 &[],

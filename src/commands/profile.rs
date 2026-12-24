@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use agentsync::config::Config;
 use agentsync::profile::{
     ProfileInfo, get_profile_info, list_profiles, profiles_dir_for_project, set_active_profiles,
-    validate_profile_chain, validate_project_profile,
+    validate_profile_chain, validate_profile_directory_in_project, validate_project_profile,
 };
 
 /// Profile management subcommands.
@@ -89,6 +89,7 @@ fn run_use(project_root: &std::path::Path, names: Vec<String>, clear: bool) -> R
 /// List all available profiles.
 fn run_list(project_root: &std::path::Path) -> Result<()> {
     let profiles_dir = profiles_dir_for_project(project_root);
+    validate_profile_directory_in_project(project_root, &profiles_dir)?;
 
     if !profiles_dir.exists() {
         println!(
@@ -156,6 +157,7 @@ fn print_profile_info(info: &ProfileInfo) {
 /// Show details about a specific profile.
 fn run_show(project_root: &std::path::Path, name: &str) -> Result<()> {
     let profiles_dir = profiles_dir_for_project(project_root);
+    validate_profile_directory_in_project(project_root, &profiles_dir)?;
 
     let info = get_profile_info(&profiles_dir, name)
         .with_context(|| format!("Profile '{}' not found", name))?;

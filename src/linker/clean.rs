@@ -2,6 +2,7 @@
 
 use anyhow::Result;
 use colored::Colorize;
+#[cfg(test)]
 use std::fs;
 use std::path::Path;
 
@@ -15,7 +16,7 @@ impl Linker {
         *self.clean_metadata_error_path.borrow_mut() = Some(path.to_path_buf());
     }
 
-    fn clean_symlink_metadata(&self, path: &Path) -> std::io::Result<fs::Metadata> {
+    fn clean_symlink_metadata(&self, path: &Path) -> std::io::Result<cap_fs_ext::Metadata> {
         #[cfg(test)]
         if self.clean_metadata_error_path.borrow().as_deref() == Some(path) {
             return Err(std::io::Error::new(
@@ -24,7 +25,16 @@ impl Linker {
             ));
         }
 
-        fs::symlink_metadata(path)
+        let (Some(name), Some(parent_path)) = (path.file_name(), path.parent()) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "destination path lacks a parent or final component",
+            ));
+        };
+        let parent = self
+            .open_project_relative_directory(parent_path)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        parent.symlink_metadata(name)
     }
 
     fn report_clean_metadata_error(
@@ -59,6 +69,20 @@ impl Linker {
 
     /// Clean all symlinks managed by this configuration.
     pub fn clean(&self, options: &SyncOptions) -> Result<SyncResult> {
+        self.begin_managed_symlink_operation(options.dry_run, false)?;
+        let result = self.clean_inner(options);
+        let ledger_result = self.finish_managed_symlink_operation(options.dry_run);
+        match (result, ledger_result) {
+            (Ok(result), Ok(())) => Ok(result),
+            (Err(error), Ok(())) => Err(error),
+            (Ok(_), Err(error)) => Err(error),
+            (Err(error), Err(ledger_error)) => Err(error.context(format!(
+                "failed to persist managed symlink ownership: {ledger_error}"
+            ))),
+        }
+    }
+
+    fn clean_inner(&self, options: &SyncOptions) -> Result<SyncResult> {
         let mut result = SyncResult::default();
 
         println!("{}", "Cleaning managed symlinks...".cyan());
@@ -90,6 +114,18 @@ impl Linker {
                             &mut result,
                         )?;
                     }
+                }
+            }
+        }
+
+        for (destination, _) in self.unprocessed_managed_symlink_records() {
+            // The ledger narrows cleanup to one exact destination and expected target, so source
+            // discovery completeness is not needed to authorize removal.
+            match self.resolve_managed_symlink_destination(&destination) {
+                Ok(dest) => self.remove_managed_symlink_quarantined(&dest, options, &mut result)?,
+                Err(error) => {
+                    result.skipped += 1;
+                    tracing::warn!(destination = %destination, error = %error, "Skipping unsafe stale managed symlink");
                 }
             }
         }
@@ -132,10 +168,10 @@ impl Linker {
                 return Ok(());
             }
         };
-        if metadata.file_type().is_symlink() {
-            self.remove_managed_symlink_quarantined(&dest, options.dry_run, result)?;
+        if !metadata.file_type().is_symlink() {
+            return Ok(());
         }
-        Ok(())
+        self.remove_managed_symlink_quarantined(&dest, options, result)
     }
 
     /// Remove a single managed symlink, emitting a per-path span
@@ -143,9 +179,10 @@ impl Linker {
     fn remove_managed_symlink_quarantined(
         &self,
         dest: &Path,
-        dry_run: bool,
+        options: &SyncOptions,
         result: &mut SyncResult,
     ) -> Result<()> {
+        let ledger_record = self.managed_symlink_record(dest);
         let span = tracing::info_span!(
             "agentsync",
             operation = "remove",
@@ -153,43 +190,71 @@ impl Linker {
             outcome = tracing::field::Empty
         );
         let _enter = span.enter();
-        if dry_run {
+        let (Some(name), Some(parent_path)) = (dest.file_name(), dest.parent()) else {
+            result.errors += 1;
+            span.record("outcome", "error");
+            tracing::error!(path = %dest.display(), "Managed symlink destination lacks a parent or final component");
+            return Ok(());
+        };
+        let parent = match self.open_project_relative_directory(parent_path) {
+            Ok(parent) => parent,
+            Err(error) => {
+                result.skipped += 1;
+                span.record("outcome", "skipped");
+                tracing::warn!(error = %error, path = %dest.display(), "Skipping unsafe managed symlink parent");
+                return Ok(());
+            }
+        };
+        let metadata = match parent.symlink_metadata(name) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if ledger_record.is_some() && backup_is_missing(&parent, dest) {
+                    self.forget_managed_symlink(dest);
+                }
+                span.record("outcome", "skipped");
+                return Ok(());
+            }
+            Err(error) => {
+                result.errors += 1;
+                span.record("outcome", "error");
+                tracing::error!(error = %error, path = %dest.display(), "Failed to inspect managed symlink before quarantine");
+                return Ok(());
+            }
+        };
+        if !metadata.file_type().is_symlink() {
+            if ledger_record.is_some() && backup_is_missing(&parent, dest) {
+                self.forget_managed_symlink(dest);
+            }
+            span.record("outcome", "unchanged");
+            return Ok(());
+        }
+        if let Some((_, record)) = &ledger_record {
+            let actual_target = match parent.read_link(name) {
+                Ok(target) => target,
+                Err(error) => {
+                    if ledger_record.is_some() {
+                        result.skipped += 1;
+                        span.record("outcome", "skipped");
+                        tracing::warn!(error = %error, path = %dest.display(), "Skipping ledger-managed symlink whose target cannot be verified within the project");
+                        return Ok(());
+                    }
+                    result.errors += 1;
+                    span.record("outcome", "error");
+                    tracing::error!(error = %error, path = %dest.display(), "Failed to inspect managed symlink target");
+                    return Ok(());
+                }
+            };
+            if actual_target != Path::new(&record.expected_target) {
+                result.skipped += 1;
+                span.record("outcome", "skipped");
+                tracing::warn!(path = %dest.display(), "Managed symlink target changed; preserving it");
+                return Ok(());
+            }
+        }
+        if options.dry_run {
             println!("  {} Would remove: {}", "→".cyan(), dest.display());
             span.record("outcome", "would_remove");
         } else {
-            let (Some(name), Some(parent_path)) = (dest.file_name(), dest.parent()) else {
-                result.errors += 1;
-                span.record("outcome", "error");
-                tracing::error!(path = %dest.display(), "Managed symlink destination lacks a parent or final component");
-                return Ok(());
-            };
-            let parent = match self.open_project_relative_directory(parent_path) {
-                Ok(parent) => parent,
-                Err(error) => {
-                    result.skipped += 1;
-                    span.record("outcome", "skipped");
-                    tracing::warn!(error = %error, path = %dest.display(), "Skipping unsafe managed symlink parent");
-                    return Ok(());
-                }
-            };
-            let metadata = match parent.symlink_metadata(name) {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    result.skipped += 1;
-                    span.record("outcome", "skipped");
-                    return Ok(());
-                }
-                Err(error) => {
-                    result.errors += 1;
-                    span.record("outcome", "error");
-                    tracing::error!(error = %error, path = %dest.display(), "Failed to inspect managed symlink before quarantine");
-                    return Ok(());
-                }
-            };
-            if !metadata.file_type().is_symlink() {
-                span.record("outcome", "unchanged");
-                return Ok(());
-            }
             let identity = quarantine::EntryIdentity::capture(&metadata);
             match quarantine::remove_symlink_if_unchanged(
                 &parent,
@@ -211,6 +276,9 @@ impl Linker {
             ) {
                 Ok(quarantine::RemoveOutcome::Removed) => {
                     self.invalidate_path(dest);
+                    if ledger_record.is_some() && backup_is_missing(&parent, dest) {
+                        self.forget_managed_symlink(dest);
+                    }
                     println!("  {} Removed: {}", "✔".green(), dest.display());
                     span.record("outcome", "removed");
                 }
@@ -566,7 +634,7 @@ impl Linker {
                 }
             };
             if metadata.file_type().is_symlink() {
-                self.remove_managed_symlink_quarantined(&dest, options.dry_run, result)?;
+                self.remove_managed_symlink_quarantined(&dest, options, result)?;
             }
         }
         Ok(())
@@ -607,11 +675,22 @@ impl Linker {
                 }
             };
             if metadata.file_type().is_symlink() {
-                self.remove_managed_symlink_quarantined(&dest, options.dry_run, result)?;
+                self.remove_managed_symlink_quarantined(&dest, options, result)?;
             }
         }
         Ok(())
     }
+}
+
+fn backup_is_missing(parent: &cap_std::fs::Dir, dest: &Path) -> bool {
+    let backup = super::symlinks::backup_path_for_destination(dest);
+    let Some(name) = backup.file_name() else {
+        return false;
+    };
+    matches!(
+        parent.symlink_metadata(name),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
 }
 
 #[cfg(test)]

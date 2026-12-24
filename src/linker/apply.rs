@@ -35,6 +35,20 @@ impl Linker {
 
     /// Perform the sync operation.
     pub fn sync(&self, options: &SyncOptions) -> Result<SyncResult> {
+        self.begin_managed_symlink_operation(options.dry_run, true)?;
+        let result = self.sync_inner(options);
+        let ledger_result = self.finish_managed_symlink_operation(options.dry_run);
+        match (result, ledger_result) {
+            (Ok(result), Ok(())) => Ok(result),
+            (Err(error), Ok(())) => Err(error),
+            (Ok(_), Err(error)) => Err(error),
+            (Err(error), Err(ledger_error)) => Err(error.context(format!(
+                "failed to persist managed symlink ownership: {ledger_error}"
+            ))),
+        }
+    }
+
+    fn sync_inner(&self, options: &SyncOptions) -> Result<SyncResult> {
         // Clear caches at the start of every sync run to prevent stale state.
         self.compression_cache.borrow_mut().clear();
         self.ensured_dirs.borrow_mut().clear();
@@ -157,7 +171,7 @@ impl Linker {
                 let dest = self.ensure_safe_destination(&target.destination)?;
                 self.revalidate_path(&source)?; // SECURITY: Validate source
                 let resolved = self.resolve_source_path(&source, target, options)?;
-                self.create_symlink(&resolved, &dest, options)
+                self.create_symlink(agent_name, &resolved, &dest, options)
             }
             SyncType::SymlinkContents => {
                 let dest = self.ensure_safe_destination(&target.destination)?;
@@ -182,6 +196,7 @@ impl Linker {
                 })?;
 
                 self.process_nested_glob(
+                    agent_name,
                     &search_root,
                     target.pattern.as_deref().unwrap_or("**/AGENTS.md"),
                     &target.exclude,
@@ -477,7 +492,7 @@ impl Linker {
                 exists: source_path.exists(),
             };
 
-            let item_result = self.create_symlink(&resolved, &dest, options)?;
+            let item_result = self.create_symlink(agent_name, &resolved, &dest, options)?;
             result.created += item_result.created;
             result.updated += item_result.updated;
             result.skipped += item_result.skipped;

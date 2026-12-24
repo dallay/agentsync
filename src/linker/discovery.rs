@@ -136,6 +136,7 @@ impl Linker {
     /// the following stacked layer.
     pub(super) fn process_nested_glob(
         &self,
+        agent_name: &str,
         search_root: &Path,
         glob_pattern: &str,
         excludes: &[String],
@@ -191,7 +192,7 @@ impl Linker {
                 exists: true,
             };
 
-            let item_result = self.create_symlink(&resolved, &dest, options)?;
+            let item_result = self.create_symlink(agent_name, &resolved, &dest, options)?;
             result.created += item_result.created;
             result.updated += item_result.updated;
             result.skipped += item_result.skipped;

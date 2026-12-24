@@ -427,7 +427,12 @@ impl RelativeReferencesRule {
             .filter_map(|reference| {
                 let target_path = local_reference_path(&reference.target)?;
                 if !matches!(
-                    inspect_local_reference(&self.root, source_dir, &target_path),
+                    inspect_local_reference(
+                        &self.root,
+                        source_dir,
+                        &target_path.path,
+                        target_path.requires_directory,
+                    ),
                     ReferenceInspection::Missing
                 ) {
                     return None;
@@ -485,7 +490,12 @@ impl PathEscapeRule {
             .filter_map(|reference| {
                 let target_path = local_reference_path(&reference.target)?;
                 matches!(
-                    inspect_local_reference(&self.root, source_dir, &target_path),
+                    inspect_local_reference(
+                        &self.root,
+                        source_dir,
+                        &target_path.path,
+                        target_path.requires_directory,
+                    ),
                     ReferenceInspection::Unsafe
                 )
                 .then(|| {
@@ -1526,13 +1536,21 @@ fn decode_markdown_destination(value: &str) -> String {
     html_escape::decode_html_entities(&unescape_markdown(value)).into_owned()
 }
 
-fn local_reference_path(target: &str) -> Option<PathBuf> {
+struct LocalReferencePath {
+    path: PathBuf,
+    requires_directory: bool,
+}
+
+fn local_reference_path(target: &str) -> Option<LocalReferencePath> {
     let target = target.trim();
     if target.is_empty() || target.starts_with('#') || target.starts_with("//") {
         return None;
     }
     if is_file_uri(target) || is_windows_absolute_path(target) {
-        return Some(PathBuf::from("/"));
+        return Some(LocalReferencePath {
+            path: PathBuf::from("/"),
+            requires_directory: false,
+        });
     }
     if has_uri_scheme(target) {
         return None;
@@ -1546,8 +1564,12 @@ fn local_reference_path(target: &str) -> Option<PathBuf> {
     if decoded.is_empty() {
         return None;
     }
+    let requires_directory = decoded.ends_with('/') || decoded.ends_with('\\');
     // Treat backslashes as Windows path separators to detect cross-platform traversal.
-    Some(PathBuf::from(decoded.replace('\\', "/")))
+    Some(LocalReferencePath {
+        path: PathBuf::from(decoded.replace('\\', "/")),
+        requires_directory,
+    })
 }
 
 fn is_file_uri(target: &str) -> bool {
@@ -1612,7 +1634,12 @@ enum ReferenceInspection {
     Unsafe,
 }
 
-fn inspect_local_reference(root: &Path, source_dir: &Path, target: &Path) -> ReferenceInspection {
+fn inspect_local_reference(
+    root: &Path,
+    source_dir: &Path,
+    target: &Path,
+    requires_directory: bool,
+) -> ReferenceInspection {
     if target.is_absolute() {
         return ReferenceInspection::Unsafe;
     }
@@ -1620,6 +1647,19 @@ fn inspect_local_reference(root: &Path, source_dir: &Path, target: &Path) -> Ref
     let Ok(source_relative) = source_dir.strip_prefix(root) else {
         return ReferenceInspection::Unsafe;
     };
+    let mut lexical_depth = 0usize;
+    for path in [source_relative, target] {
+        for component in path.components() {
+            match component {
+                std::path::Component::Normal(_) => lexical_depth += 1,
+                std::path::Component::ParentDir if lexical_depth > 0 => lexical_depth -= 1,
+                std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => return ReferenceInspection::Unsafe,
+                std::path::Component::CurDir => {}
+            }
+        }
+    }
     let Ok(root_directory) = open_root_directory(root) else {
         return ReferenceInspection::Unsafe;
     };
@@ -1682,7 +1722,11 @@ fn inspect_local_reference(root: &Path, source_dir: &Path, target: &Path) -> Ref
             };
             directories.push(child);
         } else {
-            return ReferenceInspection::Exists;
+            return if requires_directory && !metadata.is_dir() {
+                ReferenceInspection::Missing
+            } else {
+                ReferenceInspection::Exists
+            };
         }
     }
     ReferenceInspection::Exists

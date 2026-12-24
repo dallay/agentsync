@@ -23,8 +23,9 @@ type = "symlink"
 
 `extends` nombra otro perfil del mismo directorio. AgentSync resuelve el perfil padre antes que el
 hijo. Un path del perfil, como `source` o `destination`, se resuelve respecto al archivo que lo
-declara. El path resultante debe permanecer dentro de la raíz del proyecto. Los perfiles no cambian
-las reglas de paths de `agentsync.toml`.
+declara. Un `command` ejecutable que incluya un separador de ruta sigue la misma regla; un nombre de
+comando simple continúa usando `PATH`. El path resultante debe permanecer dentro de la raíz del
+proyecto. Los perfiles no cambian las reglas de paths de `agentsync.toml`.
 
 ## Seleccionar perfiles
 
@@ -34,6 +35,9 @@ Guarda la selección activa en el config del proyecto:
 [profiles]
 active = ["backend", "frontend"]
 ```
+
+También se admite una tabla inline, como `profiles = { active = ["backend"] }`. `profile use`
+conserva otras claves en ambas representaciones.
 
 Usa la CLI para listar, inspeccionar, validar o reemplazar la selección activa:
 
@@ -52,12 +56,21 @@ ausente, ciclo, escape de ruta o conflicto no modifica el config.
 ## Reglas de composición
 
 - AgentSync aplica primero el config base y después cada perfil seleccionado y su cadena `extends`.
-- Un perfil puede reemplazar intencionalmente un valor del config base. Si dos perfiles activos
-  definen valores distintos para la misma clave, la resolución falla con la clave y ambos nombres.
-  Se permiten valores iguales.
-- Por defecto, los perfiles agregan agentes, targets, campos de servidores MCP y opciones de
-  Gitignore. `replace_agents` y `replace_mcp_servers` solicitan el reemplazo explícito de una
-  colección.
+- Un perfil puede reemplazar intencionalmente un valor del config base. Si dos perfiles activos no
+  relacionados definen valores distintos para la misma clave, la resolución falla con la clave y
+  ambos nombres. Se permiten valores iguales. Si se seleccionan un padre y su hijo, el hijo puede
+  reemplazar al padre.
+- Los mapas de agentes y targets, los campos de servidores MCP y las opciones de Gitignore se
+  combinan de forma aditiva por defecto. `replace_agents` y `replace_mcp_servers` solicitan el
+  reemplazo explícito de una colección.
+- En un target existente, los campos omitidos conservan sus valores efectivos. Las listas declaradas
+  `exclude` y `mappings` reemplazan la lista completa; usa una lista vacía para limpiarla. Usa
+  `clear_pattern = true` para quitar un patrón heredado. Un target nuevo requiere `source`,
+  `destination` y `type`.
+- Las listas `gitignore.entries` y MCP `args` reemplazan la lista heredada cuando se declaran. Repite
+  los valores heredados que quieras conservar.
+- Si se seleccionan un perfil padre y su hijo, el hijo puede reemplazar al padre. Los conflictos se
+  reportan entre perfiles activos no relacionados que definen valores distintos para la misma clave.
 - Usa tombstones para quitar entidades heredadas. Quitar una entidad inexistente o definirla y
   quitarla en el mismo perfil produce un error.
 
@@ -72,6 +85,11 @@ opencode = ["old-target"]
 
 `apply`, `clean`, `revert`, `inspect`, `status` y `doctor` usan la misma resolución de perfiles.
 `apply --dry-run` muestra esa resolución sin escribir destinos.
+
+Si el perfil activo cambia después de `apply`, el journal privado de ownership permite que `clean`,
+`apply --clean` y `revert` encuentren symlinks administrados anteriormente por AgentSync. Cada
+entrada del ledger de symlinks guarda solo el ID del agente, el destino relativo al proyecto y el
+target esperado. La limpieza conserva un destino si su symlink ya no coincide con ese target.
 
 ## Límites de seguridad
 

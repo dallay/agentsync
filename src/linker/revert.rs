@@ -386,6 +386,20 @@ impl Linker {
             anyhow::bail!("--keep-backups is not supported on Windows");
         }
 
+        self.begin_managed_symlink_operation(options.dry_run, false)?;
+        let result = self.revert_inner(options);
+        let ledger_result = self.finish_managed_symlink_operation(options.dry_run);
+        match (result, ledger_result) {
+            (Ok(result), Ok(())) => Ok(result),
+            (Err(error), Ok(())) => Err(error),
+            (Ok(_), Err(error)) => Err(error),
+            (Err(error), Err(ledger_error)) => Err(error.context(format!(
+                "failed to persist managed symlink ownership: {ledger_error}"
+            ))),
+        }
+    }
+
+    fn revert_inner(&self, options: &SyncOptions) -> Result<SyncResult> {
         let mut result = SyncResult::default();
 
         println!("{}", "Reverting managed symlinks...".cyan());
@@ -438,6 +452,21 @@ impl Linker {
                     "ok"
                 },
             );
+        }
+
+        for (destination, record) in self.unprocessed_managed_symlink_records() {
+            if !self.agent_selected_for_managed_symlink(&record.agent_id, options) {
+                continue;
+            }
+            // The ledger narrows cleanup to one exact destination and expected target, so source
+            // discovery completeness is not needed to authorize removal.
+            match self.resolve_managed_symlink_destination(&destination) {
+                Ok(dest) => self.revert_destination(&dest, None, options, &mut result)?,
+                Err(error) => {
+                    result.errors += 1;
+                    tracing::warn!(destination = %destination, error = %error, "Skipping unsafe stale managed symlink during revert");
+                }
+            }
         }
 
         Ok(result)
@@ -1080,6 +1109,27 @@ impl Linker {
         options: &SyncOptions,
         result: &mut SyncResult,
     ) -> Result<()> {
+        let ledger_record = self.managed_symlink_record(dest);
+        let expected = ledger_record
+            .as_ref()
+            .map(|(_, record)| PathBuf::from(&record.expected_target))
+            .or(expected);
+        let skipped_before = result.skipped;
+        let errors_before = result.errors;
+        self.revert_destination_inner(dest, expected, options, result)?;
+        if !options.dry_run && result.skipped == skipped_before && result.errors == errors_before {
+            self.forget_managed_symlink(dest);
+        }
+        Ok(())
+    }
+
+    fn revert_destination_inner(
+        &self,
+        dest: &Path,
+        expected: Option<PathBuf>,
+        options: &SyncOptions,
+        result: &mut SyncResult,
+    ) -> Result<()> {
         let span = tracing::info_span!(
             "agentsync",
             operation = "revert",
@@ -1127,6 +1177,17 @@ impl Linker {
                     let actual = match parent.read_link(name) {
                         Ok(target) => target,
                         Err(e) => {
+                            if self.managed_symlink_record(dest).is_some() {
+                                println!(
+                                    "  {} Skipping managed symlink that cannot be verified safely: {}",
+                                    "!".yellow(),
+                                    dest.display()
+                                );
+                                tracing::warn!(error = %e, path = %dest.display(), "Skipping ledger-managed symlink whose target cannot be verified within the project");
+                                result.skipped += 1;
+                                span.record("outcome", "skipped");
+                                return Ok(());
+                            }
                             result.errors += 1;
                             span.record("outcome", "error");
                             tracing::warn!(error = %e, path = %dest.display(), "Skipping revert: failed to read symlink target");

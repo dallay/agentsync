@@ -7,12 +7,12 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
-const SCHEMA_VERSION: u32 = 2;
+const SCHEMA_VERSION: u32 = 3;
 const PROJECT_CONFIG_PATH_DOMAIN: &[u8] = b"agentsync:mcp-config:project-relative:v1\0";
 const GLOBAL_CONFIG_PATH_DOMAIN: &[u8] = b"agentsync:mcp-config:global-absolute:v1\0";
 const CONFIG_DESTINATION_LOCK_DOMAIN: &[u8] = b"agentsync:mcp-config-destination-lock:v1\0";
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct OwnershipManifest {
     pub schema_version: u32,
@@ -22,6 +22,15 @@ pub(crate) struct OwnershipManifest {
     pub managed_server_names: BTreeMap<String, BTreeSet<String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pending_managed_server_names: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub managed_symlink_targets: BTreeMap<String, BTreeMap<String, ManagedSymlinkRecord>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ManagedSymlinkRecord {
+    pub agent_id: String,
+    pub expected_target: String,
 }
 
 impl OwnershipManifest {
@@ -45,13 +54,51 @@ impl OwnershipManifest {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct OwnershipRecord {
     pub agent_ids: BTreeSet<String>,
     pub original_content: Option<String>,
     pub pre_write_sha256: Option<String>,
     pub applied_sha256: String,
+}
+
+impl std::fmt::Debug for OwnershipRecord {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OwnershipRecord")
+            .field("agent_ids", &self.agent_ids)
+            .field(
+                "original_content",
+                &self.original_content.as_ref().map(|_| "<redacted>"),
+            )
+            .field("pre_write_sha256", &self.pre_write_sha256)
+            .field("applied_sha256", &self.applied_sha256)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for OwnershipManifest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OwnershipManifest")
+            .field("schema_version", &self.schema_version)
+            .field("project_id", &self.project_id)
+            .field("config_count", &self.configs.len())
+            .field(
+                "managed_server_name_config_count",
+                &self.managed_server_names.len(),
+            )
+            .field(
+                "pending_managed_server_name_config_count",
+                &self.pending_managed_server_names.len(),
+            )
+            .field(
+                "managed_symlink_config_count",
+                &self.managed_symlink_targets.len(),
+            )
+            .finish()
+    }
 }
 
 pub(crate) struct McpOwnershipStore {
@@ -128,6 +175,7 @@ impl McpOwnershipStore {
                 configs: BTreeMap::new(),
                 managed_server_names: BTreeMap::new(),
                 pending_managed_server_names: BTreeMap::new(),
+                managed_symlink_targets: BTreeMap::new(),
             }
         };
 
@@ -208,6 +256,37 @@ impl LockedOwnership {
 
     pub(crate) fn manifest_mut(&mut self) -> &mut OwnershipManifest {
         &mut self.manifest
+    }
+
+    pub(crate) fn managed_symlink_targets(
+        &self,
+        project_root: &Path,
+        config_path: &Path,
+    ) -> Option<&BTreeMap<String, ManagedSymlinkRecord>> {
+        self.manifest
+            .managed_symlink_targets
+            .get(&config_path_id(project_root, config_path))
+    }
+
+    pub(crate) fn set_managed_symlink_targets(
+        &mut self,
+        project_root: &Path,
+        config_path: &Path,
+        targets: &BTreeMap<String, ManagedSymlinkRecord>,
+    ) -> bool {
+        let config_id = config_path_id(project_root, config_path);
+        if targets.is_empty() {
+            self.manifest
+                .managed_symlink_targets
+                .remove(&config_id)
+                .is_some()
+        } else {
+            self.manifest
+                .managed_symlink_targets
+                .insert(config_id, targets.clone())
+                .as_ref()
+                != Some(targets)
+        }
     }
 
     pub(crate) fn record_before_write(
@@ -465,7 +544,11 @@ impl LockedOwnership {
     }
 
     pub(crate) fn persist_or_remove_empty(&mut self) -> Result<()> {
-        if !self.manifest.configs.is_empty() {
+        if !self.manifest.configs.is_empty()
+            || !self.manifest.managed_symlink_targets.is_empty()
+            || !self.manifest.managed_server_names.is_empty()
+            || !self.manifest.pending_managed_server_names.is_empty()
+        {
             return self.persist();
         }
         let Some(metadata) = existing_non_symlink(&self.state_path)? else {
@@ -641,7 +724,7 @@ fn parse_manifest(contents: &[u8], project_id: &str) -> Result<OwnershipManifest
     let mut manifest: OwnershipManifest =
         serde_json::from_slice(contents).context("MCP ownership manifest is malformed")?;
     match manifest.schema_version {
-        1 => manifest.schema_version = SCHEMA_VERSION,
+        1 | 2 => manifest.schema_version = SCHEMA_VERSION,
         SCHEMA_VERSION => {}
         version => bail!("unsupported MCP ownership schema version {version}"),
     }
@@ -902,12 +985,12 @@ fn set_private_file_permissions(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        McpOwnershipStore, OwnershipRecord, SCHEMA_VERSION, canonical_data_root_with_home,
-        configured_data_root, sha256_text,
+        ManagedSymlinkRecord, McpOwnershipStore, OwnershipManifest, OwnershipRecord,
+        SCHEMA_VERSION, canonical_data_root_with_home, configured_data_root, sha256_text,
     };
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use tempfile::TempDir;
 
     #[test]
@@ -1066,6 +1149,7 @@ mod tests {
         assert_eq!(loaded.schema_version, SCHEMA_VERSION);
         assert!(loaded.managed_server_names.is_empty());
         assert!(loaded.pending_managed_server_names.is_empty());
+        assert!(loaded.managed_symlink_targets.is_empty());
         assert_eq!(
             loaded.configs["legacy-config"].original_content.as_deref(),
             Some(original_content)
@@ -1079,7 +1163,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_two_manifest_without_pending_names_remains_readable() {
+    fn schema_two_manifest_migrates_to_schema_three() {
         let temp = TempDir::new().unwrap();
         let project = temp.path().join("project");
         let data_root = temp.path().join("local-data");
@@ -1087,7 +1171,7 @@ mod tests {
         let store = McpOwnershipStore::open_at(&project, &data_root).unwrap();
         fs::create_dir_all(store.state_path.parent().unwrap()).unwrap();
         let manifest = serde_json::json!({
-            "schema_version": SCHEMA_VERSION,
+            "schema_version": 2,
             "project_id": store.project_id(),
             "configs": {},
             "managed_server_names": {}
@@ -1096,7 +1180,66 @@ mod tests {
 
         let loaded = store.read_existing_read_only().unwrap().unwrap();
 
+        assert_eq!(loaded.schema_version, SCHEMA_VERSION);
         assert!(loaded.pending_managed_server_names.is_empty());
+        assert!(loaded.managed_symlink_targets.is_empty());
+
+        let mut locked = store.lock().unwrap();
+        locked.persist().unwrap();
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&fs::read(&store.state_path).unwrap()).unwrap();
+        assert_eq!(persisted["schema_version"], SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn managed_symlink_targets_persist_without_mcp_config_records() {
+        let temp = TempDir::new().unwrap();
+        let project = temp.path().join("project");
+        let data_root = temp.path().join("local-data");
+        fs::create_dir_all(&project).unwrap();
+        let config_path = Path::new(".agents/agentsync.toml");
+        let store = McpOwnershipStore::open_at(&project, &data_root).unwrap();
+        let mut locked = store.lock().unwrap();
+        let targets = BTreeMap::from([(
+            ".opencode/backend.md".into(),
+            ManagedSymlinkRecord {
+                agent_id: "opencode".into(),
+                expected_target: "../.agents/skills/backend.md".into(),
+            },
+        )]);
+
+        assert!(locked.set_managed_symlink_targets(&project, config_path, &targets));
+        locked.persist_or_remove_empty().unwrap();
+        drop(locked);
+
+        let manifest = store.read_existing_read_only().unwrap().unwrap();
+        assert!(manifest.configs.is_empty());
+        assert_eq!(
+            manifest.managed_symlink_targets[&store.config_path_id(&project, config_path)],
+            targets
+        );
+    }
+
+    #[test]
+    fn ownership_debug_redacts_original_config_snapshots() {
+        let record = OwnershipRecord {
+            agent_ids: BTreeSet::from(["opencode".into()]),
+            original_content: Some("ORIGINAL_MCP_CONTENT_CANARY".into()),
+            pre_write_sha256: None,
+            applied_sha256: "applied-hash".into(),
+        };
+        let manifest = OwnershipManifest {
+            schema_version: SCHEMA_VERSION,
+            project_id: "project-id".into(),
+            configs: BTreeMap::from([("config-id".into(), record)]),
+            managed_server_names: BTreeMap::new(),
+            pending_managed_server_names: BTreeMap::new(),
+            managed_symlink_targets: BTreeMap::new(),
+        };
+
+        let debug = format!("{manifest:?}");
+        assert!(!debug.contains("ORIGINAL_MCP_CONTENT_CANARY"));
+        assert!(debug.contains("config_count: 1"));
     }
 
     #[test]

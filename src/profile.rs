@@ -16,8 +16,10 @@ use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
 use crate::config::{
-    AgentConfig, Config, DEFAULT_SOURCE_DIR, McpMergeStrategy, McpServerConfig, TargetConfig,
+    AgentConfig, Config, DEFAULT_SOURCE_DIR, McpMergeStrategy, McpServerConfig, ModuleMapping,
+    SyncType, TargetConfig,
 };
+use crate::mcp_ownership::McpOwnershipStore;
 
 /// Default directory for profile files relative to `.agents/`.
 pub const PROFILES_DIR: &str = "profiles";
@@ -89,7 +91,46 @@ pub struct ProfileAgentConfig {
     pub description: Option<String>,
     /// Targets to add or replace for this agent.
     #[serde(default)]
-    pub targets: BTreeMap<String, TargetConfig>,
+    pub targets: BTreeMap<String, ProfileTargetConfig>,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+#[serde(deny_unknown_fields)]
+/// Partial target settings supplied by one profile.
+pub struct ProfileTargetConfig {
+    /// Optional source path override.
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Optional destination path override.
+    #[serde(default)]
+    pub destination: Option<String>,
+    /// Optional sync type override.
+    #[serde(rename = "type", default)]
+    pub sync_type: Option<SyncType>,
+    /// Optional discovery pattern override.
+    #[serde(default)]
+    pub pattern: Option<String>,
+    /// Clear an inherited `pattern`; cannot be combined with `pattern`.
+    #[serde(default)]
+    pub clear_pattern: bool,
+    /// Optional exclusion list replacement.
+    #[serde(default)]
+    pub exclude: Option<Vec<String>>,
+    /// Optional module-map list replacement.
+    #[serde(default)]
+    pub mappings: Option<Vec<ModuleMapping>>,
+}
+
+impl ProfileTargetConfig {
+    fn has_overrides(&self) -> bool {
+        self.source.is_some()
+            || self.destination.is_some()
+            || self.sync_type.is_some()
+            || self.pattern.is_some()
+            || self.clear_pattern
+            || self.exclude.is_some()
+            || self.mappings.is_some()
+    }
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
@@ -104,7 +145,7 @@ pub struct ProfileMcpGlobalConfig {
     pub merge_strategy: Option<McpMergeStrategy>,
 }
 
-#[derive(Debug, Deserialize, Clone, Default)]
+#[derive(Deserialize, Clone, Default)]
 #[serde(deny_unknown_fields)]
 /// Partial MCP server fields supplied by one profile.
 pub struct ProfileMcpServerConfig {
@@ -129,6 +170,41 @@ pub struct ProfileMcpServerConfig {
     /// Optional enablement override. It cannot re-enable a disabled base server.
     #[serde(default)]
     pub disabled: Option<bool>,
+}
+
+impl std::fmt::Debug for ProfileMcpServerConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let command = self.command.as_ref().map(|command| {
+            crate::secrets::redact_args(std::slice::from_ref(command))
+                .into_iter()
+                .next()
+                .unwrap_or_default()
+        });
+        let args = self
+            .args
+            .as_ref()
+            .map(|args| crate::secrets::redact_args(args));
+        let env = self
+            .env
+            .as_ref()
+            .map(|env| format!("<redacted: {} entries>", env.len()));
+        let url = self.url.as_deref().map(crate::secrets::redact_url);
+        let headers = self
+            .headers
+            .as_ref()
+            .map(|headers| format!("<redacted: {} entries>", headers.len()));
+
+        formatter
+            .debug_struct("ProfileMcpServerConfig")
+            .field("command", &command)
+            .field("args", &args)
+            .field("env", &env)
+            .field("url", &url)
+            .field("headers", &headers)
+            .field("transport_type", &self.transport_type)
+            .field("disabled", &self.disabled)
+            .finish()
+    }
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
@@ -172,6 +248,7 @@ fn load_profile_document(
     name: &str,
 ) -> Result<(Profile, toml::Value, PathBuf)> {
     let profile_path = profile_path(profiles_dir, name)?;
+    // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- profile_path validates a single name, rejects symlinks, and checks canonical containment under profiles_dir.
     let content = fs::read_to_string(&profile_path)
         .with_context(|| format!("Failed to read profile file: {}", profile_path.display()))?;
     let document: toml::Value = toml::from_str(&content)
@@ -190,16 +267,20 @@ fn load_profile_document(
 }
 
 fn profile_path(profiles_dir: &Path, name: &str) -> Result<PathBuf> {
-    let mut components = Path::new(name).components();
     anyhow::ensure!(
-        matches!(components.next(), Some(std::path::Component::Normal(_)))
-            && components.next().is_none()
-            && !name.is_empty(),
+        !name.is_empty()
+            && name != "."
+            && name != ".."
+            && !name.contains('/')
+            && !name.contains('\\')
+            && !name.contains(':')
+            && !name.contains('\0'),
         "Invalid profile name '{name}': expected one file name"
     );
     let profiles_root = profiles_dir
         .canonicalize()
         .with_context(|| format!("Profile directory not found: {}", profiles_dir.display()))?;
+    // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- name has no separators, drive prefix, dot component, or NUL; the candidate is then checked as a regular non-symlink file and canonicalized under profiles_root.
     let candidate = profiles_dir.join(format!("{name}.toml"));
     let metadata = fs::symlink_metadata(&candidate)
         .with_context(|| format!("Profile '{name}' not found in {}", profiles_dir.display()))?;
@@ -225,6 +306,7 @@ pub fn list_profiles(profiles_dir: &Path) -> Result<Vec<String>> {
     if !profiles_dir.exists() {
         return Ok(profiles);
     }
+    // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- CLI callers derive this fixed .agents/profiles path from the project root and validate canonical containment before listing.
     for entry in fs::read_dir(profiles_dir).with_context(|| {
         format!(
             "Failed to read profiles directory: {}",
@@ -284,45 +366,70 @@ pub fn apply_profile(
         } else {
             parent
         };
+    let project_root = project_root
+        .canonicalize()
+        .with_context(|| format!("Project root not found: {}", project_root.display()))?;
     apply_profiles(
         base,
         profiles_dir,
         &[profile_name.to_string()],
-        project_root,
+        &project_root,
     )
 }
 
 /// Resolve the base project config and its explicitly selected profiles.
 pub fn resolve_project_config(config_path: &Path) -> Result<ProfileApplyResult> {
-    let base = Config::load(config_path)?;
-    let profiles_dir = profiles_dir_for_project(&Config::project_root(config_path));
-    let project_root = Config::project_root(config_path);
-    apply_profiles(&base, &profiles_dir, &base.profiles.active, &project_root)
+    let (base, project_root, _, source_root) = load_project_config(config_path)?;
+    let profiles_dir = profiles_dir_for_project(&project_root);
+    apply_profiles_with_source_root(
+        &base,
+        &profiles_dir,
+        &base.profiles.active,
+        &project_root,
+        &source_root,
+    )
+}
+
+/// Verify that the project profile directory does not resolve outside the project root.
+pub fn validate_profile_directory_in_project(
+    project_root: &Path,
+    profiles_dir: &Path,
+) -> Result<()> {
+    if !profiles_dir.exists() {
+        return Ok(());
+    }
+    let canonical_root = project_root
+        .canonicalize()
+        .with_context(|| format!("Project root not found: {}", project_root.display()))?;
+    let canonical_profiles = profiles_dir
+        .canonicalize()
+        .with_context(|| format!("Profile directory not found: {}", profiles_dir.display()))?;
+    anyhow::ensure!(
+        canonical_profiles.starts_with(&canonical_root),
+        "Profile directory resolves outside the project root: {}",
+        profiles_dir.display()
+    );
+    Ok(())
 }
 
 /// Validate one profile against the project base config without writing.
 pub fn validate_project_profile(config_path: &Path, profile_name: &str) -> Result<()> {
-    let base = Config::load(config_path)?;
-    let project_root = Config::project_root(config_path);
+    let (base, project_root, _, source_root) = load_project_config(config_path)?;
     let profiles_dir = profiles_dir_for_project(&project_root);
-    apply_profiles(
+    apply_profiles_with_source_root(
         &base,
         &profiles_dir,
         &[profile_name.to_string()],
         &project_root,
+        &source_root,
     )?;
     Ok(())
 }
 
 /// Persist an explicit profile selection after validating the complete resolution.
 pub fn set_active_profiles(config_path: &Path, selected_profiles: &[String]) -> Result<()> {
-    let base = Config::load(config_path)?;
-    let project_root = Config::project_root(config_path);
-    if !selected_profiles.is_empty() {
-        let profiles_dir = profiles_dir_for_project(&project_root);
-        apply_profiles(&base, &profiles_dir, selected_profiles, &project_root)?;
-    }
-
+    let (base, project_root, canonical_config_path, source_root) =
+        load_project_config(config_path)?;
     let metadata = fs::symlink_metadata(config_path)
         .with_context(|| format!("Failed to inspect config file: {}", config_path.display()))?;
     anyhow::ensure!(
@@ -330,42 +437,63 @@ pub fn set_active_profiles(config_path: &Path, selected_profiles: &[String]) -> 
         "Refusing to update config file that is not a regular file: {}",
         config_path.display()
     );
-    let content = fs::read_to_string(config_path)
+    let ownership_store = McpOwnershipStore::open(&project_root)?;
+    let _config_lock = ownership_store.lock_config_path(&canonical_config_path)?;
+    if !selected_profiles.is_empty() {
+        let profiles_dir = profiles_dir_for_project(&project_root);
+        apply_profiles_with_source_root(
+            &base,
+            &profiles_dir,
+            selected_profiles,
+            &project_root,
+            &source_root,
+        )?;
+    }
+    // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- canonical_config_path is verified inside the canonical project root and is a regular non-symlink file.
+    let content = fs::read_to_string(&canonical_config_path)
         .with_context(|| format!("Failed to read config file: {}", config_path.display()))?;
     let mut document = content
         .parse::<toml_edit::DocumentMut>()
         .with_context(|| format!("Failed to edit config file: {}", config_path.display()))?;
 
     if selected_profiles.is_empty() {
-        if let Some(profiles) = document
-            .as_table_mut()
-            .get_mut("profiles")
-            .and_then(toml_edit::Item::as_table_mut)
-        {
-            profiles.remove("active");
-            if profiles.is_empty() {
+        if let Some(profiles_item) = document.as_table_mut().get_mut("profiles") {
+            let is_empty = if let Some(profiles) = profiles_item.as_table_mut() {
+                profiles.remove("active");
+                profiles.is_empty()
+            } else if let Some(profiles) = profiles_item.as_inline_table_mut() {
+                profiles.remove("active");
+                profiles.is_empty()
+            } else {
+                anyhow::bail!("The profiles config value must be a table");
+            };
+            if is_empty {
                 document.as_table_mut().remove("profiles");
             }
         }
     } else {
-        let profiles = document
+        let profiles_item = document
             .as_table_mut()
             .entry("profiles")
-            .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
-            .as_table_mut()
-            .context("The [profiles] config value must be a table")?;
+            .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
         let mut active = toml_edit::Array::new();
         for name in selected_profiles {
             active.push(name.as_str());
         }
-        profiles.insert("active", toml_edit::value(active));
+        if let Some(profiles) = profiles_item.as_table_mut() {
+            profiles.insert("active", toml_edit::value(active));
+        } else if let Some(profiles) = profiles_item.as_inline_table_mut() {
+            profiles.insert("active", toml_edit::Value::Array(active));
+        } else {
+            anyhow::bail!("The profiles config value must be a table");
+        }
     }
 
     let updated = document.to_string();
     if updated == content {
         return Ok(());
     }
-    let parent = config_path
+    let parent = canonical_config_path
         .parent()
         .context("config file has no parent directory")?;
     let mut temporary = NamedTempFile::new_in(parent)
@@ -375,11 +503,31 @@ pub fn set_active_profiles(config_path: &Path, selected_profiles: &[String]) -> 
         .as_file()
         .set_permissions(metadata.permissions())?;
     temporary.as_file().sync_all()?;
+    // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- the target is the canonical project config path validated above; the staged file is created in the same parent and replaced atomically.
     temporary
-        .persist(config_path)
+        .persist(&canonical_config_path)
         .map_err(|error| error.error)
         .with_context(|| format!("Failed to atomically update {}", config_path.display()))?;
     Ok(())
+}
+
+fn load_project_config(config_path: &Path) -> Result<(Config, PathBuf, PathBuf, PathBuf)> {
+    let project_root = Config::project_root(config_path);
+    let canonical_root = project_root
+        .canonicalize()
+        .with_context(|| format!("Project root not found: {}", project_root.display()))?;
+    let canonical_config_path = config_path
+        .canonicalize()
+        .with_context(|| format!("Failed to resolve config path: {}", config_path.display()))?;
+    anyhow::ensure!(
+        canonical_config_path.starts_with(&canonical_root),
+        "Config file resolves outside the project root: {}",
+        config_path.display()
+    );
+    let config = Config::load(&canonical_config_path)?;
+    let source_root = absolute_lexical_path(&config.source_dir(&canonical_config_path))?;
+    let source_root = source_root.canonicalize().unwrap_or(source_root);
+    Ok((config, canonical_root, canonical_config_path, source_root))
 }
 
 fn apply_profiles(
@@ -387,6 +535,27 @@ fn apply_profiles(
     profiles_dir: &Path,
     selected_profiles: &[String],
     project_root: &Path,
+) -> Result<ProfileApplyResult> {
+    let project_root = project_root
+        .canonicalize()
+        .with_context(|| format!("Project root not found: {}", project_root.display()))?;
+    let source_root = absolute_lexical_path(&project_root.join(&base.source_dir))?;
+    let source_root = source_root.canonicalize().unwrap_or(source_root);
+    apply_profiles_with_source_root(
+        base,
+        profiles_dir,
+        selected_profiles,
+        &project_root,
+        &source_root,
+    )
+}
+
+fn apply_profiles_with_source_root(
+    base: &Config,
+    profiles_dir: &Path,
+    selected_profiles: &[String],
+    project_root: &Path,
+    base_source_root: &Path,
 ) -> Result<ProfileApplyResult> {
     if !selected_profiles.is_empty() {
         let canonical_project_root = project_root
@@ -436,7 +605,15 @@ fn apply_profiles(
     validate_profile_conflicts(&profile_documents, &chains)?;
     for (name, profile, _) in &profile_documents {
         record_profile_origins(profile, name, &mut origins);
-        current = merge_profile(&current, profile, name, &mut warnings)?;
+        current = merge_profile(
+            &current,
+            base,
+            profile,
+            name,
+            &mut warnings,
+            base_source_root,
+            project_root,
+        )?;
         applied_profiles.push(name.clone());
     }
 
@@ -465,18 +642,24 @@ fn normalize_profile_document_paths(document: &mut toml::Value, profile: &Profil
             else {
                 continue;
             };
-            target_document.insert("source".into(), toml::Value::String(target.source.clone()));
-            target_document.insert(
-                "destination".into(),
-                toml::Value::String(target.destination.clone()),
-            );
-            if let Some(mappings) = target_document
-                .get_mut("mappings")
-                .and_then(toml::Value::as_array_mut)
+            if let Some(source) = &target.source {
+                target_document.insert("source".into(), toml::Value::String(source.clone()));
+            }
+            if let Some(destination) = &target.destination {
+                target_document.insert(
+                    "destination".into(),
+                    toml::Value::String(destination.clone()),
+                );
+            }
+            if let Some(mappings) = target.mappings.as_ref()
+                && let Some(mappings_document) = target_document
+                    .get_mut("mappings")
+                    .and_then(toml::Value::as_array_mut)
             {
-                for (index, mapping) in target.mappings.iter().enumerate() {
-                    if let Some(mapping_document) =
-                        mappings.get_mut(index).and_then(toml::Value::as_table_mut)
+                for (index, mapping) in mappings.iter().enumerate() {
+                    if let Some(mapping_document) = mappings_document
+                        .get_mut(index)
+                        .and_then(toml::Value::as_table_mut)
                     {
                         mapping_document
                             .insert("source".into(), toml::Value::String(mapping.source.clone()));
@@ -486,6 +669,20 @@ fn normalize_profile_document_paths(document: &mut toml::Value, profile: &Profil
                         );
                     }
                 }
+            }
+        }
+    }
+    if let Some(servers) = document
+        .get_mut("mcp_servers")
+        .and_then(toml::Value::as_table_mut)
+    {
+        for (server_name, server) in &profile.mcp_servers {
+            if let Some(command) = &server.command
+                && let Some(server_document) = servers
+                    .get_mut(server_name)
+                    .and_then(toml::Value::as_table_mut)
+            {
+                server_document.insert("command".into(), toml::Value::String(command.clone()));
             }
         }
     }
@@ -584,11 +781,23 @@ fn profile_conflict_values(document: &toml::Value) -> BTreeMap<String, toml::Val
                     toml::Value::Boolean(true),
                 );
                 if let Some(targets) = value.get("targets").and_then(toml::Value::as_table) {
-                    for target in targets.keys() {
+                    for (target, target_value) in targets {
                         values.insert(
                             format!("agents.{agent}.targets.{target}.__entity__"),
                             toml::Value::Boolean(true),
                         );
+                        if target_value
+                            .get("clear_pattern")
+                            .and_then(toml::Value::as_bool)
+                            == Some(true)
+                        {
+                            values
+                                .remove(&format!("agents.{agent}.targets.{target}.clear_pattern"));
+                            values.insert(
+                                format!("agents.{agent}.targets.{target}.pattern"),
+                                toml::Value::Boolean(false),
+                            );
+                        }
                     }
                 }
             }
@@ -677,20 +886,24 @@ fn validate_profile_replacement_conflicts(
 
 /// Merge a profile into a base config.
 fn merge_profile(
-    base: &Config,
+    current: &Config,
+    security_baseline: &Config,
     profile: &Profile,
     profile_name: &str,
     _warnings: &mut Vec<String>,
+    base_source_root: &Path,
+    project_root: &Path,
 ) -> Result<Config> {
-    let mut result = base.clone();
+    let mut result = current.clone();
     validate_profile_tombstones(profile, profile_name)?;
 
     // Merge agents
     if profile.replace_agents {
         for (agent_name, profile_agent) in &profile.agents {
-            if base
+            if current
                 .agents
                 .get(agent_name)
+                .or_else(|| security_baseline.agents.get(agent_name))
                 .is_some_and(|agent| !agent.enabled)
                 && profile_agent.enabled == Some(true)
             {
@@ -703,22 +916,36 @@ fn merge_profile(
             .agents
             .iter()
             .map(|(agent_name, profile_agent)| {
-                (
+                Ok((
                     agent_name.clone(),
                     materialize_profile_agent(
                         profile_agent,
-                        base.agents.get(agent_name).map(|agent| agent.enabled),
-                    ),
-                )
+                        current
+                            .agents
+                            .get(agent_name)
+                            .or_else(|| security_baseline.agents.get(agent_name))
+                            .map(|agent| agent.enabled),
+                        profile_name,
+                        agent_name,
+                        base_source_root,
+                        project_root,
+                    )?,
+                ))
             })
-            .collect();
+            .collect::<Result<_>>()?;
     } else if !profile.agents.is_empty() {
         for (agent_name, profile_agent) in &profile.agents {
             match result.agents.get_mut(agent_name) {
                 Some(base_agent) => {
                     // Field-level override for existing agent
                     if let Some(enabled) = profile_agent.enabled {
-                        if !base_agent.enabled && enabled {
+                        if (!base_agent.enabled
+                            || security_baseline
+                                .agents
+                                .get(agent_name)
+                                .is_some_and(|agent| !agent.enabled))
+                            && enabled
+                        {
                             anyhow::bail!(
                                 "profile '{profile_name}' cannot enable previously disabled agent '{agent_name}'"
                             );
@@ -730,16 +957,40 @@ fn merge_profile(
                     }
                     // Merge targets additively
                     for (target_name, profile_target) in &profile_agent.targets {
-                        base_agent
-                            .targets
-                            .insert(target_name.clone(), profile_target.clone());
+                        let inherited = base_agent.targets.get(target_name).cloned();
+                        let target = merge_profile_target(
+                            inherited.as_ref(),
+                            profile_target,
+                            profile_name,
+                            agent_name,
+                            target_name,
+                            base_source_root,
+                            project_root,
+                        )?;
+                        base_agent.targets.insert(target_name.clone(), target);
                     }
                 }
                 None => {
                     // New agent added by profile
+                    let inherited_enabled = security_baseline
+                        .agents
+                        .get(agent_name)
+                        .map(|agent| agent.enabled);
+                    if inherited_enabled == Some(false) && profile_agent.enabled == Some(true) {
+                        anyhow::bail!(
+                            "profile '{profile_name}' cannot enable previously disabled agent '{agent_name}'"
+                        );
+                    }
                     result.agents.insert(
                         agent_name.clone(),
-                        materialize_profile_agent(profile_agent, None),
+                        materialize_profile_agent(
+                            profile_agent,
+                            inherited_enabled,
+                            profile_name,
+                            agent_name,
+                            base_source_root,
+                            project_root,
+                        )?,
                     );
                 }
             }
@@ -748,7 +999,7 @@ fn merge_profile(
 
     // Merge MCP global config
     if let Some(ref mcp) = profile.mcp {
-        if !result.mcp.enabled && mcp.enabled == Some(true) {
+        if (!current.mcp.enabled || !security_baseline.mcp.enabled) && mcp.enabled == Some(true) {
             anyhow::bail!("profile '{profile_name}' cannot enable MCP disabled by the base config");
         }
         if let Some(enabled) = mcp.enabled {
@@ -765,17 +1016,28 @@ fn merge_profile(
             .mcp_servers
             .iter()
             .map(|(server_name, server_config)| {
-                let base_server = base.mcp_servers.get(server_name);
-                let server_config =
-                    merge_profile_server(profile_name, server_name, base_server, server_config)?;
+                let base_server = security_baseline.mcp_servers.get(server_name);
+                let server_config = merge_profile_server(
+                    profile_name,
+                    server_name,
+                    current.mcp_servers.get(server_name),
+                    base_server,
+                    server_config,
+                )?;
                 Ok((server_name.clone(), server_config))
             })
             .collect::<Result<_>>()?;
     } else if !profile.mcp_servers.is_empty() {
         for (server_name, server_config) in &profile.mcp_servers {
-            let base_server = result.mcp_servers.get(server_name);
-            let server_config =
-                merge_profile_server(profile_name, server_name, base_server, server_config)?;
+            let current_server = result.mcp_servers.get(server_name);
+            let baseline_server = security_baseline.mcp_servers.get(server_name);
+            let server_config = merge_profile_server(
+                profile_name,
+                server_name,
+                current_server,
+                baseline_server,
+                server_config,
+            )?;
             result
                 .mcp_servers
                 .insert(server_name.clone(), server_config);
@@ -830,11 +1092,136 @@ fn merge_profile(
 fn materialize_profile_agent(
     profile_agent: &ProfileAgentConfig,
     inherited_enabled: Option<bool>,
-) -> AgentConfig {
-    AgentConfig {
+    profile_name: &str,
+    agent_name: &str,
+    base_source_root: &Path,
+    project_root: &Path,
+) -> Result<AgentConfig> {
+    let mut targets = BTreeMap::new();
+    for (target_name, target) in &profile_agent.targets {
+        targets.insert(
+            target_name.clone(),
+            merge_profile_target(
+                None,
+                target,
+                profile_name,
+                agent_name,
+                target_name,
+                base_source_root,
+                project_root,
+            )?,
+        );
+    }
+    Ok(AgentConfig {
         enabled: profile_agent.enabled.or(inherited_enabled).unwrap_or(true),
         description: profile_agent.description.clone().unwrap_or_default(),
-        targets: profile_agent.targets.clone(),
+        targets,
+    })
+}
+
+fn merge_profile_target(
+    current: Option<&TargetConfig>,
+    overlay: &ProfileTargetConfig,
+    profile_name: &str,
+    agent_name: &str,
+    target_name: &str,
+    base_source_root: &Path,
+    project_root: &Path,
+) -> Result<TargetConfig> {
+    anyhow::ensure!(
+        !(overlay.clear_pattern && overlay.pattern.is_some()),
+        "profile '{profile_name}' both sets and clears pattern for target '{target_name}' of agent '{agent_name}'"
+    );
+    let mut target = match current {
+        Some(current) => current.clone(),
+        None => TargetConfig {
+            source: overlay.source.clone().with_context(|| {
+                format!("profile '{profile_name}' target '{target_name}' is missing source")
+            })?,
+            destination: overlay.destination.clone().with_context(|| {
+                format!("profile '{profile_name}' target '{target_name}' is missing destination")
+            })?,
+            sync_type: overlay.sync_type.ok_or_else(|| {
+                anyhow::anyhow!("profile '{profile_name}' target '{target_name}' is missing type")
+            })?,
+            pattern: None,
+            exclude: Vec::new(),
+            mappings: Vec::new(),
+        },
+    };
+    let previous_sync_type = target.sync_type;
+    let previous_source = target.source.clone();
+    let effective_sync_type = overlay.sync_type.unwrap_or(previous_sync_type);
+    let resolved_source = if let Some(source) = &overlay.source {
+        Some(absolute_lexical_path(Path::new(source))?)
+    } else if effective_sync_type != previous_sync_type {
+        let previous_root = if previous_sync_type == SyncType::NestedGlob {
+            project_root
+        } else {
+            base_source_root
+        };
+        Some(absolute_lexical_path(&previous_root.join(previous_source))?)
+    } else {
+        None
+    };
+    if let Some(destination) = &overlay.destination {
+        target.destination = destination.clone();
+    }
+    target.sync_type = effective_sync_type;
+    if let Some(source) = resolved_source {
+        let next_root = if effective_sync_type == SyncType::NestedGlob {
+            project_root
+        } else {
+            base_source_root
+        };
+        target.source = relative_path_from(&source, next_root)?;
+    }
+    if overlay.clear_pattern {
+        target.pattern = None;
+    } else if let Some(pattern) = &overlay.pattern {
+        target.pattern = Some(pattern.clone());
+    }
+    if let Some(exclude) = &overlay.exclude {
+        target.exclude = exclude.clone();
+    }
+    if let Some(mappings) = &overlay.mappings {
+        target.mappings = mappings.clone();
+        for mapping in &mut target.mappings {
+            mapping.source = relative_path_from(Path::new(&mapping.source), base_source_root)?;
+        }
+    }
+    Ok(target)
+}
+
+fn relative_path_from(path: &Path, base: &Path) -> Result<String> {
+    let path = absolute_lexical_path(path)?;
+    let base = absolute_lexical_path(base)?;
+    let path_components = path.components().collect::<Vec<_>>();
+    let base_components = base.components().collect::<Vec<_>>();
+    let common = path_components
+        .iter()
+        .zip(&base_components)
+        .take_while(|(left, right)| left == right)
+        .count();
+    let mut relative = PathBuf::new();
+    for component in &base_components[common..] {
+        anyhow::ensure!(
+            matches!(component, std::path::Component::Normal(_)),
+            "Profile source and base root are on different filesystems"
+        );
+        relative.push("..");
+    }
+    for component in &path_components[common..] {
+        anyhow::ensure!(
+            matches!(component, std::path::Component::Normal(_)),
+            "Profile source and base root are on different filesystems"
+        );
+        relative.push(component.as_os_str());
+    }
+    if relative.as_os_str().is_empty() {
+        Ok(".".into())
+    } else {
+        Ok(relative.to_string_lossy().into_owned())
     }
 }
 
@@ -888,51 +1275,85 @@ fn resolve_profile_paths(
 ) -> Result<()> {
     let profile_dir = profile_path
         .parent()
-        .context("profile path has no parent directory")?;
+        .context("profile path has no parent directory")?
+        .canonicalize()
+        .context("profile directory could not be resolved")?;
     for (agent_name, agent) in &mut profile.agents {
         for (target_name, target) in &mut agent.targets {
-            target.source = resolve_profile_source(
-                &target.source,
-                profile_dir,
-                project_root,
-                &format!("agents.{agent_name}.targets.{target_name}.source"),
-            )?;
-            target.destination = resolve_profile_destination(
-                &target.destination,
-                profile_dir,
-                project_root,
-                &format!("agents.{agent_name}.targets.{target_name}.destination"),
-            )?;
-            for (index, mapping) in target.mappings.iter_mut().enumerate() {
+            if let Some(source) = &mut target.source {
+                *source = resolve_profile_source(
+                    source,
+                    &profile_dir,
+                    project_root,
+                    &format!("agents.{agent_name}.targets.{target_name}.source"),
+                )?;
+            }
+            if let Some(destination) = &mut target.destination {
+                *destination = resolve_profile_destination(
+                    destination,
+                    &profile_dir,
+                    project_root,
+                    &format!("agents.{agent_name}.targets.{target_name}.destination"),
+                )?;
+            }
+            for (index, mapping) in target.mappings.iter_mut().flatten().enumerate() {
                 mapping.source = resolve_profile_source(
                     &mapping.source,
-                    profile_dir,
+                    &profile_dir,
                     project_root,
                     &format!("agents.{agent_name}.targets.{target_name}.mappings[{index}].source"),
                 )?;
                 mapping.destination = resolve_profile_destination(
                     &mapping.destination,
-                    profile_dir,
+                    &profile_dir,
                     project_root,
                     &format!(
                         "agents.{agent_name}.targets.{target_name}.mappings[{index}].destination"
                     ),
+                )?;
+                let filename = crate::config::resolve_module_map_filename(mapping, agent_name);
+                validate_profile_filename(
+                    &filename,
+                    &format!(
+                        "agents.{agent_name}.targets.{target_name}.mappings[{index}].filename_override"
+                    ),
+                )?;
+                let destination_dir =
+                    absolute_lexical_path(&project_root.join(&mapping.destination))?;
+                let output_path = destination_dir.join(filename);
+                ensure_existing_path_is_within_project(
+                    &output_path,
+                    &absolute_lexical_path(project_root)?,
                 )?;
             }
         }
     }
     for (server_name, server) in &mut profile.mcp_servers {
         if let Some(command) = &mut server.command
-            && (command.contains('/') || command.contains('\\') || Path::new(command).is_absolute())
+            && (command.contains('/') || command.contains('\\') || command.contains(':'))
         {
-            *command = resolve_profile_source(
+            *command = resolve_profile_destination(
                 command,
-                profile_dir,
+                &profile_dir,
                 project_root,
                 &format!("mcp_servers.{server_name}.command"),
             )?;
         }
     }
+    Ok(())
+}
+
+fn validate_profile_filename(filename: &str, key: &str) -> Result<()> {
+    anyhow::ensure!(
+        !filename.is_empty()
+            && filename != "."
+            && filename != ".."
+            && !filename.contains('/')
+            && !filename.contains('\\')
+            && !filename.contains(':')
+            && !filename.contains('\0'),
+        "Profile path {key} must be a single filename"
+    );
     Ok(())
 }
 
@@ -966,13 +1387,8 @@ fn resolve_profile_path(
     project_root: &Path,
     key: &str,
 ) -> Result<PathBuf> {
-    let relative = Path::new(value);
-    anyhow::ensure!(
-        !relative.is_absolute() && !value.contains('\0'),
-        "Profile path {key} must be a relative path"
-    );
     let root = absolute_lexical_path(project_root)?;
-    let candidate = absolute_lexical_path(&profile_dir.join(relative))?;
+    let candidate = normalize_profile_relative_path(value, key, profile_dir, &root)?;
     anyhow::ensure!(
         candidate.starts_with(&root),
         "Profile path {key} escapes the project root"
@@ -980,6 +1396,40 @@ fn resolve_profile_path(
     ensure_existing_path_is_within_project(&candidate, &root)
         .with_context(|| format!("Invalid profile path {key}"))?;
     Ok(candidate)
+}
+
+fn normalize_profile_relative_path(
+    value: &str,
+    key: &str,
+    profile_dir: &Path,
+    project_root: &Path,
+) -> Result<PathBuf> {
+    anyhow::ensure!(
+        !value.starts_with('/')
+            && !value.starts_with('\\')
+            && !value.contains(':')
+            && !value.contains('\0'),
+        "Profile path {key} must be a relative path"
+    );
+    let mut normalized = absolute_lexical_path(profile_dir)?;
+    anyhow::ensure!(
+        normalized.starts_with(project_root),
+        "Profile directory escapes the project root"
+    );
+    for component in value.replace('\\', "/").split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                anyhow::ensure!(
+                    normalized != project_root,
+                    "Profile path {key} escapes the project root"
+                );
+                normalized.pop();
+            }
+            component => normalized.push(component),
+        }
+    }
+    Ok(normalized)
 }
 
 fn absolute_lexical_path(path: &Path) -> Result<PathBuf> {
@@ -1040,11 +1490,13 @@ fn ensure_existing_path_is_within_project(candidate: &Path, root: &Path) -> Resu
 fn record_profile_origins(profile: &Profile, name: &str, origins: &mut BTreeMap<String, String>) {
     for (agent_name, agent) in &profile.agents {
         origins.insert(format!("agents.{agent_name}"), name.to_string());
-        for target_name in agent.targets.keys() {
-            origins.insert(
-                format!("agents.{agent_name}.targets.{target_name}"),
-                name.to_string(),
-            );
+        for (target_name, target) in &agent.targets {
+            if target.has_overrides() {
+                origins.insert(
+                    format!("agents.{agent_name}.targets.{target_name}"),
+                    name.to_string(),
+                );
+            }
         }
     }
     for server_name in profile.mcp_servers.keys() {
@@ -1061,18 +1513,22 @@ fn record_profile_origins(profile: &Profile, name: &str, origins: &mut BTreeMap<
 fn merge_profile_server(
     profile_name: &str,
     server_name: &str,
-    base: Option<&McpServerConfig>,
+    current: Option<&McpServerConfig>,
+    security_baseline: Option<&McpServerConfig>,
     overlay: &ProfileMcpServerConfig,
 ) -> Result<McpServerConfig> {
-    let mut result = base.cloned().unwrap_or_else(|| McpServerConfig {
-        command: None,
-        args: Vec::new(),
-        env: BTreeMap::new(),
-        url: None,
-        headers: BTreeMap::new(),
-        transport_type: None,
-        disabled: false,
-    });
+    let mut result = current
+        .or(security_baseline)
+        .cloned()
+        .unwrap_or_else(|| McpServerConfig {
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url: None,
+            headers: BTreeMap::new(),
+            transport_type: None,
+            disabled: false,
+        });
     if let Some(command) = &overlay.command {
         result.command = Some(command.clone());
     }
@@ -1091,21 +1547,27 @@ fn merge_profile_server(
     if let Some(transport_type) = &overlay.transport_type {
         result.transport_type = Some(transport_type.clone());
     }
-    if base.is_some_and(|server| server.disabled) && overlay.disabled == Some(false) {
+    let previously_disabled = current
+        .into_iter()
+        .chain(security_baseline)
+        .any(|server| server.disabled);
+    if previously_disabled && overlay.disabled == Some(false) {
         anyhow::bail!(
             "profile '{profile_name}' cannot enable previously disabled MCP server '{server_name}'"
         );
     }
     if let Some(disabled) = overlay.disabled {
         result.disabled = disabled;
+    } else if previously_disabled {
+        result.disabled = true;
     }
 
-    if let Some(base) = base {
+    for protected in current.into_iter().chain(security_baseline) {
         preserve_referenced_map_values(
             profile_name,
             server_name,
             "env",
-            &base.env,
+            &protected.env,
             &mut result.env,
             crate::secrets::contains_environment_reference,
         )?;
@@ -1113,11 +1575,11 @@ fn merge_profile_server(
             profile_name,
             server_name,
             "headers",
-            &base.headers,
+            &protected.headers,
             &mut result.headers,
             crate::secrets::contains_environment_reference,
         )?;
-        if base
+        if protected
             .command
             .as_deref()
             .is_some_and(crate::secrets::contains_environment_reference)
@@ -1126,11 +1588,11 @@ fn merge_profile_server(
                 profile_name,
                 server_name,
                 "command",
-                &base.command,
+                &protected.command,
                 &mut result.command,
             )?;
         }
-        if base
+        if protected
             .url
             .as_deref()
             .is_some_and(crate::secrets::contains_environment_reference)
@@ -1139,15 +1601,15 @@ fn merge_profile_server(
                 profile_name,
                 server_name,
                 "url",
-                &base.url,
+                &protected.url,
                 &mut result.url,
             )?;
         }
-        if base
+        if protected
             .args
             .iter()
             .any(|arg| crate::secrets::contains_environment_reference(arg))
-            && result.args != base.args
+            && result.args != protected.args
         {
             anyhow::bail!(
                 "profile '{profile_name}' cannot replace a base secret reference in MCP server '{server_name}' (args); preserve the base reference"
@@ -1362,6 +1824,8 @@ type = "symlink"
 source = "base.md"
 destination = "instructions.md"
 type = "symlink"
+pattern = "**/*.md"
+exclude = ["private/**"]
 "#,
                 ),
                 (
@@ -1370,9 +1834,7 @@ type = "symlink"
 extends = "base"
 
 [agents.test.targets.instructions]
-source = "child.md"
-destination = "instructions.md"
-type = "symlink"
+destination = "child.md"
 "#,
                 ),
             ],
@@ -1383,7 +1845,19 @@ type = "symlink"
         assert_eq!(result.applied_profiles, vec!["base", "child"]);
         assert_eq!(
             result.config.agents["test"].targets["instructions"].source,
-            profiles_dir.join("child.md").to_string_lossy()
+            "profiles/base.md"
+        );
+        assert_eq!(
+            result.config.agents["test"].targets["instructions"].destination,
+            "profiles/child.md"
+        );
+        assert_eq!(
+            result.config.agents["test"].targets["instructions"].pattern,
+            Some("**/*.md".into())
+        );
+        assert_eq!(
+            result.config.agents["test"].targets["instructions"].exclude,
+            vec!["private/**"]
         );
         assert_eq!(result.origins["agents.test.targets.instructions"], "child");
     }
@@ -1578,6 +2052,94 @@ command = "updated-command"
     }
 
     #[test]
+    fn child_profile_cannot_reenable_base_disabled_agent_after_tombstone() {
+        let temp_dir = TempDir::new().unwrap();
+        create_test_profiles(
+            &temp_dir,
+            &[
+                ("remove-agent", "remove_agents = [\"test\"]\n"),
+                (
+                    "readd-agent",
+                    "extends = \"remove-agent\"\n\n[agents.test]\ndescription = \"Re-added\"\n",
+                ),
+            ],
+        );
+        let mut base = base_config();
+        base.agents.get_mut("test").unwrap().enabled = false;
+        let profiles_dir = temp_dir.path().join(PROFILES_DIR);
+
+        let result = apply_profile(&base, &profiles_dir, "readd-agent").unwrap();
+        assert!(!result.config.agents["test"].enabled);
+    }
+
+    #[test]
+    fn child_profile_cannot_reenable_base_disabled_mcp_after_tombstone() {
+        let temp_dir = TempDir::new().unwrap();
+        create_test_profiles(
+            &temp_dir,
+            &[
+                ("remove-server", "remove_mcp_servers = [\"legacy\"]\n"),
+                (
+                    "readd-server",
+                    "extends = \"remove-server\"\n\n[mcp_servers.legacy]\ncommand = \"new-command\"\n",
+                ),
+            ],
+        );
+        let mut base = base_config();
+        base.mcp_servers.insert(
+            "legacy".into(),
+            McpServerConfig {
+                command: Some("legacy-command".into()),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                url: None,
+                headers: BTreeMap::new(),
+                transport_type: None,
+                disabled: true,
+            },
+        );
+        let profiles_dir = temp_dir.path().join(PROFILES_DIR);
+
+        let result = apply_profile(&base, &profiles_dir, "readd-server").unwrap();
+        assert!(result.config.mcp_servers["legacy"].disabled);
+    }
+
+    #[test]
+    fn child_profile_cannot_replace_base_secret_reference_after_tombstone() {
+        let temp_dir = TempDir::new().unwrap();
+        create_test_profiles(
+            &temp_dir,
+            &[
+                ("remove-server", "remove_mcp_servers = [\"legacy\"]\n"),
+                (
+                    "replace-reference",
+                    "extends = \"remove-server\"\n\n[mcp_servers.legacy.env]\nTOKEN = \"${CHILD_SECRET_CANARY}\"\n",
+                ),
+            ],
+        );
+        let mut base = base_config();
+        base.mcp_servers.insert(
+            "legacy".into(),
+            McpServerConfig {
+                command: Some("legacy-command".into()),
+                args: Vec::new(),
+                env: BTreeMap::from([("TOKEN".into(), "${BASE_SECRET_CANARY}".into())]),
+                url: None,
+                headers: BTreeMap::new(),
+                transport_type: None,
+                disabled: false,
+            },
+        );
+        let profiles_dir = temp_dir.path().join(PROFILES_DIR);
+
+        let error = apply_profile(&base, &profiles_dir, "replace-reference").unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("base secret reference"));
+        assert!(!message.contains("BASE_SECRET_CANARY"));
+        assert!(!message.contains("CHILD_SECRET_CANARY"));
+    }
+
+    #[test]
     fn profile_paths_reject_project_escape() {
         let temp_dir = TempDir::new().unwrap();
         create_test_profiles(
@@ -1617,10 +2179,9 @@ type = "symlink"
         let profiles_dir = temp_dir.path().join(PROFILES_DIR);
 
         let local = apply_profile(&base_config(), &profiles_dir, "local-command").unwrap();
-        let expected_command = absolute_lexical_path(&profiles_dir.join("bin/server")).unwrap();
         assert_eq!(
             local.config.mcp_servers["fixture"].command.as_deref(),
-            Some(expected_command.to_string_lossy().as_ref())
+            Some("profiles/bin/server")
         );
         let escape = apply_profile(&base_config(), &profiles_dir, "escape-command").unwrap_err();
         assert!(escape.to_string().contains("escapes the project root"));
@@ -1698,6 +2259,45 @@ type = "symlink"
                 .to_string()
                 .contains("supported version is 1")
         );
+    }
+
+    #[test]
+    fn profile_mcp_server_debug_redacts_credentials_and_references() {
+        let profile_server = ProfileMcpServerConfig {
+            command: Some("--mode=read-${PROFILE_DEBUG_COMMAND_CANARY}".into()),
+            args: Some(vec![
+                "--token".into(),
+                "PROFILE_DEBUG_ARGS_CANARY".into(),
+                "--mode=read-${PROFILE_DEBUG_EMBEDDED_ARGS_CANARY}".into(),
+            ]),
+            env: Some(BTreeMap::from([(
+                "TOKEN".into(),
+                "PROFILE_DEBUG_ENV_CANARY".into(),
+            )])),
+            url: Some(
+                "https://user:PROFILE_DEBUG_URL_CANARY@example.invalid/mcp?mode=read-${PROFILE_DEBUG_QUERY_CANARY}"
+                    .into(),
+            ),
+            headers: Some(BTreeMap::from([(
+                "Authorization".into(),
+                "Bearer PROFILE_DEBUG_HEADER_CANARY".into(),
+            )])),
+            transport_type: None,
+            disabled: None,
+        };
+
+        let debug = format!("{profile_server:?}");
+        for canary in [
+            "PROFILE_DEBUG_COMMAND_CANARY",
+            "PROFILE_DEBUG_ARGS_CANARY",
+            "PROFILE_DEBUG_EMBEDDED_ARGS_CANARY",
+            "PROFILE_DEBUG_ENV_CANARY",
+            "PROFILE_DEBUG_URL_CANARY",
+            "PROFILE_DEBUG_QUERY_CANARY",
+            "PROFILE_DEBUG_HEADER_CANARY",
+        ] {
+            assert!(!debug.contains(canary), "{canary} leaked in {debug}");
+        }
     }
 
     #[test]
@@ -1791,6 +2391,98 @@ description = "Overridden agent"
         let agent = result.config.agents.get("test").unwrap();
         assert!(!agent.enabled);
         assert_eq!(agent.description, "Overridden agent");
+    }
+
+    #[test]
+    fn partial_target_override_preserves_omitted_base_fields() {
+        let temp_dir = TempDir::new().unwrap();
+        create_test_profiles(
+            &temp_dir,
+            &[(
+                "destination-override",
+                "[agents.test.targets.instructions]\ndestination = \"overridden.md\"\n",
+            )],
+        );
+        let mut base = base_config();
+        let target = base
+            .agents
+            .get_mut("test")
+            .unwrap()
+            .targets
+            .get_mut("instructions")
+            .unwrap();
+        target.pattern = Some("**/*.md".into());
+        target.exclude = vec!["private/**".into()];
+        target.mappings = vec![ModuleMapping {
+            source: "module.md".into(),
+            destination: "modules/api".into(),
+            filename_override: Some("API.md".into()),
+        }];
+        let original = target.clone();
+        let profiles_dir = temp_dir.path().join(PROFILES_DIR);
+
+        let result = apply_profile(&base, &profiles_dir, "destination-override").unwrap();
+        let target = &result.config.agents["test"].targets["instructions"];
+        assert_eq!(target.source, original.source);
+        assert_eq!(target.destination, "profiles/overridden.md");
+        assert_eq!(target.sync_type, original.sync_type);
+        assert_eq!(target.pattern, original.pattern);
+        assert_eq!(target.exclude, original.exclude);
+        assert_eq!(target.mappings.len(), original.mappings.len());
+        assert_eq!(target.mappings[0].source, original.mappings[0].source);
+        assert_eq!(
+            target.mappings[0].destination,
+            original.mappings[0].destination
+        );
+        assert_eq!(
+            target.mappings[0].filename_override,
+            original.mappings[0].filename_override
+        );
+    }
+
+    #[test]
+    fn clear_pattern_is_explicit_and_conflicts_with_another_profile_pattern() {
+        let temp_dir = TempDir::new().unwrap();
+        create_test_profiles(
+            &temp_dir,
+            &[
+                (
+                    "clear-pattern",
+                    "[agents.test.targets.instructions]\nclear_pattern = true\n",
+                ),
+                (
+                    "set-pattern",
+                    "[agents.test.targets.instructions]\npattern = \"**/*.md\"\n",
+                ),
+            ],
+        );
+        let mut base = base_config();
+        base.agents
+            .get_mut("test")
+            .unwrap()
+            .targets
+            .get_mut("instructions")
+            .unwrap()
+            .pattern = Some("base/**/*.md".into());
+        let profiles_dir = temp_dir.path().join(PROFILES_DIR);
+
+        let cleared = apply_profile(&base, &profiles_dir, "clear-pattern").unwrap();
+        assert_eq!(
+            cleared.config.agents["test"].targets["instructions"].pattern,
+            None
+        );
+        let error = apply_profiles(
+            &base,
+            &profiles_dir,
+            &["clear-pattern".into(), "set-pattern".into()],
+            temp_dir.path(),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("agents.test.targets.instructions.pattern")
+        );
     }
 
     #[test]
@@ -1963,6 +2655,7 @@ command = "fixture-mcp"
                 "test-profile",
                 "fixture",
                 Some(&base),
+                Some(&base),
                 &ProfileMcpServerConfig::default(),
             )
             .unwrap();
@@ -1993,9 +2686,14 @@ command = "fixture-mcp"
                 },
                 _ => unreachable!(),
             };
-            let error =
-                merge_profile_server("test-profile", "fixture", Some(&base), &replacement_overlay)
-                    .unwrap_err();
+            let error = merge_profile_server(
+                "test-profile",
+                "fixture",
+                Some(&base),
+                Some(&base),
+                &replacement_overlay,
+            )
+            .unwrap_err();
             assert!(error.to_string().contains(field));
             for canary in [
                 "PROFILE_BASE_COMMAND_REFERENCE",

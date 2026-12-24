@@ -17,7 +17,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
-pub const INSPECT_SCHEMA_VERSION: u32 = 2;
+pub const INSPECT_SCHEMA_VERSION: u32 = 3;
 pub const INSPECT_SCOPE: &str = "agentsync-managed";
 pub const SCOPE_NOTICE: &str = "This report describes only AgentSync-managed configuration. It is not a claim about full native runtime-effective settings; global, user, organization, and session overlays outside AgentSync's control are unknown.";
 
@@ -90,6 +90,8 @@ pub struct ManagedItem {
     pub source: String,
     pub destination: String,
     pub origin: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     pub owner: String,
     /// `unknown` means the provider-native semantics are not asserted here.
     pub provider_support: String,
@@ -102,6 +104,8 @@ pub struct ManagedItem {
 pub struct McpServerReport {
     pub name: String,
     pub origin: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     pub owner: Option<String>,
     pub disabled: bool,
     pub included: bool,
@@ -114,6 +118,12 @@ pub struct McpServerReport {
     pub environment: BTreeMap<String, String>,
     /// Deterministic entry labels and value classifications only; names and values are omitted.
     pub headers: BTreeMap<String, String>,
+}
+
+struct McpServerProvenance {
+    origin: &'static str,
+    profile: Option<String>,
+    owner: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -491,10 +501,11 @@ fn resolve_target(
         sync_mode: sync_type_label(target.sync_type).into(),
         source: portable_source,
         destination: portable_destination,
-        origin: profile_origins
+        origin: "config".into(),
+        profile: profile_origins
             .get(&format!("agents.{agent_name}.targets.{target_name}"))
-            .map(|profile| format!("profile:{profile}"))
-            .unwrap_or_else(|| "config".into()),
+            .or_else(|| profile_origins.get(&format!("agents.{agent_name}")))
+            .cloned(),
         owner: "agentsync".into(),
         provider_support: "unknown".into(),
         state,
@@ -612,12 +623,22 @@ fn resolve_mcp(
                 }
                 _ => false,
             };
-            let origin = profile_origins
+            let profile = profile_origins
                 .get(&format!("mcp_servers.{name}"))
-                .map(|profile| format!("profile:{profile}"))
-                .unwrap_or_else(|| "config".into());
-            let mut server_report =
-                mcp_server_report(name, server, &origin, None, existing_equal, root, &dest);
+                .or_else(|| profile_origins.get("mcp"))
+                .cloned();
+            let mut server_report = mcp_server_report(
+                name,
+                server,
+                McpServerProvenance {
+                    origin: "config",
+                    profile,
+                    owner: None,
+                },
+                existing_equal,
+                root,
+                &dest,
+            );
             server_report.state = if server.disabled {
                 ItemState::Configured
             } else if existing_equal {
@@ -763,8 +784,11 @@ fn append_plugin_mcp_servers(
                 let mut server_report = mcp_server_report(
                     &item.name,
                     &item.server,
-                    "plugin",
-                    Some(plugin_owner(&item.name)),
+                    McpServerProvenance {
+                        origin: "plugin",
+                        profile: None,
+                        owner: Some(plugin_owner(&item.name)),
+                    },
                     existing_equal,
                     root,
                     dest,
@@ -824,16 +848,16 @@ fn normalized_mcp_value(value: &serde_json::Value) -> serde_json::Value {
 fn mcp_server_report(
     name: &str,
     server: &McpServerConfig,
-    origin: &str,
-    owner: Option<String>,
+    provenance: McpServerProvenance,
     exists: bool,
     root: &Path,
     destination: &str,
 ) -> McpServerReport {
     let mut report = McpServerReport {
         name: name.into(),
-        origin: origin.into(),
-        owner,
+        origin: provenance.origin.into(),
+        profile: provenance.profile,
+        owner: provenance.owner,
         disabled: server.disabled,
         included: !server.disabled,
         state: if server.disabled {
