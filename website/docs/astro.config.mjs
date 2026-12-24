@@ -104,6 +104,11 @@ export default defineConfig({
 						},
 						{ label: "Skills", translations: { es: "Skills" }, slug: "guides/skills" },
 						{
+							label: "Profiles",
+							translations: { es: "Perfiles" },
+							slug: "guides/profiles",
+						},
+						{
 							label: "Inspect Configuration",
 							translations: { es: "Inspeccionar configuración" },
 							slug: "guides/inspect",

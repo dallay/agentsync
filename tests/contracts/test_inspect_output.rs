@@ -78,6 +78,281 @@ type = "symlink-contents"
 }
 
 #[test]
+fn inspect_resolves_explicitly_selected_profile_and_reports_origin() {
+    let project = project();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    let mut config = std::fs::read_to_string(&config_path).unwrap();
+    config.push_str("\n[profiles]\nactive = [\"backend\"]\n");
+    std::fs::write(&config_path, config).unwrap();
+
+    let profiles_dir = project.path().join(".agents/profiles");
+    std::fs::create_dir_all(&profiles_dir).unwrap();
+    std::fs::write(
+        profiles_dir.join("backend.toml"),
+        r#"
+schema_version = 1
+
+[agents.opencode.targets.backend]
+source = "../skills/demo/SKILL.md"
+destination = "../../.opencode/backend.md"
+type = "symlink"
+"#,
+    )
+    .unwrap();
+
+    let output = inspect(&project, "opencode", false);
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let items = report["items"].as_array().unwrap();
+    assert!(items.iter().any(|item| item["target"] == "instructions"));
+    let backend = items
+        .iter()
+        .find(|item| item["target"] == "backend")
+        .expect("explicitly selected profile target should be resolved");
+    assert_eq!(backend["origin"], "profile:backend");
+    assert_eq!(backend["source"], ".agents/skills/demo/SKILL.md");
+    assert_eq!(backend["destination"], ".opencode/backend.md");
+}
+
+#[test]
+fn profile_selection_is_shared_by_inspect_apply_status_and_doctor() {
+    let project = project();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    let mut config = std::fs::read_to_string(&config_path).unwrap();
+    config.push_str("\n[profiles]\nactive = [\"backend\"]\n");
+    std::fs::write(&config_path, config).unwrap();
+    let profiles_dir = project.path().join(".agents/profiles");
+    std::fs::create_dir_all(&profiles_dir).unwrap();
+    std::fs::write(
+        profiles_dir.join("backend.toml"),
+        r#"
+schema_version = 1
+
+[agents.opencode.targets.backend]
+source = "../skills/demo/missing.md"
+destination = "../../.opencode/backend.md"
+type = "symlink"
+"#,
+    )
+    .unwrap();
+
+    let inspect_output = inspect(&project, "opencode", false);
+    let inspect_report: Value = serde_json::from_slice(&inspect_output.stdout).unwrap();
+    assert!(
+        inspect_report["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["target"] == "backend" && item["origin"] == "profile:backend")
+    );
+
+    let apply_output = Command::new(binary())
+        .args(["--log-level", "off", "apply", "--path"])
+        .arg(project.path())
+        .args([
+            "--offline",
+            "--no-gitignore",
+            "--agents",
+            "opencode",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&apply_output.stdout).contains("missing.md"),
+        "{}",
+        String::from_utf8_lossy(&apply_output.stdout)
+    );
+    assert!(!project.path().join(".opencode/backend.md").exists());
+
+    let status_output = Command::new(binary())
+        .args(["--log-level", "off", "status", "--project-root"])
+        .arg(project.path())
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&status_output.stdout).contains("backend.md"),
+        "{}",
+        String::from_utf8_lossy(&status_output.stdout)
+    );
+
+    let doctor_output = Command::new(binary())
+        .args(["--log-level", "off", "doctor", "--project-root"])
+        .arg(project.path())
+        .output()
+        .unwrap();
+    let doctor_stdout = String::from_utf8_lossy(&doctor_output.stdout);
+    assert!(doctor_stdout.contains("target backend"), "{doctor_stdout}");
+    assert!(doctor_stdout.contains("missing.md"), "{doctor_stdout}");
+}
+
+#[cfg(unix)]
+#[test]
+fn apply_and_revert_use_the_same_active_profile_resolution() {
+    let project = project();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    let mut config = std::fs::read_to_string(&config_path).unwrap();
+    config.push_str("\n[profiles]\nactive = [\"backend\"]\n");
+    std::fs::write(&config_path, config).unwrap();
+    let profiles_dir = project.path().join(".agents/profiles");
+    std::fs::create_dir_all(&profiles_dir).unwrap();
+    std::fs::write(
+        profiles_dir.join("backend.toml"),
+        r#"
+schema_version = 1
+
+[agents.opencode.targets.backend]
+source = "../skills/demo/SKILL.md"
+destination = "../../.opencode/backend.md"
+type = "symlink"
+"#,
+    )
+    .unwrap();
+
+    let apply = Command::new(binary())
+        .args(["--log-level", "off", "apply", "--path"])
+        .arg(project.path())
+        .args(["--offline", "--no-gitignore", "--agents", "opencode"])
+        .output()
+        .unwrap();
+    assert!(
+        apply.status.success(),
+        "{}",
+        String::from_utf8_lossy(&apply.stderr)
+    );
+    let destination = project.path().join(".opencode/backend.md");
+    assert!(destination.is_symlink());
+
+    let revert = Command::new(binary())
+        .args(["--log-level", "off", "revert", "--path"])
+        .arg(project.path())
+        .args(["--agents", "opencode"])
+        .output()
+        .unwrap();
+    assert!(
+        revert.status.success(),
+        "{}",
+        String::from_utf8_lossy(&revert.stderr)
+    );
+    assert!(!destination.exists());
+    assert!(!destination.is_symlink());
+}
+
+#[test]
+fn profile_use_persists_active_profiles_and_preserves_other_configuration() {
+    let project = project();
+    let profiles_dir = project.path().join(".agents/profiles");
+    std::fs::create_dir_all(&profiles_dir).unwrap();
+    std::fs::write(
+        profiles_dir.join("backend.toml"),
+        "schema_version = 1\ndescription = \"Backend profile\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        profiles_dir.join("frontend.toml"),
+        "schema_version = 1\ndescription = \"Frontend profile\"\n",
+    )
+    .unwrap();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    let before = std::fs::read_to_string(&config_path).unwrap();
+
+    let output = Command::new(binary())
+        .args(["profile", "--project-root"])
+        .arg(project.path())
+        .args(["use", "backend", "frontend"])
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let after = std::fs::read_to_string(&config_path).unwrap();
+    let parsed: toml::Value = toml::from_str(&after).unwrap();
+    let active = parsed["profiles"]["active"].as_array().unwrap();
+    assert_eq!(
+        active
+            .iter()
+            .map(toml::Value::as_str)
+            .collect::<Option<Vec<_>>>(),
+        Some(vec!["backend", "frontend"])
+    );
+    assert_eq!(
+        parsed["mcp_servers"]["fixture"]["env"]["API_TOKEN"].as_str(),
+        Some("CANARY_ENV_SECRET")
+    );
+    assert!(after.contains("CANARY_ARG_SECRET"));
+    assert!(before.contains("CANARY_ENV_SECRET"));
+
+    let cleared = Command::new(binary())
+        .args(["profile", "--project-root"])
+        .arg(project.path())
+        .args(["use", "--clear"])
+        .output()
+        .unwrap();
+    assert!(cleared.status.success());
+    let cleared_config = std::fs::read_to_string(&config_path).unwrap();
+    let parsed_cleared: toml::Value = toml::from_str(&cleared_config).unwrap();
+    assert!(parsed_cleared.get("profiles").is_none());
+    assert!(cleared_config.contains("CANARY_ENV_SECRET"));
+}
+
+#[test]
+fn profile_use_rejects_missing_profile_without_changing_config() {
+    let project = project();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    let before = std::fs::read(&config_path).unwrap();
+
+    let output = Command::new(binary())
+        .args(["profile", "--project-root"])
+        .arg(project.path())
+        .args(["use", "missing-profile"])
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    assert_eq!(before, std::fs::read(&config_path).unwrap());
+}
+
+#[test]
+fn profile_validate_rejects_paths_outside_project_root() {
+    let project = project();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    let before = std::fs::read(&config_path).unwrap();
+    let profiles_dir = project.path().join(".agents/profiles");
+    std::fs::create_dir_all(&profiles_dir).unwrap();
+    std::fs::write(
+        profiles_dir.join("escape.toml"),
+        r#"
+schema_version = 1
+
+[agents.opencode.targets.escape]
+source = "../../../outside.md"
+destination = "../../.opencode/escape.md"
+type = "symlink"
+"#,
+    )
+    .unwrap();
+
+    let output = Command::new(binary())
+        .args(["profile", "--project-root"])
+        .arg(project.path())
+        .args(["validate", "escape"])
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    assert_eq!(before, std::fs::read(&config_path).unwrap());
+}
+
+#[test]
 fn inspect_classifies_custom_agents_separately_from_instructions() {
     let project = project();
     let config_path = project.path().join(".agents/agentsync.toml");

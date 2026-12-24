@@ -1,5 +1,8 @@
 use agentsync::config::Config;
-use agentsync::inspect::{DiagnosticSeverity, ResolvedConfiguration, resolve_configuration};
+use agentsync::inspect::{
+    DiagnosticSeverity, ResolvedConfiguration, resolve_configuration_with_origins,
+};
+use agentsync::profile::resolve_project_config;
 use anyhow::Result;
 use clap::Args;
 use std::path::PathBuf;
@@ -19,8 +22,13 @@ pub struct InspectArgs {
 
 pub fn run_inspect(args: InspectArgs, project_root: PathBuf) -> Result<()> {
     let config_path = Config::find_config(&project_root)?;
-    let config = Config::load(&config_path)?;
-    let report = resolve_configuration(&config, &config_path, &args.agent)?;
+    let resolved = resolve_project_config(&config_path)?;
+    let report = resolve_configuration_with_origins(
+        &resolved.config,
+        &config_path,
+        &args.agent,
+        &resolved.origins,
+    )?;
     if args.json {
         println!("{}", serde_json::to_string(&report)?);
     } else {

@@ -28,6 +28,36 @@ expected_warnings = 0
 expected_rules = []
 
 [[cases]]
+name = "valid-with-version-and-reference"
+manifest = """
+---
+name: valid-with-version-and-reference
+version: 1.2.3
+description: A valid skill with a version and local reference.
+---
+See [the guide](./docs/guide.md).
+"""
+files = [{ path = "docs/guide.md", content = "Guide content.\n" }]
+expected_exit_code = 0
+expected_errors = 0
+expected_warnings = 0
+expected_rules = []
+
+[[cases]]
+name = "café-skill"
+manifest = """
+---
+name: café-skill
+description: A Unicode lowercase skill name accepted by the specification.
+---
+Skill content.
+"""
+expected_exit_code = 0
+expected_errors = 0
+expected_warnings = 0
+expected_rules = []
+
+[[cases]]
 name = "missing-frontmatter"
 manifest = "Skill content without frontmatter.\n"
 expected_exit_code = 1
@@ -268,6 +298,24 @@ expected_exit_code = 1
 expected_errors = 1
 expected_warnings = 0
 expected_rules = ["path-escape"]
+
+[[cases]]
+name = "duplicate-child-skill-ids"
+manifest = """
+---
+name: duplicate-child-skill-ids
+description: A bundle with repeated child skill names.
+---
+Bundle root.
+"""
+files = [
+  { path = "first/SKILL.md", content = "---\nname: shared-child\ndescription: First child.\n---\n" },
+  { path = "second/SKILL.md", content = "---\nname: shared-child\ndescription: Second child.\n---\n" },
+]
+expected_exit_code = 1
+expected_errors = 3
+expected_warnings = 0
+expected_rules = ["required-fields", "required-fields", "duplicate-id"]
 
 [[cases]]
 name = "missing-skill-manifest"

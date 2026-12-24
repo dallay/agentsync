@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
 
@@ -31,6 +33,29 @@ fn binary() -> &'static str {
 fn write_skill(path: &std::path::Path, manifest: &str) {
     std::fs::create_dir_all(path).unwrap();
     std::fs::write(path.join("SKILL.md"), manifest).unwrap();
+}
+
+fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    fn collect(root: &Path, directory: &Path, snapshot: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            let relative = path.strip_prefix(root).unwrap().to_path_buf();
+            let metadata = std::fs::symlink_metadata(&path).unwrap();
+            if metadata.is_dir() {
+                snapshot.insert(relative, None);
+                collect(root, &path, snapshot);
+            } else if metadata.file_type().is_symlink() {
+                let target = std::fs::read_link(&path).unwrap();
+                snapshot.insert(relative, Some(target.to_string_lossy().as_bytes().to_vec()));
+            } else {
+                snapshot.insert(relative, Some(std::fs::read(path).unwrap()));
+            }
+        }
+    }
+
+    let mut snapshot = BTreeMap::new();
+    collect(root, root, &mut snapshot);
+    snapshot
 }
 
 fn assert_skill_test_report_contract(report: &serde_json::Value, context: &str) {
@@ -235,6 +260,77 @@ fn skill_test_json_accepts_skill_id_and_passes_clean_skill() {
 }
 
 #[test]
+fn skill_test_json_accepts_unicode_installed_skill_id() {
+    let project = TempDir::new().unwrap();
+    let skill = project.path().join(".agents/skills/café-skill");
+    write_skill(
+        &skill,
+        "---\nname: café-skill\ndescription: Tests a Unicode installed skill ID.\n---\n",
+    );
+
+    let output = Command::new(binary())
+        .current_dir(project.path())
+        .args(["--log-level", "off", "skill", "--project-root"])
+        .arg(project.path())
+        .args(["test", "café-skill", "--json"])
+        .output()
+        .expect("run agentsync skill test");
+
+    assert!(output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_skill_test_report_contract(&report, "Unicode installed skill ID");
+    assert_eq!(report["findings"], serde_json::json!([]));
+}
+
+#[test]
+fn skill_test_json_is_deterministic_for_the_same_skill_tree() {
+    let project = TempDir::new().unwrap();
+    let skill = project.path().join("deterministic-skill");
+    write_skill(
+        &skill,
+        "---\nname: deterministic-skill\ndescription: Check stable diagnostics.\n---\n[missing](./missing.md)\n",
+    );
+
+    let run = || {
+        Command::new(binary())
+            .args(["skill", "test"])
+            .arg(&skill)
+            .arg("--json")
+            .output()
+            .expect("run agentsync skill test")
+    };
+
+    let first = run();
+    let second = run();
+
+    assert_eq!(first.status.code(), Some(1));
+    assert_eq!(second.status.code(), Some(1));
+    assert_eq!(first.stdout, second.stdout);
+}
+
+#[test]
+fn skill_test_does_not_modify_project_files() {
+    let project = TempDir::new().unwrap();
+    let skill = project.path().join(".agents/skills/read-only-skill");
+    write_skill(
+        &skill,
+        "---\nname: read-only-skill\ndescription: Check that validation is read-only.\n---\n",
+    );
+    let before = snapshot_tree(project.path());
+
+    let output = Command::new(binary())
+        .current_dir(project.path())
+        .args(["--log-level", "off", "skill", "--project-root"])
+        .arg(project.path())
+        .args(["test", "read-only-skill", "--json"])
+        .output()
+        .expect("run agentsync skill test");
+
+    assert!(output.status.success());
+    assert_eq!(before, snapshot_tree(project.path()));
+}
+
+#[test]
 fn skill_test_json_reports_validation_errors_and_uses_exit_code_one() {
     let project = TempDir::new().unwrap();
     let skill = project.path().join("skill-without-frontmatter");
@@ -400,6 +496,47 @@ fn skill_test_json_reports_content_limit_as_incomplete() {
     );
 }
 
+#[test]
+fn skill_test_json_reports_depth_limit_without_scanning_nested_content() {
+    let project = TempDir::new().unwrap();
+    let skill = project.path().join("deep-skill");
+    write_skill(
+        &skill,
+        "---\nname: deep-skill\ndescription: Tests the traversal depth bound.\n---\n",
+    );
+
+    let mut deep_directory = skill.clone();
+    for level in 0..11 {
+        deep_directory.push(format!("level-{level}"));
+    }
+    std::fs::create_dir_all(&deep_directory).unwrap();
+    std::fs::write(
+        deep_directory.join("hidden.md"),
+        "DEPTH_CONTENT_CANARY_MUST_NOT_BE_SCANNED",
+    )
+    .unwrap();
+
+    let output = Command::new(binary())
+        .args(["skill", "test"])
+        .arg(&skill)
+        .arg("--json")
+        .output()
+        .expect("run agentsync skill test");
+
+    assert_eq!(output.status.code(), Some(2));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_skill_test_report_contract(&report, "depth limit");
+    assert!(
+        report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding["rule_id"] == "traversal-depth")
+    );
+    assert!(!stdout.contains("DEPTH_CONTENT_CANARY_MUST_NOT_BE_SCANNED"));
+}
+
 #[cfg(unix)]
 #[test]
 fn skill_test_json_preserves_partial_findings_and_uses_exit_code_two() {
@@ -430,6 +567,89 @@ fn skill_test_json_preserves_partial_findings_and_uses_exit_code_two() {
             .any(|finding| finding["rule_id"] == "traversal-symlink")
     );
     assert_eq!(value["summary"]["error"], 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn skill_test_json_does_not_read_referenced_content_through_external_symlink() {
+    let project = TempDir::new().unwrap();
+    let skill = project.path().join("linked-skill");
+    let outside = project.path().join("outside-skill");
+    write_skill(
+        &skill,
+        "---\nname: linked-skill\ndescription: Tests external symlink handling.\n---\n[private](./linked/private.md)\n",
+    );
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(
+        outside.join("private.md"),
+        "EXTERNAL_SKILL_CONTENT_CANARY_MUST_NOT_BE_READ",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&outside, skill.join("linked")).unwrap();
+
+    let output = Command::new(binary())
+        .args(["skill", "test"])
+        .arg(&skill)
+        .arg("--json")
+        .output()
+        .expect("run agentsync skill test");
+
+    assert_eq!(output.status.code(), Some(2));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_skill_test_report_contract(&report, "external symlink");
+    let findings = report["findings"].as_array().unwrap();
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding["rule_id"] == "path-escape")
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding["rule_id"] == "traversal-symlink")
+    );
+    assert!(!stdout.contains("EXTERNAL_SKILL_CONTENT_CANARY_MUST_NOT_BE_READ"));
+    assert!(!stdout.contains(&outside.display().to_string()));
+}
+
+#[cfg(unix)]
+#[test]
+fn skill_test_json_reports_symlink_before_parent_component() {
+    let project = TempDir::new().unwrap();
+    let skill = project.path().join("parent-resolution-skill");
+    let outside = project.path().join("outside-root");
+    let outside_nested = outside.join("nested");
+    write_skill(
+        &skill,
+        "---\nname: parent-resolution-skill\ndescription: Tests symlink and parent traversal.\n---\n[private](./linked/../private.md)\n",
+    );
+    std::fs::create_dir_all(&outside_nested).unwrap();
+    std::fs::write(
+        outside.join("private.md"),
+        "PARENT_RESOLUTION_CONTENT_CANARY_MUST_NOT_BE_READ",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&outside_nested, skill.join("linked")).unwrap();
+
+    let output = Command::new(binary())
+        .args(["skill", "test"])
+        .arg(&skill)
+        .arg("--json")
+        .output()
+        .expect("run agentsync skill test");
+
+    assert_eq!(output.status.code(), Some(2));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_skill_test_report_contract(&report, "symlink before parent component");
+    let findings = report["findings"].as_array().unwrap();
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding["rule_id"] == "path-escape")
+    );
+    assert!(!stdout.contains("PARENT_RESOLUTION_CONTENT_CANARY_MUST_NOT_BE_READ"));
 }
 
 #[test]

@@ -1,4 +1,5 @@
 use agentsync::Linker;
+use agentsync::profile::resolve_project_config;
 use anyhow::Result;
 use colored::Colorize;
 use std::collections::HashSet;
@@ -282,13 +283,13 @@ pub fn run_doctor(project_root: PathBuf) -> Result<()> {
         }
     };
 
-    let config = match agentsync::config::Config::load(&config_path) {
-        Ok(c) => {
+    let config = match resolve_project_config(&config_path) {
+        Ok(resolved) => {
             println!("  {} Config loaded successfully", "✔".green());
-            c
+            resolved.config
         }
         Err(e) => {
-            println!("  {} Failed to parse config: {}", "✗".red(), e);
+            println!("  {} Failed to resolve config: {}", "✗".red(), e);
             return Ok(());
         }
     };

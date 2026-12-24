@@ -290,15 +290,21 @@ Valida una skill local o un ID instalado sin acceder a la red ni modificar archi
 agentsync skill test <PATH|ID> [--json]
 ```
 
-- `--json`: escribe un informe de diagnósticos con `schema_version: 1`.
+- `--json`: escribe un informe de diagnósticos determinista con `schema_version: 1`.
 - Código `0`: no hay errores de validación (puede haber advertencias).
 - Código `1`: la validación terminó y encontró errores.
 - Código `2`: no se pudo validar el destino o el recorrido acotado quedó incompleto.
 
-Comprueba el frontmatter YAML, los campos requeridos `name` y `description`, los enlaces Markdown en
-`SKILL.md` y los escapes de ruta. El escaneo tiene límites y no sigue symlinks. La guía de
-<BaseLink href="/guides/skills/">skills</BaseLink> describe los requisitos de metadatos y las reglas
-de referencias.
+Comprueba el frontmatter YAML, un `name` Unicode válido de 1–64 caracteres que coincida con el
+directorio y una `description` no vacía de hasta 1024 caracteres. También comprueba los tipos de
+`compatibility`, `metadata`, `license` y `allowed-tools`. Revisa enlaces Markdown en `SKILL.md` y
+valores compatibles de `reference`, `file` y `path`; las referencias rotas, externas al directorio
+de la skill o que pasan por symlinks son errores con ubicaciones de origen. Se detiene en profundidad
+10, 500 archivos, 10 000 entradas de directorio o 5 MiB de contenido total y no sigue symlinks. Un
+ID instalado desconocido produce `target-not-found`. El comando no ejecuta scripts, no llama APIs de
+modelos, no accede a la red ni verifica la salud de URLs de proveedores. `version` no se valida aquí;
+consulta la guía de <BaseLink href="/guides/skills/">skills</BaseLink> para los requisitos de
+instalación y actualización.
 
 #### `registry`
 
@@ -333,6 +339,27 @@ agentsync skill registry sync [OPTIONS]
 
 - `--manifest <MANIFEST>`: ruta al manifiesto del registro. De forma predeterminada, `src/skills/registry.v1.toml`.
 - `--lock <LOCK>`: ruta al archivo lock. De forma predeterminada, `src/skills/registry.lock.toml`.
+
+### `profile`
+
+Lista, inspecciona, valida y selecciona perfiles versionados del proyecto. La selección activa se
+guarda en `[profiles].active` dentro de `agentsync.toml` y la comparten `apply`, `clean`, `revert`,
+`inspect`, `status` y `doctor`.
+
+```bash
+agentsync profile --project-root <ROOT> list
+agentsync profile --project-root <ROOT> show <NAME>
+agentsync profile --project-root <ROOT> validate <NAME>
+agentsync profile --project-root <ROOT> use <NAME>...
+agentsync profile --project-root <ROOT> use --clear
+```
+
+`use` reemplaza la lista activa, valida toda la resolución antes de escribir y actualiza de forma
+atómica solo `[profiles].active`. `--clear` elimina la selección activa. Los nombres inválidos,
+perfiles ausentes, ciclos, escapes de ruta y conflictos dejan `agentsync.toml` intacto. El comando
+funciona offline y conserva los demás valores del config. Consulta la
+<BaseLink href="/guides/profiles/">guía de perfiles</BaseLink> para las reglas de composición y
+seguridad.
 
 ### `plugin`
 

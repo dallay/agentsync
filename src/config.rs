@@ -36,6 +36,10 @@ pub struct Config {
     #[serde(default)]
     pub default_agents: Vec<String>,
 
+    /// Explicit project profile selection. Profiles are opt-in and empty by default.
+    #[serde(default)]
+    pub profiles: ProfileSelection,
+
     /// A map of agent configurations, where the key is the agent's name (e.g., "claude").
     /// Uses BTreeMap to ensure deterministic ordering in config and generated files
     /// while avoiding redundant sorting overhead.
@@ -92,6 +96,7 @@ impl Default for Config {
             source_dir: default_source_dir(),
             compress_agents_md: false,
             default_agents: Vec::new(),
+            profiles: ProfileSelection::default(),
             agents: BTreeMap::new(),
             gitignore: GitignoreConfig::default(),
             mcp: McpGlobalConfig::default(),
@@ -109,6 +114,14 @@ impl Default for AgentConfig {
             targets: BTreeMap::new(),
         }
     }
+}
+
+/// Profiles explicitly selected for this project.
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct ProfileSelection {
+    /// Active profile names, applied in the declared order.
+    #[serde(default)]
+    pub active: Vec<String>,
 }
 
 /// Specifies a single file or directory synchronization rule for an agent.

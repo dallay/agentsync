@@ -6,8 +6,9 @@
 
 use crate::diagnostics::{
     BoundedTraversal, Diagnostic, DiagnosticReport, ScanErrorCode, Severity, Span, ValidationRule,
-    fingerprint, redact_evidence,
+    fingerprint, open_root_directory, redact_evidence,
 };
+use cap_fs_ext::DirExt;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -295,7 +296,7 @@ impl RequiredFieldsRule {
                 {
                     "SKILL.md 'name' must match its parent directory name."
                 } else {
-                    "SKILL.md 'name' must be 1-64 lowercase letters, numbers, or single hyphens."
+                    "SKILL.md 'name' must be 1-64 lowercase Unicode letters or numbers, separated by single hyphens."
                 },
                 None,
             )),
@@ -425,12 +426,10 @@ impl RelativeReferencesRule {
             .into_iter()
             .filter_map(|reference| {
                 let target_path = local_reference_path(&reference.target)?;
-                if reference_escapes_root(&self.root, source_dir, &target_path) {
-                    return None;
-                }
-
-                let resolved_path = source_dir.join(&target_path);
-                if resolved_path.exists() {
+                if !matches!(
+                    inspect_local_reference(&self.root, source_dir, &target_path),
+                    ReferenceInspection::Missing
+                ) {
                     return None;
                 }
 
@@ -485,14 +484,18 @@ impl PathEscapeRule {
             .into_iter()
             .filter_map(|reference| {
                 let target_path = local_reference_path(&reference.target)?;
-                reference_escapes_root(&self.root, source_dir, &target_path).then(|| {
+                matches!(
+                    inspect_local_reference(&self.root, source_dir, &target_path),
+                    ReferenceInspection::Unsafe
+                )
+                .then(|| {
                     diagnostic(
                         self.rule_id(),
                         self.default_severity(),
                         path,
                         &self.root,
                         Some(reference.span),
-                        "Local skill reference escapes the skill directory.",
+                        "Local skill reference cannot be safely verified within the skill directory.",
                         None,
                     )
                 })
@@ -709,15 +712,16 @@ fn extract_frontmatter(content: &str) -> Result<Frontmatter<'_>, FrontmatterErro
     }
 }
 
-fn is_valid_skill_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && !name.starts_with('-')
-        && !name.ends_with('-')
+pub(crate) fn is_valid_skill_name(name: &str) -> bool {
+    let characters = name.chars().collect::<Vec<_>>();
+    !characters.is_empty()
+        && characters.len() <= 64
+        && characters.first() != Some(&'-')
+        && characters.last() != Some(&'-')
         && !name.contains("--")
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        && characters
+            .into_iter()
+            .all(|character| character == '-' || character.is_lowercase() || character.is_numeric())
 }
 
 fn diagnostic(
@@ -1601,45 +1605,87 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
-fn reference_escapes_root(root: &Path, source_dir: &Path, target: &Path) -> bool {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReferenceInspection {
+    Exists,
+    Missing,
+    Unsafe,
+}
+
+fn inspect_local_reference(root: &Path, source_dir: &Path, target: &Path) -> ReferenceInspection {
     if target.is_absolute() {
-        return true;
+        return ReferenceInspection::Unsafe;
     }
 
-    let source_relative = source_dir
-        .strip_prefix(root)
-        .unwrap_or_else(|_| Path::new(""));
-    let mut depth = source_relative
-        .components()
-        .filter(|component| matches!(component, std::path::Component::Normal(_)))
-        .count();
-    for component in target.components() {
-        match component {
-            std::path::Component::ParentDir if depth == 0 => return true,
-            std::path::Component::ParentDir => depth -= 1,
-            std::path::Component::Normal(_) => depth += 1,
-            std::path::Component::RootDir | std::path::Component::Prefix(_) => return true,
-            std::path::Component::CurDir => {}
-        }
-    }
-
-    let candidate = source_dir.join(target);
-    let Some(root_canonical) = root.canonicalize().ok() else {
-        return false;
+    let Ok(source_relative) = source_dir.strip_prefix(root) else {
+        return ReferenceInspection::Unsafe;
     };
-    let mut existing = candidate.as_path();
-    loop {
-        if let Ok(canonical) = existing.canonicalize() {
-            return !canonical.starts_with(&root_canonical);
+    let Ok(root_directory) = open_root_directory(root) else {
+        return ReferenceInspection::Unsafe;
+    };
+    let mut directories = vec![root_directory];
+    let mut components = Vec::new();
+    for path in [source_relative, target] {
+        for component in path.components() {
+            match component {
+                std::path::Component::Normal(name) => components.push(Some(PathBuf::from(name))),
+                std::path::Component::ParentDir => components.push(None),
+                std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                    return ReferenceInspection::Unsafe;
+                }
+                std::path::Component::CurDir => {}
+            }
         }
-        let Some(parent) = existing.parent() else {
-            return false;
-        };
-        if parent == existing {
-            return false;
-        }
-        existing = parent;
     }
+
+    for (index, component) in components.iter().enumerate() {
+        let Some(component) = component else {
+            if directories.len() == 1 {
+                return ReferenceInspection::Unsafe;
+            }
+            directories.pop();
+            continue;
+        };
+        let Some(directory) = directories.last() else {
+            return ReferenceInspection::Unsafe;
+        };
+        let metadata = match directory.symlink_metadata(component.as_os_str()) {
+            Ok(metadata) => metadata,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return ReferenceInspection::Missing;
+            }
+            Err(_) => return ReferenceInspection::Unsafe,
+        };
+        if metadata.file_type().is_symlink() {
+            return ReferenceInspection::Unsafe;
+        }
+        if index + 1 < components.len() {
+            if !metadata.is_dir() {
+                return ReferenceInspection::Missing;
+            }
+            let child = match directory.open_dir_nofollow(component.as_os_str()) {
+                Ok(directory) => directory,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    return ReferenceInspection::Missing;
+                }
+                Err(_) => return ReferenceInspection::Unsafe,
+            };
+            directories.push(child);
+        } else {
+            return ReferenceInspection::Exists;
+        }
+    }
+    ReferenceInspection::Exists
 }
 
 #[cfg(test)]
@@ -2056,6 +2102,18 @@ mod tests {
                 .count(),
             1
         );
+        let duplicate = report
+            .findings
+            .iter()
+            .find(|finding| finding.rule_id == "duplicate-id")
+            .unwrap();
+        assert_eq!(
+            Path::new(&duplicate.source_path)
+                .strip_prefix(temp_dir.path())
+                .unwrap(),
+            Path::new("bundle-root/second/SKILL.md")
+        );
+        assert_eq!(duplicate.span.as_ref().map(|span| span.line), Some(2));
     }
 
     #[test]

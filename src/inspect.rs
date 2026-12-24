@@ -145,6 +145,16 @@ pub fn resolve_configuration(
     config_path: &Path,
     agent_id: &str,
 ) -> Result<ResolvedConfiguration> {
+    resolve_configuration_with_origins(config, config_path, agent_id, &BTreeMap::new())
+}
+
+/// Resolve one configured assistant with profile provenance for merged keys.
+pub fn resolve_configuration_with_origins(
+    config: &Config,
+    config_path: &Path,
+    agent_id: &str,
+    profile_origins: &BTreeMap<String, String>,
+) -> Result<ResolvedConfiguration> {
     let requested = agent_id.trim().to_ascii_lowercase();
     let agent_name = config
         .agents
@@ -163,6 +173,7 @@ pub fn resolve_configuration(
                 &agent_name,
                 &project_root,
                 &mut diagnostics,
+                profile_origins,
             )?;
             sort_diagnostics(&mut diagnostics);
             return Ok(ResolvedConfiguration {
@@ -208,6 +219,7 @@ pub fn resolve_configuration(
             status: &status,
             destinations: &mut destinations,
             diagnostics: &mut diagnostics,
+            profile_origins,
         };
         for (target_name, target) in &agent.targets {
             items.push(resolve_target(target_name, target, &mut context));
@@ -228,6 +240,7 @@ pub fn resolve_configuration(
         &agent_name,
         &project_root,
         &mut diagnostics,
+        profile_origins,
     )?;
     sort_diagnostics(&mut diagnostics);
     Ok(ResolvedConfiguration {
@@ -254,6 +267,7 @@ struct TargetResolutionContext<'a> {
     status: &'a [AgentStatusEntry],
     destinations: &'a mut BTreeMap<String, String>,
     diagnostics: &'a mut Vec<Diagnostic>,
+    profile_origins: &'a BTreeMap<String, String>,
 }
 
 fn resolve_target(
@@ -267,6 +281,7 @@ fn resolve_target(
     let status = context.status;
     let destinations = &mut *context.destinations;
     let diagnostics = &mut *context.diagnostics;
+    let profile_origins = context.profile_origins;
     let kind = classify_target(target_name, target);
     let is_module_map = target.sync_type == SyncType::ModuleMap;
     let source = if target.sync_type == SyncType::NestedGlob {
@@ -476,7 +491,10 @@ fn resolve_target(
         sync_mode: sync_type_label(target.sync_type).into(),
         source: portable_source,
         destination: portable_destination,
-        origin: "config".into(),
+        origin: profile_origins
+            .get(&format!("agents.{agent_name}.targets.{target_name}"))
+            .map(|profile| format!("profile:{profile}"))
+            .unwrap_or_else(|| "config".into()),
         owner: "agentsync".into(),
         provider_support: "unknown".into(),
         state,
@@ -503,6 +521,7 @@ fn resolve_mcp(
     agent_id: &str,
     root: &Path,
     diagnostics: &mut Vec<Diagnostic>,
+    profile_origins: &BTreeMap<String, String>,
 ) -> Result<McpReport> {
     let Some(agent) = McpAgent::from_id(agent_id) else {
         if config.mcp.enabled
@@ -593,8 +612,12 @@ fn resolve_mcp(
                 }
                 _ => false,
             };
+            let origin = profile_origins
+                .get(&format!("mcp_servers.{name}"))
+                .map(|profile| format!("profile:{profile}"))
+                .unwrap_or_else(|| "config".into());
             let mut server_report =
-                mcp_server_report(name, server, "config", None, existing_equal, root, &dest);
+                mcp_server_report(name, server, &origin, None, existing_equal, root, &dest);
             server_report.state = if server.disabled {
                 ItemState::Configured
             } else if existing_equal {

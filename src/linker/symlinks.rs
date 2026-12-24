@@ -382,6 +382,7 @@ mod tests {
             source_dir: ".".to_string(),
             compress_agents_md: false,
             default_agents: vec![],
+            profiles: Default::default(),
             agents: BTreeMap::new(),
             gitignore: Default::default(),
             mcp: Default::default(),

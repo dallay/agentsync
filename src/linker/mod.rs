@@ -1061,6 +1061,7 @@ pub(crate) mod test_support {
             source_dir: ".agents".to_string(),
             compress_agents_md: false,
             default_agents: vec![],
+            profiles: Default::default(),
             agents,
             gitignore: Default::default(),
             mcp: Default::default(),

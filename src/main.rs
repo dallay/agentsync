@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use agentsync::logging::LogFormat;
 use agentsync::{
     Linker, PluginApplyMode, PluginManager, SyncOptions, SyncResult, config::Config, gitignore,
-    init, plugins::PluginApplyResult,
+    init, plugins::PluginApplyResult, profile::resolve_project_config,
 };
 use tracing_subscriber::filter::LevelFilter;
 mod commands;
@@ -515,7 +515,7 @@ fn handle_apply(args: ApplyArgs) -> Result<()> {
     if args.verbose {
         tracing::debug!(config_path = %config_path.display(), "Using config");
     }
-    let config = Config::load(&config_path)?;
+    let config = resolve_project_config(&config_path)?.config;
     let plugin_manager = PluginManager::new(
         Config::project_root(&config_path),
         config_path.clone(),
@@ -683,7 +683,7 @@ fn handle_clean(
         Some(p) => p,
         None => Config::find_config(&start_dir)?,
     };
-    let config = Config::load(&config_path)?;
+    let config = resolve_project_config(&config_path)?.config;
     let linker = Linker::new(config, config_path);
     let use_color = human_use_color();
     if dry_run {
@@ -747,7 +747,7 @@ fn handle_revert(
         Some(p) => p,
         None => Config::find_config(&start_dir)?,
     };
-    let config = Config::load(&config_path)?;
+    let config = resolve_project_config(&config_path)?.config;
     let linker = Linker::new(config, config_path);
     let use_color = human_use_color();
     if dry_run {
@@ -1348,6 +1348,7 @@ mod tests {
             source_dir: ".".to_string(),
             compress_agents_md: false,
             default_agents: default_agents.into_iter().map(str::to_string).collect(),
+            profiles: Default::default(),
             agents: map,
             gitignore: Default::default(),
             mcp: Default::default(),

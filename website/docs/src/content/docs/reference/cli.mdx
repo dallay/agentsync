@@ -341,17 +341,20 @@ access or filesystem changes.
 agentsync skill test <PATH|ID> [--json]
 ```
 
-- `--json`: Write a diagnostic report to stdout using schema version `1`.
+- `--json`: Write a deterministic diagnostic report to stdout using schema version `1`.
 - Exit code `0`: no error findings (warnings may still be present).
 - Exit code `1`: validation completed with error findings.
 - Exit code `2`: the target could not be validated or the bounded scan was incomplete.
 
-The validator parses YAML frontmatter as a mapping and requires a valid `name` matching the skill
-directory plus a `description` of 1–1024 characters. It also checks optional `compatibility`,
-`metadata`, `license`, and `allowed-tools` field types. Markdown links in `SKILL.md` and supported
-`reference`, `file`, and `path` frontmatter values are checked; broken references and paths escaping
-the skill directory are errors with source locations. Scans are bounded and do not follow symbolic
-links. `version` is not validated by this command; see the
+The validator parses YAML frontmatter as a mapping and requires a valid 1–64 character Unicode
+`name` matching the skill directory plus a non-empty `description` of at most 1024 characters. It
+also checks optional `compatibility`, `metadata`, `license`, and `allowed-tools` field types.
+Markdown links in `SKILL.md` and supported `reference`, `file`, and `path` frontmatter values are
+checked; broken references, paths escaping the skill directory, and references passing through
+symbolic links are errors with source locations. Scans stop at depth 10, 500 files, 10,000 directory
+entries, or 5 MiB of total content, and do not follow symbolic links. An unknown installed ID is
+reported as `target-not-found`. The command does not execute scripts, call model APIs, access the
+network, or verify provider URL health. `version` is not validated by this command; see the
 <BaseLink href="/guides/skills/#version-requirement-for-updates">Skills guide</BaseLink> for how
 installation and update handle it.
 
@@ -388,6 +391,26 @@ agentsync skill registry sync [OPTIONS]
 - `--lock <LOCK>`: Path to the registry lockfile (defaults to `src/skills/registry.lock.toml`).
 
 ---
+
+### `profile`
+
+List, inspect, validate, and select versioned project profiles. The active selection is stored in
+`[profiles].active` in `agentsync.toml` and is shared by `apply`, `clean`, `revert`, `inspect`,
+`status`, and `doctor`.
+
+```bash
+agentsync profile --project-root <ROOT> list
+agentsync profile --project-root <ROOT> show <NAME>
+agentsync profile --project-root <ROOT> validate <NAME>
+agentsync profile --project-root <ROOT> use <NAME>...
+agentsync profile --project-root <ROOT> use --clear
+```
+
+`use` replaces the active list, validates the complete profile resolution before writing, and updates
+only `[profiles].active` atomically. `--clear` removes the active selection. Invalid names, missing
+profiles, cycles, path escapes, and profile conflicts leave `agentsync.toml` unchanged. The command
+is offline and preserves other config values. See the
+<BaseLink href="/guides/profiles/">Profiles guide</BaseLink> for composition and security rules.
 
 ### `plugin`
 
