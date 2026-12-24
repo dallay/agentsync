@@ -22,6 +22,33 @@ pub(super) struct EntryLocation<'a> {
 }
 
 impl EntryIdentity {
+    pub(super) fn stable_key(metadata: &cap_std::fs::Metadata) -> String {
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|time| {
+                time.duration_since(cap_std::time::SystemClock::UNIX_EPOCH)
+                    .ok()
+            })
+            .map(|duration| duration.as_nanos().to_string())
+            .unwrap_or_default();
+        let created = metadata
+            .created()
+            .ok()
+            .and_then(|time| {
+                time.duration_since(cap_std::time::SystemClock::UNIX_EPOCH)
+                    .ok()
+            })
+            .map(|duration| duration.as_nanos().to_string())
+            .unwrap_or_default();
+        format!(
+            "{}:{}:{}:{modified}:{created}",
+            metadata.dev(),
+            metadata.ino(),
+            metadata.len()
+        )
+    }
+
     pub(super) fn capture(metadata: &cap_std::fs::Metadata) -> Self {
         Self {
             device: metadata.dev(),

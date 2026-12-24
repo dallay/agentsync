@@ -480,8 +480,10 @@ impl Linker {
                     self.revert_destination_all_owners(&dest, options, &mut result)?;
                 }
                 Ok(dest) => {
-                    for agent_id in selected_owners {
-                        self.forget_managed_symlink_owner(&dest, agent_id);
+                    if !options.dry_run {
+                        for agent_id in selected_owners {
+                            self.forget_managed_symlink_owner(&dest, agent_id)?;
+                        }
                     }
                     result.skipped += 1;
                     tracing::warn!(path = %dest.display(), owners = ?record.agent_ids, "Keeping a shared symlink owned by agents outside the revert filter");
@@ -1200,7 +1202,9 @@ impl Linker {
             (expected_owner, self.peek_managed_symlink_record(dest))
             && record.agent_ids.len() > 1
         {
-            self.forget_managed_symlink_owner(dest, owner);
+            if !options.dry_run {
+                self.forget_managed_symlink_owner(dest, owner)?;
+            }
             result.skipped += 1;
             tracing::info!(
                 path = %dest.display(),
@@ -1218,11 +1222,25 @@ impl Linker {
                     .collect::<Vec<_>>()
             })
             .or_else(|| expected.map(|expected| vec![expected]));
+        let expected_backup_identities = ledger_record.as_ref().map(|(_, record)| {
+            record
+                .backup_identity
+                .iter()
+                .chain(record.pending_backup_identity.iter())
+                .cloned()
+                .collect::<Vec<_>>()
+        });
         let skipped_before = result.skipped;
         let errors_before = result.errors;
-        self.revert_destination_inner(dest, expected_targets, options, result)?;
+        self.revert_destination_inner(
+            dest,
+            expected_targets,
+            expected_backup_identities,
+            options,
+            result,
+        )?;
         if !options.dry_run && result.skipped == skipped_before && result.errors == errors_before {
-            self.forget_managed_symlink(dest);
+            self.forget_managed_symlink(dest)?;
         }
         Ok(())
     }
@@ -1231,6 +1249,7 @@ impl Linker {
         &self,
         dest: &Path,
         expected_targets: Option<Vec<PathBuf>>,
+        expected_backup_identities: Option<Vec<String>>,
         options: &SyncOptions,
         result: &mut SyncResult,
     ) -> Result<()> {
@@ -1257,7 +1276,7 @@ impl Linker {
         let parent = match self.open_project_relative_directory(parent_path) {
             Ok(parent) => parent,
             Err(error) if has_ledger_record && self.is_not_found_error(&error) => {
-                self.forget_managed_symlink(dest);
+                self.forget_managed_symlink(dest)?;
                 span.record("outcome", "already_absent");
                 return Ok(());
             }
@@ -1408,7 +1427,18 @@ impl Linker {
             return Ok(());
         };
         match self.revert_parent_symlink_metadata(&parent, backup_name, &backup) {
-            Ok(_) => {}
+            Ok(metadata) => {
+                if let Some(expected_identities) = &expected_backup_identities
+                    && !expected_identities.iter().any(|expected| {
+                        expected == &quarantine::EntryIdentity::stable_key(&metadata)
+                    })
+                {
+                    result.skipped += 1;
+                    span.record("outcome", "skipped");
+                    tracing::warn!(path = %backup.display(), "Preserving backup that is not owned by the managed symlink ledger");
+                    return Ok(());
+                }
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 span.record("outcome", "ok");
                 return Ok(());

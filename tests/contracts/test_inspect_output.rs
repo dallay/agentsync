@@ -895,6 +895,86 @@ type = "symlink"
     assert!(!destination.exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn revert_preserves_backup_replaced_after_apply() {
+    let project = project();
+    let data_root = TempDir::new().unwrap();
+    let destination = project.path().join("AGENTS.md");
+    let backup = project.path().join("AGENTS.md.bak");
+    std::fs::write(&destination, "original user content\n").unwrap();
+
+    let apply = Command::new(binary())
+        .args(["--log-level", "off", "apply", "--path"])
+        .arg(project.path())
+        .env("AGENTSYNC_DATA_DIR", data_root.path())
+        .args(["--offline", "--no-gitignore", "--agents", "opencode"])
+        .output()
+        .unwrap();
+    assert!(
+        apply.status.success(),
+        "{}",
+        String::from_utf8_lossy(&apply.stderr)
+    );
+    assert!(destination.is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(&backup).unwrap(),
+        "original user content\n"
+    );
+
+    std::fs::remove_file(&backup).unwrap();
+    std::fs::write(&backup, "UNOWNED_BACKUP_CANARY\n").unwrap();
+    let revert = Command::new(binary())
+        .args(["--log-level", "off", "revert", "--path"])
+        .arg(project.path())
+        .env("AGENTSYNC_DATA_DIR", data_root.path())
+        .args(["--agents", "opencode"])
+        .output()
+        .unwrap();
+
+    assert!(
+        revert.status.success(),
+        "{}",
+        String::from_utf8_lossy(&revert.stderr)
+    );
+    assert!(!destination.is_symlink());
+    assert!(!destination.exists());
+    assert_eq!(
+        std::fs::read_to_string(&backup).unwrap(),
+        "UNOWNED_BACKUP_CANARY\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn apply_refuses_to_overwrite_an_unowned_backup() {
+    let project = project();
+    let data_root = TempDir::new().unwrap();
+    let destination = project.path().join("AGENTS.md");
+    let backup = project.path().join("AGENTS.md.bak");
+    std::fs::write(&destination, "original user content\n").unwrap();
+    std::fs::write(&backup, "UNOWNED_BACKUP_CANARY\n").unwrap();
+
+    let apply = Command::new(binary())
+        .args(["--log-level", "off", "apply", "--path"])
+        .arg(project.path())
+        .env("AGENTSYNC_DATA_DIR", data_root.path())
+        .args(["--offline", "--no-gitignore", "--agents", "opencode"])
+        .output()
+        .unwrap();
+
+    assert!(!apply.status.success());
+    assert!(!destination.is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(destination).unwrap(),
+        "original user content\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(backup).unwrap(),
+        "UNOWNED_BACKUP_CANARY\n"
+    );
+}
+
 #[test]
 fn profile_use_persists_active_profiles_and_preserves_other_configuration() {
     let project = project();

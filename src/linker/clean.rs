@@ -199,7 +199,7 @@ impl Linker {
         let parent = match self.open_project_relative_directory(parent_path) {
             Ok(parent) => parent,
             Err(error) if ledger_record.is_some() && self.is_not_found_error(&error) => {
-                self.forget_managed_symlink(dest);
+                self.forget_managed_symlink(dest)?;
                 span.record("outcome", "already_absent");
                 return Ok(());
             }
@@ -214,7 +214,7 @@ impl Linker {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if ledger_record.is_some() && backup_is_missing(&parent, dest) {
-                    self.forget_managed_symlink(dest);
+                    self.forget_managed_symlink(dest)?;
                 }
                 span.record("outcome", "skipped");
                 return Ok(());
@@ -228,7 +228,7 @@ impl Linker {
         };
         if !metadata.file_type().is_symlink() {
             if ledger_record.is_some() && backup_is_missing(&parent, dest) {
-                self.forget_managed_symlink(dest);
+                self.forget_managed_symlink(dest)?;
             }
             span.record("outcome", "unchanged");
             return Ok(());
@@ -287,7 +287,7 @@ impl Linker {
                 Ok(quarantine::RemoveOutcome::Removed) => {
                     self.invalidate_path(dest);
                     if ledger_record.is_some() && backup_is_missing(&parent, dest) {
-                        self.forget_managed_symlink(dest);
+                        self.forget_managed_symlink(dest)?;
                     }
                     println!("  {} Removed: {}", "✔".green(), dest.display());
                     span.record("outcome", "removed");

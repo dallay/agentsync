@@ -35,6 +35,10 @@ pub(crate) struct ManagedSymlinkRecord {
     pub expected_target: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_backup_identity: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -43,7 +47,8 @@ struct ManagedSymlinkIntent {
     project_id: String,
     config_id: String,
     destination: String,
-    record: ManagedSymlinkRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    record: Option<ManagedSymlinkRecord>,
 }
 
 fn deserialize_agent_ids<'de, D>(deserializer: D) -> Result<BTreeSet<String>, D::Error>
@@ -353,12 +358,41 @@ impl LockedOwnership {
         destination: &str,
         record: &ManagedSymlinkRecord,
     ) -> Result<()> {
-        let intent = ManagedSymlinkIntent {
+        self.append_symlink_intent(ManagedSymlinkIntent {
             project_id: self.project_id.clone(),
             config_id: config_path_id(project_root, config_path),
             destination: destination.to_string(),
-            record: record.clone(),
-        };
+            record: Some(record.clone()),
+        })
+    }
+
+    pub(crate) fn remove_managed_symlink_intent(
+        &mut self,
+        project_root: &Path,
+        config_path: &Path,
+        destination: &str,
+    ) -> Result<()> {
+        self.append_symlink_intent(ManagedSymlinkIntent {
+            project_id: self.project_id.clone(),
+            config_id: config_path_id(project_root, config_path),
+            destination: destination.to_string(),
+            record: None,
+        })
+    }
+
+    fn append_symlink_intent(&mut self, intent: ManagedSymlinkIntent) -> Result<()> {
+        anyhow::ensure!(
+            intent.project_id == self.project_id && !intent.config_id.is_empty(),
+            "managed symlink intent does not belong to this project or config"
+        );
+        anyhow::ensure!(
+            !intent.destination.is_empty()
+                && intent
+                    .record
+                    .as_ref()
+                    .is_none_or(|record| !record.agent_ids.is_empty()),
+            "managed symlink intent is missing a destination or owner"
+        );
         let mut line =
             serde_json::to_vec(&intent).context("failed to serialize managed symlink intent")?;
         line.push(b'\n');
@@ -393,11 +427,24 @@ impl LockedOwnership {
             .context("failed to append managed symlink intent")?;
         file.sync_all()
             .context("failed to sync managed symlink intent")?;
-        self.manifest
+        if let Some(record) = intent.record {
+            self.manifest
+                .managed_symlink_targets
+                .entry(intent.config_id)
+                .or_default()
+                .insert(intent.destination, record);
+        } else if let Some(records) = self
+            .manifest
             .managed_symlink_targets
-            .entry(intent.config_id)
-            .or_default()
-            .insert(intent.destination, intent.record);
+            .get_mut(&intent.config_id)
+        {
+            records.remove(&intent.destination);
+            if records.is_empty() {
+                self.manifest
+                    .managed_symlink_targets
+                    .remove(&intent.config_id);
+            }
+        }
         self.has_pending_symlink_intents = true;
         Ok(())
     }
@@ -890,10 +937,7 @@ fn replay_symlink_intents(
     let complete_length = intent_log_complete_length(contents);
     let text = std::str::from_utf8(&contents[..complete_length])
         .context("MCP symlink intent log is not UTF-8")?;
-    for line in text[..complete_length]
-        .lines()
-        .filter(|line| !line.is_empty())
-    {
+    for line in text.lines().filter(|line| !line.is_empty()) {
         let intent: ManagedSymlinkIntent =
             serde_json::from_str(line).context("MCP symlink intent log is malformed")?;
         anyhow::ensure!(
@@ -901,14 +945,27 @@ fn replay_symlink_intents(
             "MCP symlink intent log belongs to a different project or config"
         );
         anyhow::ensure!(
-            !intent.destination.is_empty() && !intent.record.agent_ids.is_empty(),
-            "MCP symlink intent log contains an invalid owner or destination"
+            !intent.destination.is_empty(),
+            "MCP symlink intent log contains an empty destination"
         );
-        manifest
-            .managed_symlink_targets
-            .entry(intent.config_id)
-            .or_default()
-            .insert(intent.destination, intent.record);
+        if let Some(record) = &intent.record {
+            anyhow::ensure!(
+                !record.agent_ids.is_empty(),
+                "MCP symlink intent log contains an empty owner set"
+            );
+        }
+        if let Some(record) = intent.record {
+            manifest
+                .managed_symlink_targets
+                .entry(intent.config_id)
+                .or_default()
+                .insert(intent.destination, record);
+        } else if let Some(records) = manifest.managed_symlink_targets.get_mut(&intent.config_id) {
+            records.remove(&intent.destination);
+            if records.is_empty() {
+                manifest.managed_symlink_targets.remove(&intent.config_id);
+            }
+        }
     }
     Ok(())
 }
@@ -1427,6 +1484,8 @@ mod tests {
                 agent_ids: BTreeSet::from(["opencode".into()]),
                 expected_target: "../.agents/skills/backend.md".into(),
                 pending_target: None,
+                backup_identity: None,
+                pending_backup_identity: None,
             },
         )]);
 
@@ -1469,6 +1528,8 @@ mod tests {
                     agent_ids: BTreeSet::from(["opencode".into()]),
                     expected_target: ".agents/source.md".into(),
                     pending_target: None,
+                    backup_identity: None,
+                    pending_backup_identity: None,
                 },
             )
             .unwrap();

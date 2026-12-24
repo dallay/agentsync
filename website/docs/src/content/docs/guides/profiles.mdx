@@ -87,10 +87,11 @@ resolution. `apply --dry-run` previews that resolution without writing destinati
 
 If the active profile changes after an apply, the private ownership journal lets `clean`,
 `apply --clean`, and `revert` find prior AgentSync-managed symlinks. Each symlink-ledger entry stores
-the owner agent IDs, project-relative destination, and expected symlink target. During a target
-change, the private write-ahead journal records both the previous and pending target before
-replacing the link. Cleanup preserves a destination when its symlink matches neither recorded
-target.
+the owner agent IDs, project-relative destination, expected symlink target, and identity of an
+AgentSync-created backup. The private write-ahead journal records pending targets before replacing a
+link and backup identity before moving a pre-existing destination. `revert` restores a backup only
+when its identity matches the ledger. Cleanup preserves a destination when its symlink matches
+neither recorded target.
 
 ## Security boundaries
 

@@ -73,7 +73,7 @@ impl Linker {
                 }
             }
             Ok(_) => {
-                self.backup_existing_destination(dest, options)?;
+                self.backup_existing_destination(agent_id, dest, options)?;
                 result.updated += 1;
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -180,7 +180,12 @@ impl Linker {
     }
 
     /// Back up an existing regular file/directory at the destination.
-    fn backup_existing_destination(&self, dest: &Path, options: &SyncOptions) -> Result<()> {
+    fn backup_existing_destination(
+        &self,
+        agent_id: &str,
+        dest: &Path,
+        options: &SyncOptions,
+    ) -> Result<()> {
         if options.dry_run {
             println!(
                 "  {} Would backup and replace: {}",
@@ -189,15 +194,22 @@ impl Linker {
             );
         } else {
             let backup = backup_path_for_destination(dest);
+            anyhow::ensure!(
+                self.project_entry_identity_if_exists(&backup)?.is_none(),
+                "Refusing to overwrite an existing backup at {}; restore or move it first",
+                backup.display()
+            );
+            let backup_identity = self.project_entry_identity(dest)?;
+            self.prepare_managed_backup(agent_id, dest, &backup_identity)?;
             self.revalidate_path(dest)?;
             self.revalidate_path(&backup)?;
-            remove_existing_path(&backup)?;
             fs::rename(dest, &backup)?;
             // The rename moves `dest` (now absent) to `backup` (now present);
             // both prefixes must be re-canonicalized on next use.
             self.invalidate_path(dest);
             self.invalidate_path(&backup);
             self.invalidate_glob_cache();
+            self.commit_managed_backup(agent_id, dest, &backup_identity)?;
             println!(
                 "  {} Backed up: {} -> {}",
                 "!".yellow(),
@@ -341,6 +353,7 @@ pub(super) fn backup_path_for_destination(dest: &Path) -> PathBuf {
     PathBuf::from(os_string)
 }
 
+#[cfg(test)]
 fn remove_existing_path(path: &Path) -> std::io::Result<()> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -483,6 +496,8 @@ mod tests {
         assert!(record.agent_ids.contains("test"));
         assert_eq!(record.expected_target, ".agents/old.md");
         assert_eq!(record.pending_target.as_deref(), Some(".agents/new.md"));
+        assert_eq!(record.backup_identity, None);
+        assert_eq!(record.pending_backup_identity, None);
 
         let recovery = Linker::new(config_for("new.md"), config_path)
             .with_mcp_ownership_data_root_for_tests(data_root);

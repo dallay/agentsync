@@ -90,10 +90,11 @@ opencode = ["old-target"]
 
 Si el perfil activo cambia después de `apply`, el journal privado de ownership permite que `clean`,
 `apply --clean` y `revert` encuentren symlinks administrados anteriormente por AgentSync. Cada
-entrada del ledger de symlinks guarda los IDs de los agents owners, el destino relativo al proyecto
-y el target esperado. Durante un cambio de target, el journal write-ahead privado registra el target
-anterior y el pendiente antes de reemplazar el link. La limpieza conserva un destino si su symlink no
-coincide con ninguno de los targets registrados.
+entrada del ledger de symlinks guarda los IDs de los agents owners, el destino relativo al proyecto,
+el target esperado y la identidad de un backup creado por AgentSync. El journal write-ahead privado
+registra el target pendiente antes de reemplazar un link y la identidad del backup antes de mover un
+destino preexistente. `revert` restaura un backup solo si su identidad coincide con el ledger. La
+limpieza conserva un destino si su symlink no coincide con ninguno de los targets registrados.
 
 ## Límites de seguridad
 
