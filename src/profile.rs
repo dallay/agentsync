@@ -535,7 +535,6 @@ fn apply_profiles(
 ) -> Result<ProfileApplyResult> {
     let project_root = absolute_lexical_path(project_root)?;
     let source_root = absolute_lexical_path(&project_root.join(&base.source_dir))?;
-    let source_root = source_root.canonicalize().unwrap_or(source_root);
     apply_profiles_with_source_root(
         base,
         profiles_dir,
@@ -2468,7 +2467,7 @@ description = "Overridden agent"
 
         let result = apply_profile(&base, &profiles_dir, "destination-override").unwrap();
         let target = &result.config.agents["test"].targets["instructions"];
-        let project_root = temp_dir.path().canonicalize().unwrap();
+        let project_root = absolute_lexical_path(temp_dir.path()).unwrap();
         assert_eq!(
             target.source,
             project_root.join("source.md").to_string_lossy()
