@@ -23,5 +23,5 @@
 		"@biomejs/biome": "2.6.11",
 		"lefthook": "^2.1.6"
 	},
-	"version": "1.55.0"
+	"version": "1.56.0"
 }

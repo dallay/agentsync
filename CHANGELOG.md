@@ -21,6 +21,53 @@
 
 * `BoundedTraversal::traverse` returns success when its callback stops early; symlinks and unsupported entries remain traversal errors.
 
+## [1.56.0](https://github.com/dallay/agentsync/compare/v1.55.0...v1.56.0) (2026-12-25)
+
+
+### Features
+
+* add profile-aware configuration resolution ([#831](https://github.com/dallay/agentsync/issues/831)) ([4b2e38e](https://github.com/dallay/agentsync/commit/4b2e38e544036a1ec8c74b98d12d7fe33c81695a))
+* complete Release 1 and ratify ADR-002 ([#814](https://github.com/dallay/agentsync/issues/814)) ([b63065a](https://github.com/dallay/agentsync/commit/b63065a287ea437fe800f0bc606789aeb17746fc))
+* **skill:** add offline skill validation ([#809](https://github.com/dallay/agentsync/issues/809)) ([07fdd08](https://github.com/dallay/agentsync/commit/07fdd0833deedf80224f7263309aacc0ab179fa6))
+
+
+### Bug Fixes
+
+* **docs:** verify AgentSync in Google Search Console ([#827](https://github.com/dallay/agentsync/issues/827)) ([140cbc7](https://github.com/dallay/agentsync/commit/140cbc7175cb645d9d2648dfc2fa01062cbe9f68))
+
+
+### Documentation
+
+* **seo:** add a curated llms.txt index ([#828](https://github.com/dallay/agentsync/issues/828)) ([1e7ca43](https://github.com/dallay/agentsync/commit/1e7ca438dbbc8e946ebcf14ca708da1e6cb06a34))
+
+
+### Tests
+
+* **ci:** isolate gitignore ownership fixtures ([#834](https://github.com/dallay/agentsync/issues/834)) ([485d5be](https://github.com/dallay/agentsync/commit/485d5be1a1b2e830dc4aa1d2279730ca09c57472))
+
+
+### Chores
+
+* **deps:** temporarily secure svgo selector dependencies ([#833](https://github.com/dallay/agentsync/issues/833)) ([ff72ad1](https://github.com/dallay/agentsync/commit/ff72ad10cfdda81d6b7d8317effe51cd1f34295e))
+* **deps:** update actions/create-github-app-token digest to acaece7 ([#823](https://github.com/dallay/agentsync/issues/823)) ([b2be3f6](https://github.com/dallay/agentsync/commit/b2be3f6e2b25474f9cefbf201d23e71a909997d7))
+* **deps:** update actions/upload-pages-artifact digest to 184611a ([#821](https://github.com/dallay/agentsync/issues/821)) ([aff0392](https://github.com/dallay/agentsync/commit/aff0392113e94a02a6b6de0c508dd3fc972a8268))
+* **deps:** update alpine docker tag to v3.25 ([#808](https://github.com/dallay/agentsync/issues/808)) ([52368f6](https://github.com/dallay/agentsync/commit/52368f6feeea3e00719ae6f861e12d2103d6bd84))
+* **deps:** update cargo dependencies ([#810](https://github.com/dallay/agentsync/issues/810)) ([847ac02](https://github.com/dallay/agentsync/commit/847ac0281b923e2929ab2a93e354b8acf128f1ab))
+* **deps:** update cargo dependencies ([#825](https://github.com/dallay/agentsync/issues/825)) ([df82c08](https://github.com/dallay/agentsync/commit/df82c08c6db33ebd06f0447e492916ab0116b78a))
+* **deps:** update codecov/codecov-action digest to 84b9289 ([#832](https://github.com/dallay/agentsync/issues/832)) ([6c19ef2](https://github.com/dallay/agentsync/commit/6c19ef2d1191cd0e8d1fb6ff9c5e1f58db1da7df))
+* **deps:** update dependency @astrojs/starlight to v0.43.3 ([#815](https://github.com/dallay/agentsync/issues/815)) ([7576150](https://github.com/dallay/agentsync/commit/7576150fded3b476b6e291e50d9550188709cc0e))
+* **deps:** update dependency @dallay/agentsync to v1.54.0 ([#826](https://github.com/dallay/agentsync/issues/826)) ([24d70c8](https://github.com/dallay/agentsync/commit/24d70c8ee9857674218a3ef8358aff051afdea75))
+* **deps:** update dependency @iconify/json to v2.2.569 ([#817](https://github.com/dallay/agentsync/issues/817)) ([61f5913](https://github.com/dallay/agentsync/commit/61f59133195f45ff1d2530d63751391b3ce59bc3))
+* **deps:** update dependency astro to v7.5.1 ([#816](https://github.com/dallay/agentsync/issues/816)) ([41d538d](https://github.com/dallay/agentsync/commit/41d538dbae27a410657fbdbb8b263b7a1a5c6253))
+* **deps:** update dependency lefthook to v2.3.2 ([#811](https://github.com/dallay/agentsync/issues/811)) ([066f63c](https://github.com/dallay/agentsync/commit/066f63cdabe27d71668e502af4e97107620ec853))
+* **deps:** update dependency unplugin-icons to v24.0.1 ([#818](https://github.com/dallay/agentsync/issues/818)) ([2f1e7a7](https://github.com/dallay/agentsync/commit/2f1e7a79adc25f3c479a717da5dab1d4f919e8b2))
+* **deps:** update devdependencies ([#822](https://github.com/dallay/agentsync/issues/822)) ([8d52f4e](https://github.com/dallay/agentsync/commit/8d52f4e1e5944e41df52348ca56a920e62c86d75))
+* **deps:** update github actions ([#813](https://github.com/dallay/agentsync/issues/813)) ([8bad23a](https://github.com/dallay/agentsync/commit/8bad23adda635f2d4deb1afaa703fea71056eaeb))
+* **deps:** update github actions ([#824](https://github.com/dallay/agentsync/issues/824)) ([4ef0288](https://github.com/dallay/agentsync/commit/4ef0288627a80072388fb29f8b573d2dae0a1c15))
+* **deps:** update node.js to v26.15.1 ([#829](https://github.com/dallay/agentsync/issues/829)) ([ad8dd9c](https://github.com/dallay/agentsync/commit/ad8dd9c1c0b77f63e4f36c034e700c75956b0119))
+* **deps:** update sonarsource/sonarqube-scan-action action to v9 ([#830](https://github.com/dallay/agentsync/issues/830)) ([76f568b](https://github.com/dallay/agentsync/commit/76f568bd484105a25af8f079bf8324fb5817bf4a))
+* **npm:** use Bun for wrapper type checking ([#820](https://github.com/dallay/agentsync/issues/820)) ([3308194](https://github.com/dallay/agentsync/commit/330819486e44b125311e648002d1aba32649695b))
+
 ## [1.55.0](https://github.com/dallay/agentsync/compare/v1.54.0...v1.55.0) (2026-12-14)
 
 
