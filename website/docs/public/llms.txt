@@ -1,0 +1,20 @@
+# AgentSync
+
+> A cross-platform Rust CLI for synchronizing AI coding assistant configurations from a single source using symbolic links, with support for instructions, skills, commands, and MCP servers.
+
+## Documentation
+
+- [Overview](https://dallay.github.io/agentsync/): What AgentSync does and how to get started.
+- [Getting started](https://dallay.github.io/agentsync/guides/getting-started/): Install and configure AgentSync for a project.
+- [Instruction files](https://dallay.github.io/agentsync/concepts/instruction-files/): Understand shared agent instructions.
+- [Sync types](https://dallay.github.io/agentsync/concepts/sync-types/): Learn the available synchronization modes.
+- [Configuration recipes](https://dallay.github.io/agentsync/guides/recipes/): Common configuration patterns.
+- [MCP integration](https://dallay.github.io/agentsync/guides/mcp/): Synchronize MCP server configurations.
+- [Skills](https://dallay.github.io/agentsync/guides/skills/): Install and manage reusable agent skills.
+- [CLI reference](https://dallay.github.io/agentsync/reference/cli/): Commands, options, and CLI usage.
+- [Configuration reference](https://dallay.github.io/agentsync/reference/configuration/): Supported configuration fields.
+- [Troubleshooting](https://dallay.github.io/agentsync/guides/troubleshooting/): Diagnose synchronization issues.
+
+## Optional
+
+- [Documentación en español](https://dallay.github.io/agentsync/es/): Spanish-language documentation.
