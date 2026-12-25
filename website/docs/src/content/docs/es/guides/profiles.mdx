@@ -93,8 +93,11 @@ Si el perfil activo cambia después de `apply`, el journal privado de ownership 
 entrada del ledger de symlinks guarda los IDs de los agents owners, el destino relativo al proyecto,
 el target esperado y la identidad de un backup creado por AgentSync. El journal write-ahead privado
 registra el target pendiente antes de reemplazar un link y la identidad del backup antes de mover un
-destino preexistente. `revert` restaura un backup solo si su identidad coincide con el ledger. La
-limpieza conserva un destino si su symlink no coincide con ninguno de los targets registrados.
+destino preexistente. `revert` compara la identidad para destinos administrados con una entrada en el
+ledger. Un destino legacy sin registro conserva el comportamiento anterior y no recibe esa
+comprobación. La limpieza conserva un destino si su symlink no coincide con ninguno de los targets
+registrados; los hijos de `symlink-contents` sin patrón se descubren según el contenido actual del
+directorio y se pueden quitar aunque sus targets hayan cambiado antes de la limpieza.
 
 ## Límites de seguridad
 

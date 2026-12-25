@@ -410,6 +410,19 @@ impl Linker {
                         .as_deref()
                         .is_some_and(|pending| pending != expected_target))
         });
+        let mut existing_record = existing_record;
+        if let Some(record) = existing_record.as_ref()
+            && let Some(pending_target) = record.pending_target.as_deref()
+            && pending_target != expected_target
+        {
+            let reconciled_target = self.reconcile_pending_managed_symlink(dest, record)?;
+            self.record_managed_symlink(agent_id, dest, &reconciled_target, false)?;
+            existing_record = self
+                .managed_symlink_records
+                .borrow()
+                .get(&destination)
+                .cloned();
+        }
         let shared_update_allowed = if let Some(record) = existing_record
             .as_ref()
             .filter(|_| shared_transition_required)
@@ -460,6 +473,47 @@ impl Linker {
         drop(records);
         self.append_managed_symlink_intent(&destination)?;
         Ok(())
+    }
+
+    fn reconcile_pending_managed_symlink(
+        &self,
+        dest: &Path,
+        record: &crate::mcp_ownership::ManagedSymlinkRecord,
+    ) -> Result<PathBuf> {
+        let (Some(name), Some(parent_path)) = (dest.file_name(), dest.parent()) else {
+            anyhow::bail!("managed symlink destination has no parent or final component");
+        };
+        let parent = self.open_project_relative_directory(parent_path)?;
+        let current_target = match parent.symlink_metadata(name) {
+            Ok(metadata) if metadata.file_type().is_symlink() => Some(parent.read_link(name)?),
+            Ok(_) => anyhow::bail!(
+                "destination {} is not a symlink while a previous update is pending",
+                dest.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "failed to inspect pending managed symlink {}",
+                        dest.display()
+                    )
+                });
+            }
+        };
+        let Some(current_target) = current_target else {
+            return Ok(PathBuf::from(&record.expected_target));
+        };
+        let matches_recorded_target = current_target == Path::new(&record.expected_target)
+            || record
+                .pending_target
+                .as_deref()
+                .is_some_and(|pending| current_target == Path::new(pending));
+        anyhow::ensure!(
+            matches_recorded_target,
+            "destination {} has an unrecognized symlink target while a previous update is pending",
+            dest.display()
+        );
+        Ok(current_target)
     }
 
     fn selected_shared_symlink_projection_matches(

@@ -2407,6 +2407,38 @@ type = "symlink"
         assert!(escape.to_string().contains("escapes the project root"));
     }
 
+    #[test]
+    fn equivalent_profile_mcp_command_paths_do_not_conflict() {
+        let temp_dir = TempDir::new().unwrap();
+        create_test_profiles(
+            &temp_dir,
+            &[
+                (
+                    "dot-path",
+                    "[mcp_servers.fixture]\ncommand = \"./bin/server\"\n",
+                ),
+                (
+                    "plain-path",
+                    "[mcp_servers.fixture]\ncommand = \"bin/server\"\n",
+                ),
+            ],
+        );
+        let profiles_dir = temp_dir.path().join(PROFILES_DIR);
+
+        let result = apply_profiles(
+            &base_config(),
+            &profiles_dir,
+            &["dot-path".into(), "plain-path".into()],
+            temp_dir.path(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            result.config.mcp_servers["fixture"].command.as_deref(),
+            Some("profiles/bin/server")
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn profile_paths_reject_symlink_to_outside_project() {

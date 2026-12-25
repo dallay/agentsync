@@ -90,8 +90,11 @@ If the active profile changes after an apply, the private ownership journal lets
 the owner agent IDs, project-relative destination, expected symlink target, and identity of an
 AgentSync-created backup. The private write-ahead journal records pending targets before replacing a
 link and backup identity before moving a pre-existing destination. `revert` restores a backup only
-when its identity matches the ledger. Cleanup preserves a destination when its symlink matches
-neither recorded target.
+when its identity matches the ledger for a ledger-managed destination. A legacy destination without a
+ledger record keeps the previous restore behavior and does not receive that identity check. Cleanup
+preserves a destination when its symlink matches neither recorded target; `symlink-contents` children
+without a pattern are discovered from the current directory contents and may be removed even if
+their targets changed before cleanup.
 
 ## Security boundaries
 

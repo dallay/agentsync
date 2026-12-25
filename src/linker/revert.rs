@@ -480,10 +480,8 @@ impl Linker {
                     self.revert_destination_all_owners(&dest, options, &mut result)?;
                 }
                 Ok(dest) => {
-                    if !options.dry_run {
-                        for agent_id in selected_owners {
-                            self.forget_managed_symlink_owner(&dest, agent_id)?;
-                        }
+                    for agent_id in selected_owners {
+                        self.forget_managed_symlink_owner(&dest, agent_id)?;
                     }
                     result.skipped += 1;
                     tracing::warn!(path = %dest.display(), owners = ?record.agent_ids, "Keeping a shared symlink owned by agents outside the revert filter");
@@ -1187,8 +1185,15 @@ impl Linker {
         options: &SyncOptions,
         result: &mut SyncResult,
     ) -> Result<()> {
-        if let Some((_, record)) = self.peek_managed_symlink_record(dest)
-            && expected_owner.is_some_and(|owner| !record.agent_ids.contains(owner))
+        let stored_record = self.peek_managed_symlink_record(dest);
+        let stored_owner = expected_owner.and_then(|owner| {
+            stored_record
+                .as_ref()
+                .and_then(|(_, record)| Self::managed_owner_id(record, owner))
+        });
+        if let Some((_, record)) = stored_record.as_ref()
+            && expected_owner.is_some()
+            && stored_owner.is_none()
         {
             result.skipped += 1;
             tracing::warn!(
@@ -1199,13 +1204,11 @@ impl Linker {
             );
             return Ok(());
         }
-        if let (Some(owner), Some((_, record))) =
-            (expected_owner, self.peek_managed_symlink_record(dest))
+        if let (Some(_), Some((_, record)), Some(owner)) =
+            (expected_owner, stored_record.as_ref(), stored_owner)
             && record.agent_ids.len() > 1
         {
-            if !options.dry_run {
-                self.forget_managed_symlink_owner(dest, owner)?;
-            }
+            self.forget_managed_symlink_owner(dest, owner)?;
             result.skipped += 1;
             tracing::info!(
                 path = %dest.display(),
@@ -1247,6 +1250,20 @@ impl Linker {
             self.forget_managed_symlink(dest)?;
         }
         Ok(())
+    }
+
+    fn managed_owner_id<'a>(
+        record: &'a crate::mcp_ownership::ManagedSymlinkRecord,
+        requested: &str,
+    ) -> Option<&'a str> {
+        if let Some(owner) = record.agent_ids.get(requested) {
+            return Some(owner.as_str());
+        }
+        let canonical_requested = crate::agent_ids::canonical_any_agent_id(requested)?;
+        record.agent_ids.iter().find_map(|owner| {
+            (crate::agent_ids::canonical_any_agent_id(owner) == Some(canonical_requested))
+                .then_some(owner.as_str())
+        })
     }
 
     fn revert_destination_inner(
@@ -3605,6 +3622,168 @@ mod tests {
         assert_eq!(fs::read_to_string(&dest).unwrap(), "orig-mapped\n");
         assert!(!backup.exists());
         assert_eq!(result.restored, 1);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn revert_dry_run_counts_filtered_shared_owner_once_without_changing_ownership() {
+        use std::collections::BTreeMap;
+
+        let temp = TempDir::new().unwrap();
+        let project_root = temp.path().join("project");
+        let data_root = temp.path().join("data");
+        fs::create_dir_all(project_root.join(".agents")).unwrap();
+        fs::write(project_root.join(".agents/source.md"), "source").unwrap();
+
+        let make_agent = || crate::config::AgentConfig {
+            enabled: true,
+            targets: BTreeMap::from([(
+                "instructions".to_string(),
+                make_target("source.md", "shared.md", SyncType::Symlink),
+            )]),
+            ..Default::default()
+        };
+        let config = crate::config::Config {
+            source_dir: ".agents".to_string(),
+            agents: BTreeMap::from([
+                ("agent-a".to_string(), make_agent()),
+                ("agent-b".to_string(), make_agent()),
+            ]),
+            ..Default::default()
+        };
+        let linker = Linker::new(config, project_root.join("agentsync.toml"))
+            .with_mcp_ownership_data_root_for_tests(data_root.clone());
+
+        let applied = linker.sync(&SyncOptions::default()).unwrap();
+        assert_eq!(applied.errors, 0);
+        let destination = project_root.join("shared.md");
+        assert!(destination.is_symlink());
+
+        let store =
+            crate::mcp_ownership::McpOwnershipStore::open_at(&project_root, &data_root).unwrap();
+        let read_owner_ids = || {
+            store
+                .read_existing_read_only()
+                .unwrap()
+                .unwrap()
+                .managed_symlink_targets
+                .values()
+                .flat_map(|records| records.values())
+                .next()
+                .unwrap()
+                .agent_ids
+                .clone()
+        };
+        let owners_before = read_owner_ids();
+        assert_eq!(
+            owners_before,
+            std::collections::BTreeSet::from(["agent-a".to_string(), "agent-b".to_string()])
+        );
+
+        let result = linker
+            .revert(&SyncOptions {
+                dry_run: true,
+                agents: Some(vec!["agent-a".to_string()]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        assert_eq!(result.skipped, 1);
+        assert!(destination.is_symlink());
+        assert_eq!(read_owner_ids(), owners_before);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn revert_matches_canonical_agent_alias_for_symlink_contents() {
+        use std::collections::BTreeMap;
+
+        let temp = TempDir::new().unwrap();
+        let project_root = temp.path().join("project");
+        let data_root = temp.path().join("data");
+        fs::create_dir_all(project_root.join(".agents/skills")).unwrap();
+        fs::write(project_root.join(".agents/skills/SKILL.md"), "skill").unwrap();
+        let target = make_target("skills", "agent-skills", SyncType::SymlinkContents);
+        let config = crate::config::Config {
+            source_dir: ".agents".to_string(),
+            agents: BTreeMap::from([(
+                "z-code".to_string(),
+                crate::config::AgentConfig {
+                    enabled: true,
+                    targets: BTreeMap::from([("skills".to_string(), target)]),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        let linker = Linker::new(config, project_root.join("agentsync.toml"))
+            .with_mcp_ownership_data_root_for_tests(data_root);
+        let destination = project_root.join("agent-skills/SKILL.md");
+
+        let applied = linker.sync(&SyncOptions::default()).unwrap();
+        assert_eq!(applied.errors, 0);
+        assert!(destination.is_symlink());
+
+        let result = linker.revert(&SyncOptions::default()).unwrap();
+
+        assert_eq!(result.errors, 0);
+        assert_eq!(result.skipped, 0);
+        assert_eq!(result.removed, 1);
+        assert!(!destination.is_symlink());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn revert_restores_backup_after_adopting_an_existing_legacy_symlink() {
+        use std::collections::BTreeMap;
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().unwrap();
+        let project_root = temp.path().join("project");
+        let data_root = temp.path().join("data");
+        fs::create_dir_all(project_root.join(".agents")).unwrap();
+        fs::write(
+            project_root.join(".agents/instructions.md"),
+            "current source",
+        )
+        .unwrap();
+        fs::write(project_root.join("instructions.md.bak"), "legacy original").unwrap();
+        symlink(
+            ".agents/instructions.md",
+            project_root.join("instructions.md"),
+        )
+        .unwrap();
+
+        let target = make_target("instructions.md", "instructions.md", SyncType::Symlink);
+        let config = crate::config::Config {
+            source_dir: ".agents".to_string(),
+            agents: BTreeMap::from([(
+                "agent".to_string(),
+                crate::config::AgentConfig {
+                    enabled: true,
+                    targets: BTreeMap::from([("instructions".to_string(), target)]),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        let linker = Linker::new(config, project_root.join("agentsync.toml"))
+            .with_mcp_ownership_data_root_for_tests(data_root);
+
+        let adopted = linker.sync(&SyncOptions::default()).unwrap();
+        assert_eq!(adopted.errors, 0);
+        assert!(project_root.join("instructions.md").is_symlink());
+
+        let result = linker.revert(&SyncOptions::default()).unwrap();
+
+        assert_eq!(result.errors, 0);
+        assert_eq!(result.skipped, 0);
+        assert_eq!(result.restored, 1);
+        assert_eq!(
+            fs::read_to_string(project_root.join("instructions.md")).unwrap(),
+            "legacy original"
+        );
+        assert!(!project_root.join("instructions.md.bak").exists());
     }
 
     #[test]

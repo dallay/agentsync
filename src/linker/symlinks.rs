@@ -569,6 +569,79 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn preparing_a_new_target_reconciles_the_live_pending_target_first() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let temp = TempDir::new().unwrap();
+        let project_root = temp.path().join("project");
+        let data_root = temp.path().join("data");
+        fs::create_dir_all(project_root.join(".agents")).unwrap();
+        for source in ["old.md", "new.md", "latest.md"] {
+            fs::write(project_root.join(".agents").join(source), source).unwrap();
+        }
+        let destination = project_root.join("dest.md");
+        let config_path = project_root.join("agentsync.toml");
+        let config_for = |source: &str| Config {
+            source_dir: ".agents".into(),
+            agents: BTreeMap::from([(
+                "test".into(),
+                AgentConfig {
+                    targets: BTreeMap::from([(
+                        "instructions".into(),
+                        TargetConfig {
+                            source: source.into(),
+                            destination: "dest.md".into(),
+                            sync_type: SyncType::Symlink,
+                            pattern: None,
+                            exclude: Vec::new(),
+                            mappings: Vec::new(),
+                        },
+                    )]),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+
+        let original = Linker::new(config_for("old.md"), config_path.clone())
+            .with_mcp_ownership_data_root_for_tests(data_root.clone());
+        assert!(original.sync(&SyncOptions::default()).unwrap().created > 0);
+        drop(original);
+
+        let interrupted = Linker::new(config_for("new.md"), config_path.clone())
+            .with_mcp_ownership_data_root_for_tests(data_root.clone());
+        interrupted.set_symlink_after_create_hook_for_tests(|_| panic!("simulated interruption"));
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            interrupted.sync(&SyncOptions::default())
+        }));
+        assert!(result.is_err());
+        assert_eq!(
+            fs::read_link(&destination).unwrap(),
+            PathBuf::from(".agents/new.md")
+        );
+        drop(interrupted);
+
+        let next = Linker::new(config_for("latest.md"), config_path.clone())
+            .with_mcp_ownership_data_root_for_tests(data_root.clone());
+        next.prepare_managed_symlink(
+            "test",
+            &destination,
+            Path::new(".agents/latest.md"),
+            &SyncOptions::default(),
+        )
+        .unwrap();
+        next.finish_managed_symlink_operation(false).unwrap();
+
+        let store = McpOwnershipStore::open_at(&project_root, &data_root).unwrap();
+        let manifest = store.read_existing_read_only().unwrap().unwrap();
+        let config_id = store.config_path_id(&project_root, &config_path);
+        let record = &manifest.managed_symlink_targets[&config_id]["dest.md"];
+        assert_eq!(record.expected_target, ".agents/new.md");
+        assert_eq!(record.pending_target.as_deref(), Some(".agents/latest.md"));
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn shared_destination_updates_when_all_owners_select_the_same_target() {
         let temp = TempDir::new().unwrap();
         let project_root = temp.path().join("project");

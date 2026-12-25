@@ -729,9 +729,21 @@ pub(crate) fn is_valid_skill_name(name: &str) -> bool {
         && characters.first() != Some(&'-')
         && characters.last() != Some(&'-')
         && !name.contains("--")
-        && characters
-            .into_iter()
-            .all(|character| character == '-' || character.is_lowercase() || character.is_numeric())
+        && characters.into_iter().all(|character| {
+            character == '-'
+                || (is_unicode_letter_or_number(character)
+                    && (character.is_lowercase() || character.is_numeric()))
+        })
+}
+
+fn is_unicode_letter_or_number(character: char) -> bool {
+    static UNICODE_LETTER_OR_NUMBER: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"\A[\p{L}\p{N}]\z")
+                .expect("Unicode letter/number character class must compile")
+        });
+    let mut encoded = [0; 4];
+    UNICODE_LETTER_OR_NUMBER.is_match(character.encode_utf8(&mut encoded))
 }
 
 fn diagnostic(
@@ -1757,6 +1769,12 @@ mod tests {
     }
 
     #[test]
+    fn skill_names_require_lowercase_alphanumeric_unicode_characters() {
+        assert!(!is_valid_skill_name("a\u{0345}-skill"));
+        assert!(is_valid_skill_name("café-skill"));
+    }
+
+    #[test]
     fn oversized_root_manifest_is_not_reported_as_missing() {
         let temp_dir = TempDir::new().unwrap();
         let skill = temp_dir.path().join("oversized-skill");
@@ -2014,6 +2032,23 @@ mod tests {
             Some(column)
         );
         assert_eq!(report.findings.len(), 1);
+    }
+
+    #[test]
+    fn markdown_reference_with_trailing_separator_requires_a_directory() {
+        let temp_dir = TempDir::new().unwrap();
+        let skill = temp_dir.path().join("directory-reference");
+        create_test_skill(
+            &skill,
+            "---\nname: directory-reference\ndescription: Directory references.\n---\n[guide](./guide.md/)\n",
+        );
+        fs::write(skill.join("guide.md"), "A regular file, not a directory.\n").unwrap();
+
+        let report = validate_skill(&skill).unwrap();
+
+        assert!(report.findings.iter().any(|finding| {
+            finding.rule_id == "relative-references" && finding.severity == Severity::Error
+        }));
     }
 
     #[test]
