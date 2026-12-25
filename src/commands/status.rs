@@ -1,5 +1,6 @@
 use crate::output::{HumanFormatter, LabelKind, OutputMode};
 use agentsync::Linker;
+use agentsync::profile::resolve_project_config;
 use anyhow::Result;
 use clap::Args;
 use std::path::{Path, PathBuf};
@@ -19,7 +20,7 @@ pub struct StatusArgs {
 
 pub fn run_status(json: bool, project_root: PathBuf) -> Result<()> {
     let config_path = agentsync::config::Config::find_config(&project_root)?;
-    let config = agentsync::config::Config::load(&config_path)?;
+    let config = resolve_project_config(&config_path)?.config;
     let linker = Linker::new(config, config_path.clone());
 
     let entries = collect_status_entries(&linker, &config_path)?;

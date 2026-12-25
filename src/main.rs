@@ -6,12 +6,12 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use colored::Colorize;
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use agentsync::logging::LogFormat;
 use agentsync::{
     Linker, PluginApplyMode, PluginManager, SyncOptions, SyncResult, config::Config, gitignore,
-    init, plugins::PluginApplyResult,
+    init, plugins::PluginApplyResult, profile::resolve_project_config,
 };
 use tracing_subscriber::filter::LevelFilter;
 mod commands;
@@ -46,6 +46,10 @@ fn should_spawn_update_check(command: &Commands) -> bool {
     }
     // `audit` is a read-only, offline static analysis and must not perform network access.
     if matches!(command, Commands::Audit { .. }) {
+        return false;
+    }
+    // Profile management reads local config/profile files or writes only the selected-profile list.
+    if matches!(command, Commands::Profile { .. }) {
         return false;
     }
     !matches!(command, Commands::Inspect { .. })
@@ -515,7 +519,31 @@ fn handle_apply(args: ApplyArgs) -> Result<()> {
     if args.verbose {
         tracing::debug!(config_path = %config_path.display(), "Using config");
     }
-    let config = Config::load(&config_path)?;
+    let config = match resolve_project_config(&config_path) {
+        Ok(resolved) => resolved.config,
+        Err(profile_error) if args.clean => {
+            let (base_config, _) = resolve_recovery_config(&config_path)?;
+            let linker = Linker::new(base_config, config_path.clone());
+            let use_color = human_use_color();
+            print_lines(&render_clean_phase_with_color(args.dry_run, use_color));
+            let clean_options = SyncOptions {
+                dry_run: args.dry_run,
+                verbose: args.verbose,
+                ..Default::default()
+            };
+            let clean_result = linker.clean(&clean_options)?;
+            println!();
+            print_lines(&render_clean_summary_with_color(
+                args.dry_run,
+                &clean_result,
+                use_color,
+            ));
+            anyhow::bail!(
+                "profile resolution failed; cleanup used the base config and ownership ledger, and apply was not run: {profile_error}"
+            );
+        }
+        Err(error) => return Err(error),
+    };
     let plugin_manager = PluginManager::new(
         Config::project_root(&config_path),
         config_path.clone(),
@@ -683,7 +711,7 @@ fn handle_clean(
         Some(p) => p,
         None => Config::find_config(&start_dir)?,
     };
-    let config = Config::load(&config_path)?;
+    let (config, _) = resolve_recovery_config(&config_path)?;
     let linker = Linker::new(config, config_path);
     let use_color = human_use_color();
     if dry_run {
@@ -702,6 +730,29 @@ fn handle_clean(
         dry_run, &result, use_color,
     ));
     Ok(())
+}
+
+fn resolve_recovery_config(config_path: &Path) -> Result<(Config, bool)> {
+    match resolve_project_config(config_path) {
+        Ok(resolved) => Ok((resolved.config, false)),
+        Err(profile_error) => {
+            let config = Config::load(config_path).with_context(|| {
+                format!(
+                    "profile resolution failed ({profile_error}); failed to load base config for recovery"
+                )
+            })?;
+            tracing::warn!(
+                error = %profile_error,
+                config_path = %config_path.display(),
+                "Profile resolution failed; using base config and ownership ledger for recovery"
+            );
+            println!(
+                "  {} Profile resolution failed; using base config and ownership ledger for recovery: {profile_error}",
+                "!".yellow()
+            );
+            Ok((config, true))
+        }
+    }
 }
 
 /// Revert drops the managed gitignore block only on unfiltered runs: it is
@@ -747,7 +798,7 @@ fn handle_revert(
         Some(p) => p,
         None => Config::find_config(&start_dir)?,
     };
-    let config = Config::load(&config_path)?;
+    let (config, profile_resolution_failed) = resolve_recovery_config(&config_path)?;
     let linker = Linker::new(config, config_path);
     let use_color = human_use_color();
     if dry_run {
@@ -763,8 +814,8 @@ fn handle_revert(
         ..Default::default()
     };
     let mut result = linker.revert(&options)?;
-    let cleanup_gitignore =
-        revert_should_cleanup_gitignore(linker.config(), &options.agents, &result);
+    let cleanup_gitignore = !profile_resolution_failed
+        && revert_should_cleanup_gitignore(linker.config(), &options.agents, &result);
     println!();
     print_lines(&render_mcp_phase(dry_run, use_color));
     match linker.restore_mcp_ownership(dry_run, options.agents.as_ref()) {
@@ -1245,7 +1296,7 @@ mod tests {
     #[test]
     fn update_check_decision_matches_command_contract() {
         // Only offline or read-only commands must avoid the background update check.
-        let cases: [(&[&str], bool); 50] = [
+        let cases: [(&[&str], bool); 52] = [
             (&["agentsync", "apply"], true),
             (&["agentsync", "apply", "--offline"], false),
             (&["agentsync", "apply", "--dry-run"], true),
@@ -1302,6 +1353,8 @@ mod tests {
                 &["agentsync", "inspect", "--agent", "codex", "--json"],
                 false,
             ),
+            (&["agentsync", "profile", "list"], false),
+            (&["agentsync", "profile", "use", "backend"], false),
             (&["agentsync", "init", "--wizard"], true),
             (&["agentsync", "skill", "install", "demo", "--json"], true),
             (&["agentsync", "skill", "uninstall", "demo", "--json"], true),
@@ -1346,8 +1399,10 @@ mod tests {
         }
         Config {
             source_dir: ".".to_string(),
+            resolved_source_dir: None,
             compress_agents_md: false,
             default_agents: default_agents.into_iter().map(str::to_string).collect(),
+            profiles: Default::default(),
             agents: map,
             gitignore: Default::default(),
             mcp: Default::default(),

@@ -328,8 +328,10 @@ mod tests {
 
         let config = Config {
             source_dir: ".".to_string(),
+            resolved_source_dir: None,
             compress_agents_md: false,
             default_agents: vec![],
+            profiles: Default::default(),
             agents: BTreeMap::new(),
             gitignore: Default::default(),
             mcp: Default::default(),
@@ -675,8 +677,10 @@ mod tests {
 
         let config = Config {
             source_dir: ".agents".to_string(),
+            resolved_source_dir: None,
             compress_agents_md: false,
             default_agents: vec![],
+            profiles: Default::default(),
             agents,
             gitignore: Default::default(),
             mcp: Default::default(),

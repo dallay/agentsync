@@ -386,6 +386,20 @@ impl Linker {
             anyhow::bail!("--keep-backups is not supported on Windows");
         }
 
+        self.begin_managed_symlink_operation(options.dry_run, false)?;
+        let result = self.revert_inner(options);
+        let ledger_result = self.finish_managed_symlink_operation(options.dry_run);
+        match (result, ledger_result) {
+            (Ok(result), Ok(())) => Ok(result),
+            (Err(error), Ok(())) => Err(error),
+            (Ok(_), Err(error)) => Err(error),
+            (Err(error), Err(ledger_error)) => Err(error.context(format!(
+                "failed to persist managed symlink ownership: {ledger_error}"
+            ))),
+        }
+    }
+
+    fn revert_inner(&self, options: &SyncOptions) -> Result<SyncResult> {
         let mut result = SyncResult::default();
 
         println!("{}", "Reverting managed symlinks...".cyan());
@@ -407,7 +421,12 @@ impl Linker {
             for target_config in agent_config.targets.values() {
                 match target_config.sync_type {
                     SyncType::Symlink => {
-                        self.revert_symlink_target(target_config, options, &mut result)?;
+                        self.revert_symlink_target(
+                            agent_name,
+                            target_config,
+                            options,
+                            &mut result,
+                        )?;
                     }
                     SyncType::SymlinkContents => {
                         self.revert_symlink_contents_target(
@@ -418,7 +437,12 @@ impl Linker {
                         )?;
                     }
                     SyncType::NestedGlob => {
-                        self.revert_nested_glob_target(target_config, options, &mut result)?;
+                        self.revert_nested_glob_target(
+                            agent_name,
+                            target_config,
+                            options,
+                            &mut result,
+                        )?;
                     }
                     SyncType::ModuleMap => {
                         self.revert_module_map_target(
@@ -440,6 +464,35 @@ impl Linker {
             );
         }
 
+        for (destination, record) in self.unprocessed_managed_symlink_records() {
+            let selected_owners = record
+                .agent_ids
+                .iter()
+                .filter(|agent_id| self.agent_selected_for_managed_symlink(agent_id, options))
+                .collect::<Vec<_>>();
+            if selected_owners.is_empty() {
+                continue;
+            }
+            match self.resolve_managed_symlink_destination(&destination) {
+                Ok(dest) if selected_owners.len() == record.agent_ids.len() => {
+                    // The ledger narrows cleanup to one exact destination and expected target,
+                    // so source discovery completeness is not needed to authorize removal.
+                    self.revert_destination_all_owners(&dest, options, &mut result)?;
+                }
+                Ok(dest) => {
+                    for agent_id in selected_owners {
+                        self.forget_managed_symlink_owner(&dest, agent_id)?;
+                    }
+                    result.skipped += 1;
+                    tracing::warn!(path = %dest.display(), owners = ?record.agent_ids, "Keeping a shared symlink owned by agents outside the revert filter");
+                }
+                Err(error) => {
+                    result.errors += 1;
+                    tracing::warn!(destination = %destination, error = %error, "Skipping unsafe stale managed symlink during revert");
+                }
+            }
+        }
+
         Ok(result)
     }
 
@@ -447,6 +500,7 @@ impl Linker {
     /// restore the `.bak` backup if one exists.
     fn revert_symlink_target(
         &self,
+        agent_name: &str,
         target_config: &crate::config::TargetConfig,
         options: &SyncOptions,
         result: &mut SyncResult,
@@ -460,7 +514,7 @@ impl Linker {
             }
         };
         let expected = self.symlink_expected_target(&dest, target_config);
-        self.revert_destination(&dest, expected, options, result)
+        self.revert_destination_for_agent(&dest, expected, agent_name, options, result)
     }
 
     /// Expected link content `apply` would have written for a `symlink`
@@ -603,7 +657,7 @@ impl Linker {
             }
         };
         if metadata.file_type().is_symlink() {
-            return self.revert_destination(&dest, None, options, result);
+            return self.revert_destination_for_agent(&dest, None, agent_name, options, result);
         }
         if !metadata.is_dir() {
             return Ok(());
@@ -643,7 +697,13 @@ impl Linker {
                 }
                 let expected =
                     self.symlink_contents_expected_target(agent_name, target_config, &entry_path);
-                self.revert_destination(&entry_path, expected, options, result)?;
+                self.revert_destination_for_agent(
+                    &entry_path,
+                    expected,
+                    agent_name,
+                    options,
+                    result,
+                )?;
             } else if entry_path
                 .file_name()
                 .and_then(OsStr::to_str)
@@ -709,12 +769,16 @@ impl Linker {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                         let expected =
                             self.symlink_contents_expected_target(agent_name, target_config, &twin);
-                        self.revert_destination(&twin, expected, options, result)?;
+                        self.revert_destination_for_agent(
+                            &twin, expected, agent_name, options, result,
+                        )?;
                     }
                     Ok(metadata) if metadata.file_type().is_symlink() => {
                         let expected =
                             self.symlink_contents_expected_target(agent_name, target_config, &twin);
-                        self.revert_destination(&twin, expected, options, result)?;
+                        self.revert_destination_for_agent(
+                            &twin, expected, agent_name, options, result,
+                        )?;
                     }
                     Ok(_) => {
                         // Orphan backup whose twin is a real file: left in place,
@@ -741,6 +805,7 @@ impl Linker {
     /// generated symlink, restoring backups where present.
     fn revert_nested_glob_target(
         &self,
+        agent_name: &str,
         target_config: &crate::config::TargetConfig,
         options: &SyncOptions,
         result: &mut SyncResult,
@@ -782,7 +847,13 @@ impl Linker {
                     "Source discovery root missing; attempting dest-side orphan restore"
                 );
                 let handled = HashSet::new();
-                self.revert_nested_glob_orphans(target_config, options, result, &handled)?;
+                self.revert_nested_glob_orphans(
+                    agent_name,
+                    target_config,
+                    options,
+                    result,
+                    &handled,
+                )?;
                 return Ok(());
             }
             enumerate::NestedGlobDiscoveryStatus::Incomplete {
@@ -831,7 +902,7 @@ impl Linker {
             };
             // The match's source full path is exactly what apply linked from.
             let expected = self.relative_path(dest, &item.source, false).ok();
-            self.revert_destination(dest, expected, options, result)?;
+            self.revert_destination_for_agent(dest, expected, agent_name, options, result)?;
         }
         // Phase 2 (issue #635.3): source discovery only sees live sources, so a
         // source file deleted after apply leaves its symlink plus `.bak` twin
@@ -844,7 +915,7 @@ impl Linker {
                 handled.insert(dest.clone());
             }
         }
-        self.revert_nested_glob_orphans(target_config, options, result, &handled)?;
+        self.revert_nested_glob_orphans(agent_name, target_config, options, result, &handled)?;
         Ok(())
     }
 
@@ -889,6 +960,7 @@ impl Linker {
     /// so user-owned `.bak` files never inflate skip counters.
     fn revert_nested_glob_orphans(
         &self,
+        agent_name: &str,
         target_config: &crate::config::TargetConfig,
         options: &SyncOptions,
         result: &mut SyncResult,
@@ -959,14 +1031,15 @@ impl Linker {
             let Ok(dest_rel) = dest.strip_prefix(&self.project_root) else {
                 continue;
             };
-            let dest_rel_str = dest_rel.to_string_lossy().replace('\\', "/");
+            let dest_rel_str = super::normalize_managed_destination(dest_rel);
             if !prefix.is_empty() {
-                let prefix_norm = prefix.replace('\\', "/");
+                let prefix_norm = super::normalize_managed_destination(Path::new(&prefix));
                 if !dest_rel_str.starts_with(prefix_norm.as_str()) {
                     continue;
                 }
             }
-            if !suffix_needle.is_empty() && !dest_rel_str.ends_with(suffix_needle.as_str()) {
+            let suffix_norm = super::normalize_managed_destination(Path::new(&suffix_needle));
+            if !suffix_norm.is_empty() && !dest_rel_str.ends_with(suffix_norm.as_str()) {
                 continue;
             }
             // Ownership: dangling symlink into the search root + regular
@@ -1023,7 +1096,7 @@ impl Linker {
 
         for (dest, stored) in candidates {
             tracing::debug!(path = %dest.display(), "Restoring nested-glob orphan with dangling source");
-            self.revert_destination(&dest, Some(stored), options, result)?;
+            self.revert_destination_for_agent(&dest, Some(stored), agent_name, options, result)?;
         }
         Ok(())
     }
@@ -1060,7 +1133,7 @@ impl Linker {
             } else {
                 None
             };
-            self.revert_destination(&dest, expected, options, result)?;
+            self.revert_destination_for_agent(&dest, expected, agent_name, options, result)?;
         }
         Ok(())
     }
@@ -1073,10 +1146,131 @@ impl Linker {
     /// the user after apply: warn, count a skip, and touch neither the link
     /// nor its `.bak`. `None` means the applied source is uncomputable (the
     /// source vanished): warn and skip the same way.
+    #[cfg(test)]
     pub(super) fn revert_destination(
         &self,
         dest: &Path,
         expected: Option<PathBuf>,
+        options: &SyncOptions,
+        result: &mut SyncResult,
+    ) -> Result<()> {
+        self.revert_destination_with_owner(dest, expected, None, options, result)
+    }
+
+    pub(super) fn revert_destination_for_agent(
+        &self,
+        dest: &Path,
+        expected: Option<PathBuf>,
+        agent_id: &str,
+        options: &SyncOptions,
+        result: &mut SyncResult,
+    ) -> Result<()> {
+        self.revert_destination_with_owner(dest, expected, Some(agent_id), options, result)
+    }
+
+    pub(super) fn revert_destination_all_owners(
+        &self,
+        dest: &Path,
+        options: &SyncOptions,
+        result: &mut SyncResult,
+    ) -> Result<()> {
+        self.revert_destination_with_owner(dest, None, None, options, result)
+    }
+
+    fn revert_destination_with_owner(
+        &self,
+        dest: &Path,
+        expected: Option<PathBuf>,
+        expected_owner: Option<&str>,
+        options: &SyncOptions,
+        result: &mut SyncResult,
+    ) -> Result<()> {
+        let stored_record = self.peek_managed_symlink_record(dest);
+        let stored_owner = expected_owner.and_then(|owner| {
+            stored_record
+                .as_ref()
+                .and_then(|(_, record)| Self::managed_owner_id(record, owner))
+        });
+        if let Some((_, record)) = stored_record.as_ref()
+            && expected_owner.is_some()
+            && stored_owner.is_none()
+        {
+            result.skipped += 1;
+            tracing::warn!(
+                path = %dest.display(),
+                expected_owner,
+                ledger_owners = ?record.agent_ids,
+                "Preserving managed symlink recorded for a different agent"
+            );
+            return Ok(());
+        }
+        if let (Some(_), Some((_, record)), Some(owner)) =
+            (expected_owner, stored_record.as_ref(), stored_owner)
+            && record.agent_ids.len() > 1
+        {
+            self.forget_managed_symlink_owner(dest, owner)?;
+            result.skipped += 1;
+            tracing::info!(
+                path = %dest.display(),
+                remaining_owners = record.agent_ids.len() - 1,
+                "Keeping shared symlink while another agent still owns the destination"
+            );
+            return Ok(());
+        }
+        let ledger_record = self.managed_symlink_record(dest);
+        let expected_targets = ledger_record
+            .as_ref()
+            .map(|(_, record)| {
+                std::iter::once(PathBuf::from(&record.expected_target))
+                    .chain(record.pending_target.as_deref().map(PathBuf::from))
+                    .collect::<Vec<_>>()
+            })
+            .or_else(|| expected.map(|expected| vec![expected]));
+        let expected_backup_identities = ledger_record.as_ref().map(|(_, record)| {
+            (
+                record
+                    .backup_identity
+                    .iter()
+                    .chain(record.pending_backup_identity.iter())
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                record.legacy_backup_restore,
+            )
+        });
+        let skipped_before = result.skipped;
+        let errors_before = result.errors;
+        self.revert_destination_inner(
+            dest,
+            expected_targets,
+            expected_backup_identities,
+            options,
+            result,
+        )?;
+        if !options.dry_run && result.skipped == skipped_before && result.errors == errors_before {
+            self.forget_managed_symlink(dest)?;
+        }
+        Ok(())
+    }
+
+    fn managed_owner_id<'a>(
+        record: &'a crate::mcp_ownership::ManagedSymlinkRecord,
+        requested: &str,
+    ) -> Option<&'a str> {
+        if let Some(owner) = record.agent_ids.get(requested) {
+            return Some(owner.as_str());
+        }
+        let canonical_requested = crate::agent_ids::canonical_any_agent_id(requested)?;
+        record.agent_ids.iter().find_map(|owner| {
+            (crate::agent_ids::canonical_any_agent_id(owner) == Some(canonical_requested))
+                .then_some(owner.as_str())
+        })
+    }
+
+    fn revert_destination_inner(
+        &self,
+        dest: &Path,
+        expected_targets: Option<Vec<PathBuf>>,
+        expected_backup_identities: Option<(Vec<String>, bool)>,
         options: &SyncOptions,
         result: &mut SyncResult,
     ) -> Result<()> {
@@ -1099,8 +1293,14 @@ impl Linker {
             tracing::warn!(path = %dest.display(), "Skipping revert: destination has no parent");
             return Ok(());
         };
+        let has_ledger_record = self.peek_managed_symlink_record(dest).is_some();
         let parent = match self.open_project_relative_directory(parent_path) {
             Ok(parent) => parent,
+            Err(error) if has_ledger_record && self.is_not_found_error(&error) => {
+                self.forget_managed_symlink(dest)?;
+                span.record("outcome", "already_absent");
+                return Ok(());
+            }
             Err(error) => {
                 result.errors += 1;
                 span.record("outcome", "error");
@@ -1122,24 +1322,40 @@ impl Linker {
             .as_ref()
             .filter(|metadata| metadata.file_type().is_symlink())
         {
-            match &expected {
+            match &expected_targets {
                 Some(want) => {
                     let actual = match parent.read_link(name) {
                         Ok(target) => target,
                         Err(e) => {
+                            if self.managed_symlink_record(dest).is_some() {
+                                println!(
+                                    "  {} Skipping managed symlink that cannot be verified safely: {}",
+                                    "!".yellow(),
+                                    dest.display()
+                                );
+                                tracing::warn!(error = %e, path = %dest.display(), "Skipping ledger-managed symlink whose target cannot be verified within the project");
+                                result.skipped += 1;
+                                span.record("outcome", "skipped");
+                                return Ok(());
+                            }
                             result.errors += 1;
                             span.record("outcome", "error");
                             tracing::warn!(error = %e, path = %dest.display(), "Skipping revert: failed to read symlink target");
                             return Ok(());
                         }
                     };
-                    if actual != *want {
+                    if !want.contains(&actual) {
+                        let expected = want
+                            .iter()
+                            .map(|target| target.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ");
                         println!(
                             "  {} Skipping unmanaged symlink (target differs from applied source): {}",
                             "!".yellow(),
                             dest.display()
                         );
-                        tracing::warn!(path = %dest.display(), actual = %actual.display(), expected = %want.display(), "Skipping revert: symlink target differs from applied source");
+                        tracing::warn!(path = %dest.display(), actual = %actual.display(), expected = %expected, "Skipping revert: symlink target differs from applied source");
                         result.skipped += 1;
                         span.record("outcome", "skipped");
                         return Ok(());
@@ -1232,7 +1448,18 @@ impl Linker {
             return Ok(());
         };
         match self.revert_parent_symlink_metadata(&parent, backup_name, &backup) {
-            Ok(_) => {}
+            Ok(metadata) => {
+                if let Some((expected_identities, legacy_restore)) = &expected_backup_identities {
+                    let identity = quarantine::EntryIdentity::stable_key(&metadata);
+                    let identity_matches = expected_identities.contains(&identity);
+                    if !identity_matches && !(*legacy_restore && expected_identities.is_empty()) {
+                        result.skipped += 1;
+                        span.record("outcome", "skipped");
+                        tracing::warn!(path = %backup.display(), "Preserving backup that is not owned by the managed symlink ledger");
+                        return Ok(());
+                    }
+                }
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 span.record("outcome", "ok");
                 return Ok(());
@@ -2861,8 +3088,10 @@ mod tests {
         };
         let config = crate::config::Config {
             source_dir: ".agents".to_string(),
+            resolved_source_dir: None,
             compress_agents_md,
             default_agents: vec![],
+            profiles: Default::default(),
             agents: std::collections::BTreeMap::from([(agent_name.to_string(), agent_config)]),
             gitignore: Default::default(),
             mcp: Default::default(),
@@ -3393,6 +3622,168 @@ mod tests {
         assert_eq!(fs::read_to_string(&dest).unwrap(), "orig-mapped\n");
         assert!(!backup.exists());
         assert_eq!(result.restored, 1);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn revert_dry_run_counts_filtered_shared_owner_once_without_changing_ownership() {
+        use std::collections::BTreeMap;
+
+        let temp = TempDir::new().unwrap();
+        let project_root = temp.path().join("project");
+        let data_root = temp.path().join("data");
+        fs::create_dir_all(project_root.join(".agents")).unwrap();
+        fs::write(project_root.join(".agents/source.md"), "source").unwrap();
+
+        let make_agent = || crate::config::AgentConfig {
+            enabled: true,
+            targets: BTreeMap::from([(
+                "instructions".to_string(),
+                make_target("source.md", "shared.md", SyncType::Symlink),
+            )]),
+            ..Default::default()
+        };
+        let config = crate::config::Config {
+            source_dir: ".agents".to_string(),
+            agents: BTreeMap::from([
+                ("agent-a".to_string(), make_agent()),
+                ("agent-b".to_string(), make_agent()),
+            ]),
+            ..Default::default()
+        };
+        let linker = Linker::new(config, project_root.join("agentsync.toml"))
+            .with_mcp_ownership_data_root_for_tests(data_root.clone());
+
+        let applied = linker.sync(&SyncOptions::default()).unwrap();
+        assert_eq!(applied.errors, 0);
+        let destination = project_root.join("shared.md");
+        assert!(destination.is_symlink());
+
+        let store =
+            crate::mcp_ownership::McpOwnershipStore::open_at(&project_root, &data_root).unwrap();
+        let read_owner_ids = || {
+            store
+                .read_existing_read_only()
+                .unwrap()
+                .unwrap()
+                .managed_symlink_targets
+                .values()
+                .flat_map(|records| records.values())
+                .next()
+                .unwrap()
+                .agent_ids
+                .clone()
+        };
+        let owners_before = read_owner_ids();
+        assert_eq!(
+            owners_before,
+            std::collections::BTreeSet::from(["agent-a".to_string(), "agent-b".to_string()])
+        );
+
+        let result = linker
+            .revert(&SyncOptions {
+                dry_run: true,
+                agents: Some(vec!["agent-a".to_string()]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        assert_eq!(result.skipped, 1);
+        assert!(destination.is_symlink());
+        assert_eq!(read_owner_ids(), owners_before);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn revert_matches_canonical_agent_alias_for_symlink_contents() {
+        use std::collections::BTreeMap;
+
+        let temp = TempDir::new().unwrap();
+        let project_root = temp.path().join("project");
+        let data_root = temp.path().join("data");
+        fs::create_dir_all(project_root.join(".agents/skills")).unwrap();
+        fs::write(project_root.join(".agents/skills/SKILL.md"), "skill").unwrap();
+        let target = make_target("skills", "agent-skills", SyncType::SymlinkContents);
+        let config = crate::config::Config {
+            source_dir: ".agents".to_string(),
+            agents: BTreeMap::from([(
+                "z-code".to_string(),
+                crate::config::AgentConfig {
+                    enabled: true,
+                    targets: BTreeMap::from([("skills".to_string(), target)]),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        let linker = Linker::new(config, project_root.join("agentsync.toml"))
+            .with_mcp_ownership_data_root_for_tests(data_root);
+        let destination = project_root.join("agent-skills/SKILL.md");
+
+        let applied = linker.sync(&SyncOptions::default()).unwrap();
+        assert_eq!(applied.errors, 0);
+        assert!(destination.is_symlink());
+
+        let result = linker.revert(&SyncOptions::default()).unwrap();
+
+        assert_eq!(result.errors, 0);
+        assert_eq!(result.skipped, 0);
+        assert_eq!(result.removed, 1);
+        assert!(!destination.is_symlink());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn revert_restores_backup_after_adopting_an_existing_legacy_symlink() {
+        use std::collections::BTreeMap;
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().unwrap();
+        let project_root = temp.path().join("project");
+        let data_root = temp.path().join("data");
+        fs::create_dir_all(project_root.join(".agents")).unwrap();
+        fs::write(
+            project_root.join(".agents/instructions.md"),
+            "current source",
+        )
+        .unwrap();
+        fs::write(project_root.join("instructions.md.bak"), "legacy original").unwrap();
+        symlink(
+            ".agents/instructions.md",
+            project_root.join("instructions.md"),
+        )
+        .unwrap();
+
+        let target = make_target("instructions.md", "instructions.md", SyncType::Symlink);
+        let config = crate::config::Config {
+            source_dir: ".agents".to_string(),
+            agents: BTreeMap::from([(
+                "agent".to_string(),
+                crate::config::AgentConfig {
+                    enabled: true,
+                    targets: BTreeMap::from([("instructions".to_string(), target)]),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        let linker = Linker::new(config, project_root.join("agentsync.toml"))
+            .with_mcp_ownership_data_root_for_tests(data_root);
+
+        let adopted = linker.sync(&SyncOptions::default()).unwrap();
+        assert_eq!(adopted.errors, 0);
+        assert!(project_root.join("instructions.md").is_symlink());
+
+        let result = linker.revert(&SyncOptions::default()).unwrap();
+
+        assert_eq!(result.errors, 0);
+        assert_eq!(result.skipped, 0);
+        assert_eq!(result.restored, 1);
+        assert_eq!(
+            fs::read_to_string(project_root.join("instructions.md")).unwrap(),
+            "legacy original"
+        );
+        assert!(!project_root.join("instructions.md.bak").exists());
     }
 
     #[test]
@@ -3938,8 +4329,10 @@ mod tests {
         };
         let config = crate::config::Config {
             source_dir: ".agents".to_string(),
+            resolved_source_dir: None,
             compress_agents_md: false,
             default_agents: vec![],
+            profiles: Default::default(),
             agents: std::collections::BTreeMap::from([("zcode".to_string(), agent_config)]),
             gitignore: Default::default(),
             mcp: Default::default(),
@@ -4076,8 +4469,10 @@ mod tests {
         };
         let config = crate::config::Config {
             source_dir: ".agents".to_string(),
+            resolved_source_dir: None,
             compress_agents_md: false,
             default_agents: vec![],
+            profiles: Default::default(),
             agents: std::collections::BTreeMap::from([("zcode".to_string(), agent_config)]),
             gitignore: Default::default(),
             mcp: Default::default(),
@@ -4128,8 +4523,10 @@ mod tests {
         };
         let config = crate::config::Config {
             source_dir: ".agents".to_string(),
+            resolved_source_dir: None,
             compress_agents_md: false,
             default_agents: vec![],
+            profiles: Default::default(),
             agents: std::collections::BTreeMap::from([("zcode".to_string(), agent_config)]),
             gitignore: Default::default(),
             mcp: Default::default(),
@@ -4183,8 +4580,10 @@ mod tests {
         };
         let config = crate::config::Config {
             source_dir: ".agents".to_string(),
+            resolved_source_dir: None,
             compress_agents_md: false,
             default_agents: vec![],
+            profiles: Default::default(),
             agents: std::collections::BTreeMap::from([("zcode".to_string(), agent_config)]),
             gitignore: Default::default(),
             mcp: Default::default(),
@@ -4250,8 +4649,10 @@ mod tests {
         };
         let config = crate::config::Config {
             source_dir: ".agents".to_string(),
+            resolved_source_dir: None,
             compress_agents_md: false,
             default_agents: vec![],
+            profiles: Default::default(),
             agents: std::collections::BTreeMap::from([("zcode".to_string(), agent_config)]),
             gitignore: Default::default(),
             mcp: Default::default(),

@@ -25,7 +25,7 @@ The `ResolvedConfiguration` struct in `src/inspect.rs` is the canonical represen
 
 ```rust
 pub struct ResolvedConfiguration {
-    pub schema_version: u32,      // Currently 2
+    pub schema_version: u32,      // Currently 3
     pub scope: String,            // "agentsync-managed"
     pub agent: String,            // Agent identifier
     pub items: Vec<ManagedItem>, // Configured targets
@@ -51,6 +51,7 @@ Each managed item has one of five states:
 
 Every item carries explicit provenance:
 - `origin`: Where the configuration came from (`"config"` or `"plugin"`)
+- `profile`: Optional selected profile that contributed the effective value; it does not replace `origin`
 - `owner`: Who owns the configuration (`"agentsync"` or plugin identifier)
 - `provider_support`: Whether the provider supports this target (`"unknown"` means not asserted)
 
@@ -118,7 +119,7 @@ resolves lexically inside the project, and is represented as `"<outside-project>
 
 ### Schema Versioning
 
-The `schema_version` field allows future breaking changes while maintaining backward compatibility for consumers. Current version is 2. Version 2 anonymizes MCP environment/header map keys with deterministic `entry_N` labels; consumers must not interpret those labels as configured names.
+The `schema_version` field allows future breaking changes while maintaining backward compatibility for consumers. Current version is 3. Version 2 anonymizes MCP environment/header map keys with deterministic `entry_N` labels; consumers must not interpret those labels as configured names. Version 3 adds optional profile provenance to managed items and explicit MCP server rows while keeping `origin` values limited to `config` and `plugin`.
 
 ### Redaction Hooks
 

@@ -3311,7 +3311,26 @@ mod tests {
         let url_error = read_plugin_mcp(&root).unwrap_err().to_string();
         assert!(!url_error.contains("PLUGIN_HASH_URL_CANARY"));
 
+        write_mcp(
+            "${PLUGIN_TOKEN_REFERENCE}",
+            "PLUGIN_HASH_URL_CANARY${OPTIONAL_SUFFIX}",
+        );
+        let url_error = read_plugin_mcp(&root).unwrap_err().to_string();
+        assert!(!url_error.contains("PLUGIN_HASH_URL_CANARY"));
+
+        write_mcp(
+            "${PLUGIN_TOKEN_REFERENCE}",
+            "LITERAL${PLUGIN_AUTH_REFERENCE}",
+        );
+        assert!(read_plugin_mcp(&root).is_err());
+
         write_mcp("${PLUGIN_TOKEN_REFERENCE}", "${PLUGIN_AUTH_REFERENCE}");
+        assert!(read_plugin_mcp(&root).is_ok());
+
+        write_mcp(
+            "${PLUGIN_TOKEN_REFERENCE}",
+            "%24%7BPLUGIN_AUTH_REFERENCE%7D",
+        );
         assert!(read_plugin_mcp(&root).is_ok());
     }
 

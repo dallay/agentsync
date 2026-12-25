@@ -1,6 +1,6 @@
 ---
 title: Inspect Output
-description: Stable JSON v2 contract for agentsync inspect.
+description: Stable JSON v3 contract for agentsync inspect.
 ---
 
 # `agentsync inspect --json` output
@@ -10,19 +10,22 @@ configuration and filesystem tree. It contains no timestamp.
 
 ## Envelope
 
-- `schema_version`: JSON contract version (`2`).
+- `schema_version`: JSON contract version (`3`).
 - `scope`: always `agentsync-managed`.
 - `agent`: selected configured assistant identifier (lowercase for an unconfigured identifier).
 - `items`: configured instruction, skill, command, and other targets.
-- `mcp`: AgentSync-managed MCP declarations, plugin contributions, and existing destination names. It includes `config_exists`, which is `true` when the resolved MCP destination is a regular file. For a natively supported MCP agent, `inspect` reports this state even when `[agents.<id>]` is absent; `items` is empty in that case.
+- `mcp`: AgentSync-managed MCP declarations, plugin contributions, and existing destination names. It includes `config_exists`, which is `true` when the resolved MCP destination is a regular file. Optional `mcp.profile` identifies the profile that contributed global MCP settings. For a natively supported MCP agent, `inspect` reports this state even when `[agents.<id>]` is absent; `items` is empty in that case.
 - `diagnostics`: sorted typed findings.
 - `scope_notice`: explicit boundary from provider runtime-effective configuration.
 
 Each item reports `kind`, `target`, `sync_mode`, `source`, `destination`, `origin`, `owner`,
 `provider_support`, `state`, `observed`, and the always-present `children` array (empty when no child
-projection applies). For `module-map`, each mapping is represented as a child. Paths inside the project root are
-relative and use `/` separators. Symlink `points_to` values are the observed link text and therefore
-may be relative to the destination.
+projection applies). `profile` is optional and names the selected profile that contributed the
+resolved item. `origin` remains `config` or `plugin`; `profile` does not replace it. An MCP server
+row has `profile` only when a profile defined that server. For `module-map`, each
+mapping is represented as a child. Paths inside the project root are relative and use `/`
+separators. Symlink `points_to` values are the observed link text and therefore may be relative to the
+destination.
 
 Item states are:
 
@@ -30,7 +33,7 @@ Item states are:
 - `projected`: source exists but the destination is not materialized.
 - `observed`: the materialized destination matches the projection.
 - `conflicted`: the materialized destination differs from the projection, or a collision exists.
-- `unsupported`: reserved for a future capability-specific projection; current v2 reports do not assign this state to targets or items.
+- `unsupported`: reserved for a future capability-specific projection; current v3 reports do not assign this state to targets or items.
 
 `provider_support: "unknown"` means the report does not assert that the provider natively supports
 the semantic capability. This is deliberate; `inspect` does not implement cross-provider adapters.

@@ -17,6 +17,7 @@ impl Linker {
     /// Create a single symlink
     pub(super) fn create_symlink(
         &self,
+        agent_id: &str,
         source: &ResolvedSource,
         dest: &Path,
         options: &SyncOptions,
@@ -43,6 +44,9 @@ impl Linker {
         // Calculate relative path from dest to source
         let allow_missing = options.dry_run && !source.path.exists();
         let relative_source = self.relative_path(dest, &source.path, allow_missing)?;
+        if !options.dry_run {
+            self.prepare_managed_symlink(agent_id, dest, &relative_source, options)?;
+        }
 
         // Handle existing destination with a SINGLE existence-class probe.
         // `symlink_metadata` does not follow the final component: a broken
@@ -57,6 +61,9 @@ impl Linker {
                 let action = self.handle_existing_symlink(dest, &relative_source, options)?;
                 match action {
                     ExistingSymlinkAction::AlreadyCorrect => {
+                        if !options.dry_run {
+                            self.record_managed_symlink(agent_id, dest, &relative_source, true)?;
+                        }
                         result.skipped += 1;
                         return Ok(result);
                     }
@@ -66,7 +73,7 @@ impl Linker {
                 }
             }
             Ok(_) => {
-                self.backup_existing_destination(dest, options)?;
+                self.backup_existing_destination(agent_id, dest, options)?;
                 result.updated += 1;
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -112,9 +119,16 @@ impl Linker {
                 }
             }
 
+            #[cfg(test)]
+            if let Some(hook) = self.symlink_after_create_hook.borrow_mut().take() {
+                hook(dest);
+            }
+
             // Scoped invalidation: only the mutated dest's canonical identity
             // can have changed; sibling/ancestor entries stay cached.
             self.invalidate_path(dest);
+            self.note_created_managed_symlink(dest)?;
+            self.record_managed_symlink(agent_id, dest, &relative_source, false)?;
 
             println!(
                 "  {} Linked: {} -> {}",
@@ -167,7 +181,12 @@ impl Linker {
     }
 
     /// Back up an existing regular file/directory at the destination.
-    fn backup_existing_destination(&self, dest: &Path, options: &SyncOptions) -> Result<()> {
+    fn backup_existing_destination(
+        &self,
+        agent_id: &str,
+        dest: &Path,
+        options: &SyncOptions,
+    ) -> Result<()> {
         if options.dry_run {
             println!(
                 "  {} Would backup and replace: {}",
@@ -176,15 +195,22 @@ impl Linker {
             );
         } else {
             let backup = backup_path_for_destination(dest);
+            anyhow::ensure!(
+                self.project_entry_identity_if_exists(&backup)?.is_none(),
+                "Refusing to overwrite an existing backup at {}; restore or move it first",
+                backup.display()
+            );
+            let backup_identity = self.project_entry_identity(dest)?;
+            self.prepare_managed_backup(agent_id, dest, &backup_identity)?;
             self.revalidate_path(dest)?;
             self.revalidate_path(&backup)?;
-            remove_existing_path(&backup)?;
             fs::rename(dest, &backup)?;
             // The rename moves `dest` (now absent) to `backup` (now present);
             // both prefixes must be re-canonicalized on next use.
             self.invalidate_path(dest);
             self.invalidate_path(&backup);
             self.invalidate_glob_cache();
+            self.commit_managed_backup(agent_id, dest, &backup_identity)?;
             println!(
                 "  {} Backed up: {} -> {}",
                 "!".yellow(),
@@ -298,7 +324,7 @@ impl Linker {
                 self.resolve_source_path_with_hint(&source_path, target, options, source_exists)?;
             // SECURITY: Validate each child source entry before creating symlink
             self.revalidate_path(&resolved.path)?;
-            let item_result = self.create_symlink(&resolved, &dest_path, options)?;
+            let item_result = self.create_symlink(agent_name, &resolved, &dest_path, options)?;
             result.created += item_result.created;
             result.updated += item_result.updated;
             result.skipped += item_result.skipped;
@@ -328,6 +354,7 @@ pub(super) fn backup_path_for_destination(dest: &Path) -> PathBuf {
     PathBuf::from(os_string)
 }
 
+#[cfg(test)]
 fn remove_existing_path(path: &Path) -> std::io::Result<()> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -361,7 +388,8 @@ pub(super) fn remove_symlink(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
+    use crate::config::{AgentConfig, Config, SyncType, TargetConfig};
+    use crate::mcp_ownership::McpOwnershipStore;
     use std::collections::BTreeMap;
     use tempfile::TempDir;
 
@@ -380,8 +408,10 @@ mod tests {
 
         let config = Config {
             source_dir: ".".to_string(),
+            resolved_source_dir: None,
             compress_agents_md: false,
             default_agents: vec![],
+            profiles: Default::default(),
             agents: BTreeMap::new(),
             gitignore: Default::default(),
             mcp: Default::default(),
@@ -406,6 +436,380 @@ mod tests {
         let dest = root.join("dest.md");
 
         (temp, linker, source, dest)
+    }
+
+    #[cfg(unix)]
+    fn shared_destination_config(first_source: &str, second_source: &str) -> Config {
+        let target_for = |source: &str| TargetConfig {
+            source: source.to_string(),
+            destination: "shared.md".to_string(),
+            sync_type: SyncType::Symlink,
+            pattern: None,
+            exclude: Vec::new(),
+            mappings: Vec::new(),
+        };
+        Config {
+            source_dir: ".agents".to_string(),
+            agents: BTreeMap::from([
+                (
+                    "agent-a".to_string(),
+                    AgentConfig {
+                        targets: BTreeMap::from([(
+                            "instructions".to_string(),
+                            target_for(first_source),
+                        )]),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "agent-b".to_string(),
+                    AgentConfig {
+                        targets: BTreeMap::from([(
+                            "instructions".to_string(),
+                            target_for(second_source),
+                        )]),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            ..Default::default()
+        }
+    }
+
+    #[cfg(unix)]
+    fn sync_shared_destination(
+        project_root: &Path,
+        data_root: &Path,
+        first_source: &str,
+        second_source: &str,
+        agents: Option<Vec<String>>,
+    ) -> SyncResult {
+        Linker::new(
+            shared_destination_config(first_source, second_source),
+            project_root.join("agentsync.toml"),
+        )
+        .with_mcp_ownership_data_root_for_tests(data_root.to_path_buf())
+        .sync(&SyncOptions {
+            agents,
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn revert_recovers_symlink_update_interrupted_after_creation() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let temp = TempDir::new().unwrap();
+        let project_root = temp.path().join("project");
+        let data_root = temp.path().join("data");
+        fs::create_dir_all(project_root.join(".agents")).unwrap();
+        fs::write(project_root.join(".agents/old.md"), "old source\n").unwrap();
+        fs::write(project_root.join(".agents/new.md"), "new source\n").unwrap();
+        let dest = project_root.join("dest.md");
+        let config_path = project_root.join("agentsync.toml");
+        let config_for = |source: &str| Config {
+            source_dir: ".agents".into(),
+            agents: BTreeMap::from([(
+                "test".into(),
+                AgentConfig {
+                    targets: BTreeMap::from([(
+                        "instructions".into(),
+                        TargetConfig {
+                            source: source.into(),
+                            destination: "dest.md".into(),
+                            sync_type: SyncType::Symlink,
+                            pattern: None,
+                            exclude: Vec::new(),
+                            mappings: Vec::new(),
+                        },
+                    )]),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        let old_linker = Linker::new(config_for("old.md"), config_path.clone())
+            .with_mcp_ownership_data_root_for_tests(data_root.clone());
+        assert!(old_linker.sync(&SyncOptions::default()).unwrap().created > 0);
+        drop(old_linker);
+
+        let new_linker = Linker::new(config_for("new.md"), config_path.clone())
+            .with_mcp_ownership_data_root_for_tests(data_root.clone());
+        new_linker.set_symlink_after_create_hook_for_tests(|_| panic!("simulated interruption"));
+        let interrupted = catch_unwind(AssertUnwindSafe(|| {
+            new_linker.sync(&SyncOptions::default())
+        }));
+        assert!(interrupted.is_err());
+        assert!(dest.is_symlink());
+        assert_eq!(
+            fs::read_link(&dest).unwrap(),
+            PathBuf::from(".agents/new.md")
+        );
+        drop(new_linker);
+
+        let store = McpOwnershipStore::open_at(&project_root, &data_root).unwrap();
+        let manifest = store.read_existing_read_only().unwrap().unwrap();
+        let config_id = store.config_path_id(&project_root, &config_path);
+        let record = &manifest.managed_symlink_targets[&config_id]["dest.md"];
+        assert!(record.agent_ids.contains("test"));
+        assert_eq!(record.expected_target, ".agents/old.md");
+        assert_eq!(record.pending_target.as_deref(), Some(".agents/new.md"));
+        assert_eq!(record.backup_identity, None);
+        assert_eq!(record.pending_backup_identity, None);
+
+        let recovery = Linker::new(config_for("new.md"), config_path)
+            .with_mcp_ownership_data_root_for_tests(data_root);
+        let result = recovery.revert(&SyncOptions::default()).unwrap();
+        assert_eq!(result.errors, 0);
+        assert!(!dest.is_symlink());
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn preparing_a_new_target_reconciles_the_live_pending_target_first() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let temp = TempDir::new().unwrap();
+        let project_root = temp.path().join("project");
+        let data_root = temp.path().join("data");
+        fs::create_dir_all(project_root.join(".agents")).unwrap();
+        for source in ["old.md", "new.md", "latest.md"] {
+            fs::write(project_root.join(".agents").join(source), source).unwrap();
+        }
+        let destination = project_root.join("dest.md");
+        let config_path = project_root.join("agentsync.toml");
+        let config_for = |source: &str| Config {
+            source_dir: ".agents".into(),
+            agents: BTreeMap::from([(
+                "test".into(),
+                AgentConfig {
+                    targets: BTreeMap::from([(
+                        "instructions".into(),
+                        TargetConfig {
+                            source: source.into(),
+                            destination: "dest.md".into(),
+                            sync_type: SyncType::Symlink,
+                            pattern: None,
+                            exclude: Vec::new(),
+                            mappings: Vec::new(),
+                        },
+                    )]),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+
+        let original = Linker::new(config_for("old.md"), config_path.clone())
+            .with_mcp_ownership_data_root_for_tests(data_root.clone());
+        assert!(original.sync(&SyncOptions::default()).unwrap().created > 0);
+        drop(original);
+
+        let interrupted = Linker::new(config_for("new.md"), config_path.clone())
+            .with_mcp_ownership_data_root_for_tests(data_root.clone());
+        interrupted.set_symlink_after_create_hook_for_tests(|_| panic!("simulated interruption"));
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            interrupted.sync(&SyncOptions::default())
+        }));
+        assert!(result.is_err());
+        assert_eq!(
+            fs::read_link(&destination).unwrap(),
+            PathBuf::from(".agents/new.md")
+        );
+        drop(interrupted);
+
+        let next = Linker::new(config_for("latest.md"), config_path.clone())
+            .with_mcp_ownership_data_root_for_tests(data_root.clone());
+        next.prepare_managed_symlink(
+            "test",
+            &destination,
+            Path::new(".agents/latest.md"),
+            &SyncOptions::default(),
+        )
+        .unwrap();
+        next.finish_managed_symlink_operation(false).unwrap();
+
+        let store = McpOwnershipStore::open_at(&project_root, &data_root).unwrap();
+        let manifest = store.read_existing_read_only().unwrap().unwrap();
+        let config_id = store.config_path_id(&project_root, &config_path);
+        let record = &manifest.managed_symlink_targets[&config_id]["dest.md"];
+        assert_eq!(record.expected_target, ".agents/new.md");
+        assert_eq!(record.pending_target.as_deref(), Some(".agents/latest.md"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn preparing_a_new_target_clears_pending_state_when_destination_is_missing() {
+        let temp = TempDir::new().unwrap();
+        let project_root = temp.path().join("project");
+        let data_root = temp.path().join("data");
+        fs::create_dir_all(project_root.join(".agents")).unwrap();
+        for source in ["old.md", "new.md", "latest.md"] {
+            fs::write(project_root.join(".agents").join(source), source).unwrap();
+        }
+        let destination = project_root.join("dest.md");
+        let config_path = project_root.join("agentsync.toml");
+        let config = Config {
+            source_dir: ".agents".into(),
+            agents: BTreeMap::from([(
+                "test".into(),
+                AgentConfig {
+                    targets: BTreeMap::from([(
+                        "instructions".into(),
+                        TargetConfig {
+                            source: "old.md".into(),
+                            destination: "dest.md".into(),
+                            sync_type: SyncType::Symlink,
+                            pattern: None,
+                            exclude: Vec::new(),
+                            mappings: Vec::new(),
+                        },
+                    )]),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        let original = Linker::new(config.clone(), config_path.clone())
+            .with_mcp_ownership_data_root_for_tests(data_root.clone());
+        assert!(original.sync(&SyncOptions::default()).unwrap().created > 0);
+        drop(original);
+        fs::remove_file(&destination).unwrap();
+
+        let next = Linker::new(config, config_path.clone())
+            .with_mcp_ownership_data_root_for_tests(data_root.clone());
+        next.begin_managed_symlink_operation(false, false).unwrap();
+        let destination_key = next.managed_destination_key(&destination).unwrap();
+        next.managed_symlink_records
+            .borrow_mut()
+            .get_mut(&destination_key)
+            .unwrap()
+            .pending_target = Some(".agents/new.md".into());
+
+        next.prepare_managed_symlink(
+            "test",
+            &destination,
+            Path::new(".agents/latest.md"),
+            &SyncOptions::default(),
+        )
+        .unwrap();
+        next.finish_managed_symlink_operation(false).unwrap();
+
+        let store = McpOwnershipStore::open_at(&project_root, &data_root).unwrap();
+        let manifest = store.read_existing_read_only().unwrap().unwrap();
+        let config_id = store.config_path_id(&project_root, &config_path);
+        let record = &manifest.managed_symlink_targets[&config_id]["dest.md"];
+        assert_eq!(record.expected_target, ".agents/old.md");
+        assert_eq!(record.pending_target.as_deref(), Some(".agents/latest.md"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn shared_destination_updates_when_all_owners_select_the_same_target() {
+        let temp = TempDir::new().unwrap();
+        let project_root = temp.path().join("project");
+        let data_root = temp.path().join("data");
+        fs::create_dir_all(project_root.join(".agents")).unwrap();
+        fs::write(project_root.join(".agents/old.md"), "old source\n").unwrap();
+        fs::write(project_root.join(".agents/new.md"), "new source\n").unwrap();
+        let destination = project_root.join("shared.md");
+        assert_eq!(
+            sync_shared_destination(&project_root, &data_root, "old.md", "old.md", None).errors,
+            0
+        );
+        assert_eq!(
+            fs::read_link(&destination).unwrap(),
+            PathBuf::from(".agents/old.md")
+        );
+        let result = sync_shared_destination(&project_root, &data_root, "new.md", "new.md", None);
+
+        assert_eq!(result.errors, 0);
+        assert!(result.updated > 0);
+        assert_eq!(
+            fs::read_link(destination).unwrap(),
+            PathBuf::from(".agents/new.md")
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn shared_destination_update_requires_all_selected_owners_to_agree() {
+        for (first_source, second_source, agents) in [
+            ("new.md", "old.md", None),
+            ("new.md", "new.md", Some(vec!["agent-a".to_string()])),
+        ] {
+            let temp = TempDir::new().unwrap();
+            let project_root = temp.path().join("project");
+            let data_root = temp.path().join("data");
+            fs::create_dir_all(project_root.join(".agents")).unwrap();
+            fs::write(project_root.join(".agents/old.md"), "old source\n").unwrap();
+            fs::write(project_root.join(".agents/new.md"), "new source\n").unwrap();
+            let destination = project_root.join("shared.md");
+
+            let initial =
+                sync_shared_destination(&project_root, &data_root, "old.md", "old.md", None);
+            assert_eq!(initial.errors, 0);
+
+            let update = sync_shared_destination(
+                &project_root,
+                &data_root,
+                first_source,
+                second_source,
+                agents,
+            );
+
+            assert!(update.errors > 0);
+            assert_eq!(
+                fs::read_link(destination).unwrap(),
+                PathBuf::from(".agents/old.md")
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn pending_shared_transition_still_requires_all_owners_in_filter() {
+        let temp = TempDir::new().unwrap();
+        let project_root = temp.path().join("project");
+        let data_root = temp.path().join("data");
+        fs::create_dir_all(project_root.join(".agents")).unwrap();
+        fs::write(project_root.join(".agents/old.md"), "old source\n").unwrap();
+        fs::write(project_root.join(".agents/new.md"), "new source\n").unwrap();
+        let destination = project_root.join("shared.md");
+
+        let initial = sync_shared_destination(&project_root, &data_root, "old.md", "old.md", None);
+        assert_eq!(initial.errors, 0);
+
+        let linker = Linker::new(
+            shared_destination_config("old.md", "new.md"),
+            project_root.join("agentsync.toml"),
+        )
+        .with_mcp_ownership_data_root_for_tests(data_root);
+        linker
+            .begin_managed_symlink_operation(false, false)
+            .unwrap();
+        let destination_key = linker.managed_destination_key(&destination).unwrap();
+        linker
+            .managed_symlink_records
+            .borrow_mut()
+            .get_mut(&destination_key)
+            .unwrap()
+            .pending_target = Some(".agents/new.md".to_string());
+
+        let result = linker.prepare_managed_symlink(
+            "agent-a",
+            &destination,
+            Path::new(".agents/old.md"),
+            &SyncOptions {
+                agents: Some(vec!["agent-a".to_string()]),
+                ..Default::default()
+            },
+        );
+
+        assert!(result.is_err());
     }
 
     // ==========================================================================
@@ -455,7 +859,7 @@ mod tests {
         };
 
         let result = linker
-            .create_symlink(&resolved, &dest, &SyncOptions::default())
+            .create_symlink("test", &resolved, &dest, &SyncOptions::default())
             .unwrap();
 
         assert_eq!(result.created, 1);
@@ -478,7 +882,7 @@ mod tests {
         };
 
         let result = linker
-            .create_symlink(&resolved, &dest, &SyncOptions::default())
+            .create_symlink("test", &resolved, &dest, &SyncOptions::default())
             .unwrap();
 
         assert_eq!(result.updated, 1, "regular file must be backed up");
@@ -510,7 +914,7 @@ mod tests {
         };
 
         let result = linker
-            .create_symlink(&resolved, &dest, &SyncOptions::default())
+            .create_symlink("test", &resolved, &dest, &SyncOptions::default())
             .unwrap();
 
         assert_eq!(result.updated, 1, "broken symlink must be updated");
@@ -541,7 +945,7 @@ mod tests {
         };
 
         let result = linker
-            .create_symlink(&resolved, &dest, &SyncOptions::default())
+            .create_symlink("test", &resolved, &dest, &SyncOptions::default())
             .unwrap();
 
         assert_eq!(result.skipped, 1);
@@ -566,7 +970,7 @@ mod tests {
         };
 
         let result = linker
-            .create_symlink(&resolved, &dest, &SyncOptions::default())
+            .create_symlink("test", &resolved, &dest, &SyncOptions::default())
             .unwrap();
 
         assert_eq!(result.updated, 1, "wrong-target symlink must be updated");
@@ -600,6 +1004,7 @@ mod tests {
         };
 
         let result = linker.create_symlink(
+            "test",
             &resolved,
             &dest,
             &SyncOptions {

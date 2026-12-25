@@ -17,7 +17,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
-pub const INSPECT_SCHEMA_VERSION: u32 = 2;
+pub const INSPECT_SCHEMA_VERSION: u32 = 3;
 pub const INSPECT_SCOPE: &str = "agentsync-managed";
 pub const SCOPE_NOTICE: &str = "This report describes only AgentSync-managed configuration. It is not a claim about full native runtime-effective settings; global, user, organization, and session overlays outside AgentSync's control are unknown.";
 
@@ -90,6 +90,8 @@ pub struct ManagedItem {
     pub source: String,
     pub destination: String,
     pub origin: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     pub owner: String,
     /// `unknown` means the provider-native semantics are not asserted here.
     pub provider_support: String,
@@ -102,6 +104,8 @@ pub struct ManagedItem {
 pub struct McpServerReport {
     pub name: String,
     pub origin: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     pub owner: Option<String>,
     pub disabled: bool,
     pub included: bool,
@@ -116,11 +120,19 @@ pub struct McpServerReport {
     pub headers: BTreeMap<String, String>,
 }
 
+struct McpServerProvenance {
+    origin: &'static str,
+    profile: Option<String>,
+    owner: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct McpReport {
     pub capability: String,
     pub enabled: bool,
     pub merge_strategy: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     pub destination: Option<String>,
     pub config_exists: bool,
     pub servers: Vec<McpServerReport>,
@@ -145,6 +157,16 @@ pub fn resolve_configuration(
     config_path: &Path,
     agent_id: &str,
 ) -> Result<ResolvedConfiguration> {
+    resolve_configuration_with_origins(config, config_path, agent_id, &BTreeMap::new())
+}
+
+/// Resolve one configured assistant with profile provenance for merged keys.
+pub fn resolve_configuration_with_origins(
+    config: &Config,
+    config_path: &Path,
+    agent_id: &str,
+    profile_origins: &BTreeMap<String, String>,
+) -> Result<ResolvedConfiguration> {
     let requested = agent_id.trim().to_ascii_lowercase();
     let agent_name = config
         .agents
@@ -163,6 +185,7 @@ pub fn resolve_configuration(
                 &agent_name,
                 &project_root,
                 &mut diagnostics,
+                profile_origins,
             )?;
             sort_diagnostics(&mut diagnostics);
             return Ok(ResolvedConfiguration {
@@ -208,6 +231,7 @@ pub fn resolve_configuration(
             status: &status,
             destinations: &mut destinations,
             diagnostics: &mut diagnostics,
+            profile_origins,
         };
         for (target_name, target) in &agent.targets {
             items.push(resolve_target(target_name, target, &mut context));
@@ -228,6 +252,7 @@ pub fn resolve_configuration(
         &agent_name,
         &project_root,
         &mut diagnostics,
+        profile_origins,
     )?;
     sort_diagnostics(&mut diagnostics);
     Ok(ResolvedConfiguration {
@@ -254,6 +279,7 @@ struct TargetResolutionContext<'a> {
     status: &'a [AgentStatusEntry],
     destinations: &'a mut BTreeMap<String, String>,
     diagnostics: &'a mut Vec<Diagnostic>,
+    profile_origins: &'a BTreeMap<String, String>,
 }
 
 fn resolve_target(
@@ -267,6 +293,7 @@ fn resolve_target(
     let status = context.status;
     let destinations = &mut *context.destinations;
     let diagnostics = &mut *context.diagnostics;
+    let profile_origins = context.profile_origins;
     let kind = classify_target(target_name, target);
     let is_module_map = target.sync_type == SyncType::ModuleMap;
     let source = if target.sync_type == SyncType::NestedGlob {
@@ -477,6 +504,10 @@ fn resolve_target(
         source: portable_source,
         destination: portable_destination,
         origin: "config".into(),
+        profile: profile_origins
+            .get(&format!("agents.{agent_name}.targets.{target_name}"))
+            .or_else(|| profile_origins.get(&format!("agents.{agent_name}")))
+            .cloned(),
         owner: "agentsync".into(),
         provider_support: "unknown".into(),
         state,
@@ -490,6 +521,7 @@ fn empty_mcp_report() -> McpReport {
         capability: "not-configured".into(),
         enabled: false,
         merge_strategy: "merge".into(),
+        profile: None,
         destination: None,
         config_exists: false,
         servers: vec![],
@@ -503,6 +535,7 @@ fn resolve_mcp(
     agent_id: &str,
     root: &Path,
     diagnostics: &mut Vec<Diagnostic>,
+    profile_origins: &BTreeMap<String, String>,
 ) -> Result<McpReport> {
     let Some(agent) = McpAgent::from_id(agent_id) else {
         if config.mcp.enabled
@@ -525,6 +558,7 @@ fn resolve_mcp(
                 crate::config::McpMergeStrategy::Overwrite => "overwrite",
             }
             .into(),
+            profile: profile_origins.get("mcp").cloned(),
             destination: None,
             config_exists: false,
             servers: vec![],
@@ -593,8 +627,19 @@ fn resolve_mcp(
                 }
                 _ => false,
             };
-            let mut server_report =
-                mcp_server_report(name, server, "config", None, existing_equal, root, &dest);
+            let profile = profile_origins.get(&format!("mcp_servers.{name}")).cloned();
+            let mut server_report = mcp_server_report(
+                name,
+                server,
+                McpServerProvenance {
+                    origin: "config",
+                    profile,
+                    owner: None,
+                },
+                existing_equal,
+                root,
+                &dest,
+            );
             server_report.state = if server.disabled {
                 ItemState::Configured
             } else if existing_equal {
@@ -666,6 +711,7 @@ fn resolve_mcp(
             crate::config::McpMergeStrategy::Overwrite => "overwrite",
         }
         .into(),
+        profile: profile_origins.get("mcp").cloned(),
         destination: Some(dest),
         config_exists,
         servers,
@@ -740,8 +786,11 @@ fn append_plugin_mcp_servers(
                 let mut server_report = mcp_server_report(
                     &item.name,
                     &item.server,
-                    "plugin",
-                    Some(plugin_owner(&item.name)),
+                    McpServerProvenance {
+                        origin: "plugin",
+                        profile: None,
+                        owner: Some(plugin_owner(&item.name)),
+                    },
                     existing_equal,
                     root,
                     dest,
@@ -801,16 +850,16 @@ fn normalized_mcp_value(value: &serde_json::Value) -> serde_json::Value {
 fn mcp_server_report(
     name: &str,
     server: &McpServerConfig,
-    origin: &str,
-    owner: Option<String>,
+    provenance: McpServerProvenance,
     exists: bool,
     root: &Path,
     destination: &str,
 ) -> McpServerReport {
     let mut report = McpServerReport {
         name: name.into(),
-        origin: origin.into(),
-        owner,
+        origin: provenance.origin.into(),
+        profile: provenance.profile,
+        owner: provenance.owner,
         disabled: server.disabled,
         included: !server.disabled,
         state: if server.disabled {
@@ -939,7 +988,9 @@ fn classify_target(name: &str, target: &crate::config::TargetConfig) -> String {
 fn portable_path(root: &Path, path: &Path) -> String {
     let absolute_root = absolute_project_root(root);
     let absolute_path = absolute_project_path(root, &absolute_root, path);
-    let value = match absolute_path.strip_prefix(&absolute_root) {
+    let contained_root = canonicalize_with_missing_tail(&absolute_root).unwrap_or(absolute_root);
+    let contained_path = canonicalize_entry_path(&absolute_path).unwrap_or(absolute_path);
+    let value = match contained_path.strip_prefix(&contained_root) {
         Ok(relative) => relative,
         Err(_) => return "<outside-project>".into(),
     };
@@ -956,6 +1007,35 @@ fn portable_path(root: &Path, path: &Path) -> String {
         }
     }
     components.join("/")
+}
+
+fn canonicalize_entry_path(path: &Path) -> Option<PathBuf> {
+    if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        let parent = path.parent()?;
+        return Some(canonicalize_with_missing_tail(parent)?.join(path.file_name()?));
+    }
+    canonicalize_with_missing_tail(path)
+}
+
+fn canonicalize_with_missing_tail(path: &Path) -> Option<PathBuf> {
+    let mut existing = path.to_path_buf();
+    let mut missing_components = Vec::new();
+    loop {
+        match std::fs::symlink_metadata(&existing) {
+            Ok(_) => {
+                let mut canonical = existing.canonicalize().ok()?;
+                for component in missing_components.iter().rev() {
+                    canonical.push(component);
+                }
+                return Some(canonical);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing_components.push(existing.file_name()?.to_os_string());
+                existing = existing.parent()?.to_path_buf();
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 fn portable_link_target(root: &Path, destination: &Path, target: &Path) -> String {
@@ -1028,12 +1108,29 @@ mod tests {
 
     #[test]
     fn portable_path_normalizes_root_and_candidate_before_containment_check() {
-        let base = std::env::temp_dir().join("agentsync-inspect-path-test");
+        let temp = tempfile::TempDir::new().unwrap();
+        let base = temp.path();
         let root = base.join("project").join("..").join("project");
         let candidate = base.join("project/.agents/AGENTS.md");
         let outside = base.join("outside/AGENTS.md");
 
         assert_eq!(portable_path(&root, &candidate), ".agents/AGENTS.md");
         assert_eq!(portable_path(&root, &outside), "<outside-project>");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn portable_path_accepts_symlink_alias_for_project_root() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let project = temp.path().join("project");
+        let alias = temp.path().join("project-alias");
+        std::fs::create_dir_all(project.join(".agents")).unwrap();
+        std::fs::write(project.join(".agents/AGENTS.md"), "instructions\n").unwrap();
+        std::os::unix::fs::symlink(&project, &alias).unwrap();
+
+        assert_eq!(
+            portable_path(&alias, &alias.join(".agents/AGENTS.md")),
+            ".agents/AGENTS.md"
+        );
     }
 }

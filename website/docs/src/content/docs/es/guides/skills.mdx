@@ -122,6 +122,40 @@ Crea un directorio dentro de `.agents/skills/` y agrega el archivo `SKILL.md` co
 
 La instalación desde proveedores y la creación local son flujos diferentes. No agregues al registro de proveedor skills que solo migraste como archivos locales.
 
+## Compatibilidad con la [especificación Agent Skills](https://agentskills.io/specification)
+
+| Área | Base de la especificación | Comportamiento de `agentsync skill test` |
+|---|---|---|
+| Manifiesto | Una skill tiene un `SKILL.md` raíz con frontmatter YAML. | Requiere un `SKILL.md` raíz que sea un archivo regular; el YAML malformado y los campos obligatorios ausentes son errores. |
+| `name` | De 1 a 64 letras minúsculas o números Unicode, separados por guiones simples; debe coincidir con el directorio. | Aplica los mismos límites, caracteres, reglas de guion y coincidencia con el directorio. |
+| `description` | Obligatoria, de 1 a 1024 caracteres; se recomienda que describa qué hace la skill y cuándo usarla. | Comprueba que sea una cadena no vacía y su longitud; no evalúa su calidad semántica. |
+| Metadatos opcionales | Incluye `license`, `compatibility` y `metadata` como mapa de cadenas; `allowed-tools` es experimental. | Comprueba los tipos, limita `compatibility` a 1–500 caracteres y acepta `allowed-tools` como cadena. No interpreta permisos de herramientas. |
+| `version` | No forma parte de los metadatos base. | Extensión de AgentSync. `skill test` no la valida; `install` permite omitirla y `update` requiere SemVer válido. |
+| Referencias | El contenido puede incluir recursos locales. | Comprueba enlaces locales compatibles y valores `reference`, `file` y `path` del frontmatter. Las rutas inexistentes, externas a la skill o que pasan por symlinks son errores. No descarga URLs. |
+| Bundles | La especificación define una skill individual, no el inventario de bundles de AgentSync. | Recorre manifiestos anidados con límites y reporta nombres de skills hijas repetidos como `duplicate-id`. |
+| Campos desconocidos | `metadata` ofrece un mapa de cadenas para propiedades específicas de cada cliente. | No rechaza campos desconocidos de primer nivel; usa `metadata` para datos específicos del cliente. |
+| Límites de seguridad | La especificación no define los límites de recorrido de AgentSync. | Se detiene en profundidad 10, 500 archivos, 10 000 entradas de directorio o 5 MiB de contenido total; no sigue symlinks. |
+
+El repositorio tiene actualmente 13 manifiestos locales. Ocho pasan sin errores: `accessibility`,
+`best-practices`, `docker-expert`, `frontend-design`, `makefile`, `nothing-design`, `pinned-tag` y
+`rust-async-patterns`. Cinco manifiestos existentes fallan la validación:
+
+| Manifiestos | Hallazgo actual |
+|---|---|
+| `astrolicious-astro` | `required-fields`: el nombre del manifiesto es `astro`, no coincide con el directorio. |
+| `core-web-vitals`, `github-actions`, `performance`, `seo` | `path-escape`: un enlace Markdown local apunta fuera del directorio de la skill. |
+
+Estos son hallazgos de compatibilidad, no instrucciones de migración automática. `skill test` valida
+solo el contenido local; un resultado satisfactorio no verifica la URL del proveedor ni el catálogo.
+
+### Evaluaciones conductuales
+
+`skill test` comprueba solo la estructura. No ejecuta scripts de skills, no llama APIs de modelos ni
+accede a la red. Las evaluaciones conductuales no están implementadas. Cualquier evaluador futuro
+debe ser un flujo separado y opt-in explícito, con modelo seleccionado, límites de presupuesto,
+aislamiento del entorno y una política para resultados no deterministas. No se habilitan por defecto
+evaluadores, llamadas a modelos ni acceso a la red.
+
 ## Comandos de administración
 
 ```bash

@@ -233,7 +233,7 @@ fn test_revert_keeps_gitignore_when_destination_errors() {
 
 #[test]
 #[cfg(unix)]
-fn test_revert_with_missing_nested_glob_source_reports_incomplete_and_keeps_gitignore() {
+fn test_revert_with_missing_nested_glob_source_uses_ownership_ledger_and_keeps_gitignore() {
     let temp_dir = TempDir::new().unwrap();
     let project_root = &temp_dir.path().join("project");
     fs::create_dir_all(project_root).unwrap();
@@ -272,8 +272,8 @@ fn test_revert_with_missing_nested_glob_source_reports_incomplete_and_keeps_giti
         String::from_utf8_lossy(&revert.stderr)
     );
     assert!(
-        destination.is_symlink(),
-        "unknown nested-glob orphan is not inferred"
+        !destination.is_symlink(),
+        "the ownership ledger must remove the exact target created by apply"
     );
     assert!(
         fs::read_to_string(project_root.join(".gitignore"))

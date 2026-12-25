@@ -1,0 +1,109 @@
+---
+title: Profiles
+description: Select and compose versioned project configuration profiles safely.
+---
+
+Profiles are opt-in TOML overlays. A project with no active profile keeps its existing
+`agentsync.toml` behavior.
+
+## Profile files
+
+Store each profile in `.agents/profiles/<name>.toml`. Every file must declare
+`schema_version = 1`.
+
+```toml
+schema_version = 1
+description = "Backend workspace"
+
+[agents.opencode.targets.backend]
+source = "../skills/backend"
+destination = "../../.opencode/backend"
+type = "symlink"
+```
+
+`extends` names another profile in the same directory. AgentSync resolves the parent profile before
+the child. A profile path such as `source` or `destination` is relative to the file that declares
+it. An executable `command` containing a path separator uses the same rule; a bare command name
+continues to use `PATH`. The resolved path must remain inside the project root. Profile paths do not
+change the path semantics of the base `agentsync.toml`. If a resolved local executable is one path
+component, AgentSync prefixes `./` so the consumer does not search `PATH` for another executable.
+
+## Select profiles
+
+Store the active selection in the project config:
+
+```toml
+[profiles]
+active = ["backend", "frontend"]
+```
+
+An inline table, such as `profiles = { active = ["backend"] }`, is also supported. `profile use`
+preserves other keys in either representation.
+
+Use the CLI to list, inspect, validate, or replace the active selection:
+
+```bash
+agentsync profile --project-root . list
+agentsync profile --project-root . show backend
+agentsync profile --project-root . validate backend
+agentsync profile --project-root . use backend frontend
+agentsync profile --project-root . use --clear
+```
+
+`profile use` validates the complete profile selection before it writes. It updates only
+`[profiles].active`, preserves the rest of the TOML, and replaces the config file atomically. An
+invalid name, missing profile, cycle, path escape, or conflict leaves the config unchanged.
+
+## Composition rules
+
+- AgentSync applies the base config first, then each selected profile and its `extends` chain.
+- A profile can intentionally override a base value. Two unrelated active profiles that define
+  different values for the same key fail with the key and both profile names. Equal values are
+  allowed. When both a parent and its child are selected, the child may override the parent.
+- Agent and target maps, MCP server fields, and Gitignore settings merge additively by default.
+  `replace_agents` and `replace_mcp_servers` request an explicit collection replacement.
+- For an existing target, omitted fields inherit their effective values. Declared `exclude` and
+  `mappings` lists replace the full list; use an empty list to clear one. Use `clear_pattern = true`
+  to remove an inherited discovery pattern. A new target requires `source`, `destination`, and
+  `type`.
+- List-valued `gitignore.entries` and MCP server `args` replace the inherited list when declared.
+  Repeat inherited values that you want to keep.
+- When both a parent and its child are selected, the child may override the parent. Conflict errors
+  apply to unrelated active profiles that define different values for the same key.
+- Use tombstones to remove inherited entities. A missing entity and a definition/removal conflict
+  are errors.
+
+```toml
+schema_version = 1
+remove_agents = ["legacy-agent"]
+remove_mcp_servers = ["old-server"]
+
+[remove_targets]
+opencode = ["old-target"]
+```
+
+`apply`, `clean`, `revert`, `inspect`, `status`, and `doctor` use the same selected-profile
+resolution. `apply --dry-run` previews that resolution without writing destinations.
+
+If the active profile changes after an apply, the private ownership journal lets `clean`,
+`apply --clean`, and `revert` find prior AgentSync-managed symlinks. Each symlink-ledger entry stores
+the owner agent IDs, project-relative destination, expected symlink target, and identity of an
+AgentSync-created backup. The private write-ahead journal records pending targets before replacing a
+link and backup identity before moving a pre-existing destination. `revert` restores a backup only
+when its identity matches the ledger for a ledger-managed destination. A legacy destination without a
+ledger record keeps the previous restore behavior and does not receive that identity check. Cleanup
+preserves a destination when its symlink matches neither recorded target; `symlink-contents` children
+without a pattern are discovered from the current directory contents and may be removed even if
+their targets changed before cleanup.
+
+## Security boundaries
+
+Profiles cannot enable an agent or MCP server that the base config disabled. When a profile merges
+an MCP server, it cannot change the string of a base secret reference; if the profile omits the
+field, AgentSync preserves the reference. A tombstone can explicitly remove the whole server but
+does not resolve the reference. Profiles do not change plugin MCP approvals or bypass the
+default-deny approval policy.
+
+Profile loading is offline. Profile paths and profile files must remain inside the project. AgentSync
+does not execute scripts, resolve credentials, materialize credential values, or make network calls
+when it loads or selects profiles.

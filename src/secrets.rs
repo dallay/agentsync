@@ -344,6 +344,13 @@ pub fn redact_args(args: &[String]) -> Vec<String> {
                         let prefix = &arg[..arg.len() - flag.len()];
                         return format!("{prefix}{key}{separator}{}", redact_url(value));
                     }
+                    if contains_environment_reference(value) {
+                        let prefix = &arg[..arg.len() - flag.len()];
+                        return format!("{prefix}{key}{separator}<environment-reference-redacted>");
+                    }
+                }
+                if contains_environment_reference(arg) {
+                    return "<environment-reference-redacted>".into();
                 }
                 redact_next = operand.is_none() && is_sensitive_argument_key(flag);
                 return arg.clone();
@@ -354,7 +361,7 @@ pub fn redact_args(args: &[String]) -> Vec<String> {
             } else {
                 arg.clone()
             };
-            if is_environment_reference(&value) {
+            if contains_environment_reference(&value) {
                 "<environment-reference-redacted>".into()
             } else {
                 redact_inline_secret(&value)
@@ -564,7 +571,7 @@ pub fn redact_url(value: &str) -> String {
                     let (key, val) = parameter.split_once('=').unwrap_or((parameter, ""));
                     if is_sensitive_url_query_key(key) {
                         format!("{key}=<redacted>")
-                    } else if is_environment_reference(val) {
+                    } else if contains_environment_reference(val) {
                         format!("{key}=<environment-reference-redacted>")
                     } else {
                         parameter.to_string()
@@ -830,6 +837,27 @@ mod tests {
     }
 
     #[test]
+    fn test_redact_args_redacts_embedded_environment_references() {
+        let args = vec![
+            "--mode=read-${EMBEDDED_FLAG_REFERENCE_CANARY}".to_string(),
+            "--mode-${EMBEDDED_STANDALONE_FLAG_REFERENCE_CANARY}".to_string(),
+            "prefix-${EMBEDDED_POSITIONAL_REFERENCE_CANARY}-suffix".to_string(),
+            "--endpoint=https://example.invalid/mcp?mode=read-${EMBEDDED_URL_REFERENCE_CANARY}"
+                .to_string(),
+        ];
+        let redacted = redact_args(&args);
+
+        for canary in [
+            "EMBEDDED_FLAG_REFERENCE_CANARY",
+            "EMBEDDED_STANDALONE_FLAG_REFERENCE_CANARY",
+            "EMBEDDED_POSITIONAL_REFERENCE_CANARY",
+            "EMBEDDED_URL_REFERENCE_CANARY",
+        ] {
+            assert!(!redacted.join(" ").contains(canary));
+        }
+    }
+
+    #[test]
     fn test_redact_args_attached_sensitive_short_value() {
         let args = vec!["-pSHORT_OPTION_SECRET_CANARY".to_string()];
         let redacted = redact_args(&args);
@@ -1071,6 +1099,15 @@ mod tests {
             let redacted = redact_url(url);
             assert!(!redacted.contains("MCP_HOST_REFERENCE_CANARY"));
         }
+    }
+
+    #[test]
+    fn test_redact_url_hides_embedded_references_in_path_and_query() {
+        let path = redact_url("https://example.invalid/private/${PATH_REFERENCE_CANARY}/mcp");
+        let query = redact_url("https://example.invalid/mcp?mode=read-${QUERY_REFERENCE_CANARY}");
+        assert!(!path.contains("PATH_REFERENCE_CANARY"));
+        assert!(!query.contains("QUERY_REFERENCE_CANARY"));
+        assert!(query.ends_with("?mode=<environment-reference-redacted>"));
     }
 
     #[test]

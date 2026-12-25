@@ -26,6 +26,11 @@ pub struct Config {
     #[serde(default = "default_source_dir")]
     pub source_dir: String,
 
+    /// Runtime-only path root for a resolved profile configuration.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub resolved_source_dir: Option<PathBuf>,
+
     /// If true, generate a compressed AGENTS.md and point AGENTS.md symlinks to it.
     #[serde(default)]
     pub compress_agents_md: bool,
@@ -35,6 +40,10 @@ pub struct Config {
     /// If empty, all enabled agents will be processed.
     #[serde(default)]
     pub default_agents: Vec<String>,
+
+    /// Explicit project profile selection. Profiles are opt-in and empty by default.
+    #[serde(default)]
+    pub profiles: ProfileSelection,
 
     /// A map of agent configurations, where the key is the agent's name (e.g., "claude").
     /// Uses BTreeMap to ensure deterministic ordering in config and generated files
@@ -90,8 +99,10 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             source_dir: default_source_dir(),
+            resolved_source_dir: None,
             compress_agents_md: false,
             default_agents: Vec::new(),
+            profiles: ProfileSelection::default(),
             agents: BTreeMap::new(),
             gitignore: GitignoreConfig::default(),
             mcp: McpGlobalConfig::default(),
@@ -109,6 +120,14 @@ impl Default for AgentConfig {
             targets: BTreeMap::new(),
         }
     }
+}
+
+/// Profiles explicitly selected for this project.
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct ProfileSelection {
+    /// Active profile names, applied in the declared order.
+    #[serde(default)]
+    pub active: Vec<String>,
 }
 
 /// Specifies a single file or directory synchronization rule for an agent.
@@ -406,7 +425,7 @@ impl Config {
 
     /// Get the project root directory (parent of .agents or location of config)
     pub fn project_root(config_path: &Path) -> PathBuf {
-        let parent = config_path.parent().unwrap_or(config_path);
+        let parent = config_directory(config_path);
 
         // If config is inside .agents directory, go up one more level
         if parent
@@ -421,8 +440,10 @@ impl Config {
 
     /// Get the source directory (where source files are located)
     pub fn source_dir(&self, config_path: &Path) -> PathBuf {
-        let config_dir = config_path.parent().unwrap_or(config_path);
-        config_dir.join(&self.source_dir)
+        self.resolved_source_dir.clone().unwrap_or_else(|| {
+            let config_dir = config_directory(config_path);
+            config_dir.join(&self.source_dir)
+        })
     }
 
     /// Get all gitignore entries (from config + auto-generated from targets + known patterns)
@@ -482,6 +503,13 @@ impl Config {
     pub fn known_ignore_patterns(agent_name: &str) -> &'static [&'static str] {
         agent_ids::known_ignore_patterns(agent_name)
     }
+}
+
+fn config_directory(config_path: &Path) -> &Path {
+    config_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
 }
 
 fn read_config_bytes(reader: impl Read, max_bytes: u64) -> Result<Vec<u8>> {
@@ -922,6 +950,17 @@ mod tests {
         let config_path = PathBuf::from("/project/agentsync.toml");
         let root = Config::project_root(&config_path);
         assert_eq!(root, PathBuf::from("/project"));
+    }
+
+    #[test]
+    fn test_project_root_from_bare_config_path() {
+        let config_path = Path::new("agentsync.toml");
+        let config = Config {
+            source_dir: ".agents".into(),
+            ..Config::default()
+        };
+        assert_eq!(Config::project_root(config_path), PathBuf::from("."));
+        assert_eq!(config.source_dir(config_path), PathBuf::from("./.agents"));
     }
 
     #[test]

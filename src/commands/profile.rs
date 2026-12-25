@@ -7,8 +7,10 @@ use clap::{Parser, Subcommand};
 use colored::Colorize;
 use std::path::PathBuf;
 
+use agentsync::config::Config;
 use agentsync::profile::{
-    ProfileInfo, get_profile_info, list_profiles, profiles_dir_for_project, validate_profile_chain,
+    ProfileInfo, get_profile_info, list_profiles, profiles_dir_for_project, set_active_profiles,
+    validate_profile_chain, validate_profile_directory_in_project, validate_project_profile,
 };
 
 /// Profile management subcommands.
@@ -36,6 +38,15 @@ pub enum ProfileCommand {
         #[arg(short, long)]
         project_root: Option<PathBuf>,
     },
+    /// Persist the active profile selection for this project.
+    Use {
+        /// Profile names, applied in the given order.
+        #[arg(value_name = "NAME", num_args = 0..)]
+        names: Vec<String>,
+        /// Clear the active profile selection.
+        #[arg(long)]
+        clear: bool,
+    },
 }
 
 /// Arguments for the profile command.
@@ -51,12 +62,34 @@ pub fn run_profile(args: ProfileArgs, project_root: &std::path::Path) -> Result<
         ProfileCommand::List { .. } => run_list(project_root),
         ProfileCommand::Show { name, .. } => run_show(project_root, &name),
         ProfileCommand::Validate { name, .. } => run_validate(project_root, &name),
+        ProfileCommand::Use { names, clear } => run_use(project_root, names, clear),
     }
+}
+
+fn run_use(project_root: &std::path::Path, names: Vec<String>, clear: bool) -> Result<()> {
+    anyhow::ensure!(
+        !(clear && !names.is_empty()),
+        "Provide profile names or use --clear, not both"
+    );
+    anyhow::ensure!(
+        clear || !names.is_empty(),
+        "Provide one or more profile names or use --clear"
+    );
+    let config_path = Config::find_config(project_root)?;
+    let selected = if clear { Vec::new() } else { names };
+    set_active_profiles(&config_path, &selected)?;
+    if selected.is_empty() {
+        println!("Cleared active profiles.");
+    } else {
+        println!("Active profiles: {}", selected.join(", "));
+    }
+    Ok(())
 }
 
 /// List all available profiles.
 fn run_list(project_root: &std::path::Path) -> Result<()> {
     let profiles_dir = profiles_dir_for_project(project_root);
+    validate_profile_directory_in_project(project_root, &profiles_dir)?;
 
     if !profiles_dir.exists() {
         println!(
@@ -124,6 +157,7 @@ fn print_profile_info(info: &ProfileInfo) {
 /// Show details about a specific profile.
 fn run_show(project_root: &std::path::Path, name: &str) -> Result<()> {
     let profiles_dir = profiles_dir_for_project(project_root);
+    validate_profile_directory_in_project(project_root, &profiles_dir)?;
 
     let info = get_profile_info(&profiles_dir, name)
         .with_context(|| format!("Profile '{}' not found", name))?;
@@ -160,15 +194,11 @@ fn run_show(project_root: &std::path::Path, name: &str) -> Result<()> {
 
 /// Validate a profile chain.
 fn run_validate(project_root: &std::path::Path, name: &str) -> Result<()> {
-    let profiles_dir = profiles_dir_for_project(project_root);
+    let config_path = Config::find_config(project_root)?;
 
-    // First check if the profile exists
-    let _info = get_profile_info(&profiles_dir, name)
-        .with_context(|| format!("Profile '{}' not found", name))?;
-
-    match validate_profile_chain(&profiles_dir, name) {
+    match validate_project_profile(&config_path, name) {
         Ok(()) => {
-            println!("{} Profile '{}' chain is valid", "✓".green(), name);
+            println!("{} Profile '{}' is valid", "✓".green(), name);
             Ok(())
         }
         Err(e) => {

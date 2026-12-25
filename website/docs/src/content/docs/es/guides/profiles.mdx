@@ -1,0 +1,112 @@
+---
+title: Perfiles
+description: Selecciona y combina perfiles de configuración versionados del proyecto.
+---
+
+Los perfiles son capas TOML opt-in. Si el proyecto no selecciona perfiles activos, conserva el
+comportamiento existente de `agentsync.toml`.
+
+## Archivos de perfil
+
+Guarda cada perfil en `.agents/profiles/<name>.toml`. Cada archivo debe declarar
+`schema_version = 1`.
+
+```toml
+schema_version = 1
+description = "Espacio de trabajo backend"
+
+[agents.opencode.targets.backend]
+source = "../skills/backend"
+destination = "../../.opencode/backend"
+type = "symlink"
+```
+
+`extends` nombra otro perfil del mismo directorio. AgentSync resuelve el perfil padre antes que el
+hijo. Un path del perfil, como `source` o `destination`, se resuelve respecto al archivo que lo
+declara. Un `command` ejecutable que incluya un separador de ruta sigue la misma regla; un nombre de
+comando simple continúa usando `PATH`. El path resultante debe permanecer dentro de la raíz del
+proyecto. Los perfiles no cambian las reglas de paths de `agentsync.toml`. Si el ejecutable local
+resuelto tiene un solo componente, AgentSync antepone `./` para que el consumidor no busque otro
+ejecutable en `PATH`.
+
+## Seleccionar perfiles
+
+Guarda la selección activa en el config del proyecto:
+
+```toml
+[profiles]
+active = ["backend", "frontend"]
+```
+
+También se admite una tabla inline, como `profiles = { active = ["backend"] }`. `profile use`
+conserva otras claves en ambas representaciones.
+
+Usa la CLI para listar, inspeccionar, validar o reemplazar la selección activa:
+
+```bash
+agentsync profile --project-root . list
+agentsync profile --project-root . show backend
+agentsync profile --project-root . validate backend
+agentsync profile --project-root . use backend frontend
+agentsync profile --project-root . use --clear
+```
+
+`profile use` valida toda la selección antes de escribir. Solo actualiza `[profiles].active`,
+conserva el resto del TOML y reemplaza el config de forma atómica. Un nombre inválido, perfil
+ausente, ciclo, escape de ruta o conflicto no modifica el config.
+
+## Reglas de composición
+
+- AgentSync aplica primero el config base y después cada perfil seleccionado y su cadena `extends`.
+- Un perfil puede reemplazar intencionalmente un valor del config base. Si dos perfiles activos no
+  relacionados definen valores distintos para la misma clave, la resolución falla con la clave y
+  ambos nombres. Se permiten valores iguales. Si se seleccionan un padre y su hijo, el hijo puede
+  reemplazar al padre.
+- Los mapas de agentes y targets, los campos de servidores MCP y las opciones de Gitignore se
+  combinan de forma aditiva por defecto. `replace_agents` y `replace_mcp_servers` solicitan el
+  reemplazo explícito de una colección.
+- En un target existente, los campos omitidos conservan sus valores efectivos. Las listas declaradas
+  `exclude` y `mappings` reemplazan la lista completa; usa una lista vacía para limpiarla. Usa
+  `clear_pattern = true` para quitar un patrón heredado. Un target nuevo requiere `source`,
+  `destination` y `type`.
+- Las listas `gitignore.entries` y MCP `args` reemplazan la lista heredada cuando se declaran. Repite
+  los valores heredados que quieras conservar.
+- Si se seleccionan un perfil padre y su hijo, el hijo puede reemplazar al padre. Los conflictos se
+  reportan entre perfiles activos no relacionados que definen valores distintos para la misma clave.
+- Usa tombstones para quitar entidades heredadas. Quitar una entidad inexistente o definirla y
+  quitarla en el mismo perfil produce un error.
+
+```toml
+schema_version = 1
+remove_agents = ["legacy-agent"]
+remove_mcp_servers = ["old-server"]
+
+[remove_targets]
+opencode = ["old-target"]
+```
+
+`apply`, `clean`, `revert`, `inspect`, `status` y `doctor` usan la misma resolución de perfiles.
+`apply --dry-run` muestra esa resolución sin escribir destinos.
+
+Si el perfil activo cambia después de `apply`, el journal privado de ownership permite que `clean`,
+`apply --clean` y `revert` encuentren symlinks administrados anteriormente por AgentSync. Cada
+entrada del ledger de symlinks guarda los IDs de los agents owners, el destino relativo al proyecto,
+el target esperado y la identidad de un backup creado por AgentSync. El journal write-ahead privado
+registra el target pendiente antes de reemplazar un link y la identidad del backup antes de mover un
+destino preexistente. `revert` compara la identidad para destinos administrados con una entrada en el
+ledger. Un destino legacy sin registro conserva el comportamiento anterior y no recibe esa
+comprobación. La limpieza conserva un destino si su symlink no coincide con ninguno de los targets
+registrados; los hijos de `symlink-contents` sin patrón se descubren según el contenido actual del
+directorio y se pueden quitar aunque sus targets hayan cambiado antes de la limpieza.
+
+## Límites de seguridad
+
+Un perfil no puede habilitar un agente o servidor MCP que el config base deshabilitó. Al combinar
+un servidor MCP, un perfil no puede cambiar el texto de una referencia de secreto del config base;
+si el perfil omite ese campo, AgentSync conserva la referencia. Un tombstone puede quitar el servidor
+completo de forma explícita, pero no resuelve la referencia. Los perfiles no cambian las aprobaciones
+MCP de plugins ni eluden la política default-deny.
+
+La carga de perfiles es offline. Los archivos de perfil y sus paths deben permanecer dentro del
+proyecto. Al cargar o seleccionar perfiles, AgentSync no ejecuta scripts, no resuelve credenciales,
+no materializa sus valores ni accede a la red.
