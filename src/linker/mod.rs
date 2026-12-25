@@ -48,6 +48,18 @@ enum ExistingSymlinkAction {
 type NestedGlobKey = (PathBuf, String, Vec<String>);
 type NestedGlobMatches = Rc<Vec<(PathBuf, PathBuf)>>;
 type NestedGlobCacheValue = (NestedGlobMatches, bool);
+
+fn normalize_managed_destination(path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        path.to_string_lossy().replace('\\', "/")
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_string_lossy().into_owned()
+    }
+}
+
 #[cfg(test)]
 type CleanBeforeReadContentsHook = Rc<dyn Fn(&Path)>;
 #[cfg(test)]
@@ -323,13 +335,7 @@ impl Linker {
         if self.managed_symlink_ownership.borrow().is_none() {
             return Ok(());
         }
-        let relative = dest.strip_prefix(&self.project_root).with_context(|| {
-            format!(
-                "managed symlink escapes the project root: {}",
-                dest.display()
-            )
-        })?;
-        let destination = relative.to_string_lossy().replace('\\', "/");
+        let destination = self.managed_destination_key(dest)?;
         let legacy_backup_identity = if adopt_legacy_backup
             && !self
                 .preexisting_managed_symlink_destinations
@@ -381,6 +387,7 @@ impl Linker {
         agent_id: &str,
         dest: &Path,
         expected_target: &Path,
+        options: &SyncOptions,
     ) -> Result<()> {
         if !self.managed_symlink_tracking_enabled {
             return Ok(());
@@ -388,22 +395,48 @@ impl Linker {
         if self.managed_symlink_ownership.borrow().is_none() {
             self.begin_managed_symlink_operation(false, true)?;
         }
-        let relative = dest.strip_prefix(&self.project_root).with_context(|| {
-            format!(
-                "managed symlink escapes the project root: {}",
-                dest.display()
-            )
-        })?;
-        let destination = relative.to_string_lossy().replace('\\', "/");
+        let destination = self.managed_destination_key(dest)?;
         let expected_target = expected_target.to_string_lossy().into_owned();
+        let existing_record = self
+            .managed_symlink_records
+            .borrow()
+            .get(&destination)
+            .cloned();
+        let shared_transition_required = existing_record.as_ref().is_some_and(|record| {
+            record.agent_ids.len() > 1
+                && (record.expected_target != expected_target
+                    || record
+                        .pending_target
+                        .as_deref()
+                        .is_some_and(|pending| pending != expected_target))
+        });
+        let shared_update_allowed = if let Some(record) = existing_record
+            .as_ref()
+            .filter(|_| shared_transition_required)
+        {
+            self.selected_shared_symlink_projection_matches(
+                dest,
+                Path::new(&expected_target),
+                &record.agent_ids,
+                options,
+            )?
+        } else {
+            false
+        };
+        anyhow::ensure!(
+            !shared_transition_required || shared_update_allowed,
+            "destination {destination} is shared by agents with different symlink targets"
+        );
         let mut records = self.managed_symlink_records.borrow_mut();
         match records.get_mut(&destination) {
             Some(record) => {
                 let target_is_known = record.expected_target == expected_target
                     || record.pending_target.as_deref() == Some(expected_target.as_str());
                 if !target_is_known {
+                    let single_owner_update =
+                        record.agent_ids.len() == 1 && record.agent_ids.contains(agent_id);
                     anyhow::ensure!(
-                        record.agent_ids.len() == 1 && record.agent_ids.contains(agent_id),
+                        single_owner_update || shared_update_allowed,
                         "destination {destination} is shared by agents with different symlink targets"
                     );
                     record.pending_target = Some(expected_target);
@@ -427,6 +460,56 @@ impl Linker {
         drop(records);
         self.append_managed_symlink_intent(&destination)?;
         Ok(())
+    }
+
+    fn selected_shared_symlink_projection_matches(
+        &self,
+        destination: &Path,
+        expected_target: &Path,
+        owner_ids: &std::collections::BTreeSet<String>,
+        options: &SyncOptions,
+    ) -> Result<bool> {
+        for owner_id in owner_ids {
+            let Some(agent_config) = self.config.agents.get(owner_id) else {
+                return Ok(false);
+            };
+            if !agent_selected(&self.config, owner_id, agent_config.enabled, options) {
+                return Ok(false);
+            }
+
+            let mut matching_target_found = false;
+            for target in agent_config.targets.values() {
+                if target.sync_type != crate::config::SyncType::Symlink {
+                    continue;
+                }
+                let Ok(configured_destination) = self.ensure_safe_destination(&target.destination)
+                else {
+                    continue;
+                };
+                if configured_destination != destination {
+                    continue;
+                }
+
+                let source = self.source_dir.join(&target.source);
+                if !source.exists() {
+                    return Ok(false);
+                }
+                let source = if self.should_compress_agents_md(&source, target) {
+                    Self::compressed_agents_md_path(&source)
+                } else {
+                    source
+                };
+                let projection = self.relative_path(destination, &source, true)?;
+                if projection != expected_target {
+                    return Ok(false);
+                }
+                matching_target_found = true;
+            }
+            if !matching_target_found {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub(super) fn prepare_managed_backup(
@@ -506,7 +589,7 @@ impl Linker {
                 dest.display()
             )
         })?;
-        Ok(relative.to_string_lossy().replace('\\', "/"))
+        Ok(normalize_managed_destination(relative))
     }
 
     fn append_managed_symlink_intent(&self, destination: &str) -> Result<()> {
@@ -615,7 +698,7 @@ impl Linker {
         dest: &Path,
     ) -> Option<(String, ManagedSymlinkRecord)> {
         let relative = dest.strip_prefix(&self.project_root).ok()?;
-        let destination = relative.to_string_lossy().replace('\\', "/");
+        let destination = normalize_managed_destination(relative);
         self.managed_symlink_records
             .borrow()
             .get(&destination)
@@ -1510,6 +1593,7 @@ pub(crate) mod test_support {
 
         let config = Config {
             source_dir: ".agents".to_string(),
+            resolved_source_dir: None,
             compress_agents_md: false,
             default_agents: vec![],
             profiles: Default::default(),
@@ -1556,6 +1640,55 @@ mod tests {
             first.mcp_ownership_data_root,
             second.mcp_ownership_data_root
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn revert_recovers_symlink_with_literal_backslash_in_destination_name() {
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = temp_dir.path().join("project");
+        let data_root = temp_dir.path().join("data");
+        fs::create_dir_all(project_root.join(".agents")).unwrap();
+        fs::create_dir_all(project_root.join(".opencode/skills")).unwrap();
+        fs::write(project_root.join(".agents/source.md"), "source").unwrap();
+        let config_path = project_root.join("agentsync.toml");
+        let destination = project_root.join(".opencode/skills/a\\b");
+        let config_for = |target: Option<TargetConfig>| {
+            let targets = target.map_or_else(BTreeMap::new, |target| {
+                BTreeMap::from([("skills".to_string(), target)])
+            });
+            let agent = crate::config::AgentConfig {
+                targets,
+                ..Default::default()
+            };
+            Config {
+                source_dir: ".agents".to_string(),
+                agents: BTreeMap::from([("test".to_string(), agent)]),
+                ..Default::default()
+            }
+        };
+        let target = TargetConfig {
+            source: "source.md".to_string(),
+            destination: ".opencode/skills/a\\b".to_string(),
+            sync_type: crate::config::SyncType::Symlink,
+            pattern: None,
+            exclude: Vec::new(),
+            mappings: Vec::new(),
+        };
+
+        let initial = Linker::new(config_for(Some(target)), config_path.clone())
+            .with_mcp_ownership_data_root_for_tests(data_root.clone());
+        assert_eq!(initial.sync(&SyncOptions::default()).unwrap().errors, 0);
+        assert!(destination.is_symlink());
+        drop(initial);
+
+        let recovery = Linker::new(config_for(None), config_path)
+            .with_mcp_ownership_data_root_for_tests(data_root);
+        let result = recovery.revert(&SyncOptions::default()).unwrap();
+
+        assert_eq!(result.errors, 0);
+        assert!(!destination.is_symlink());
+        assert!(!destination.exists());
     }
 
     #[test]

@@ -40,6 +40,7 @@ fn make_config_with_target(target: TargetConfig) -> Config {
 
     Config {
         source_dir: ".agents".to_string(),
+        resolved_source_dir: None,
         compress_agents_md: false,
         default_agents: vec![],
         profiles: Default::default(),

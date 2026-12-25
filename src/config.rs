@@ -26,6 +26,11 @@ pub struct Config {
     #[serde(default = "default_source_dir")]
     pub source_dir: String,
 
+    /// Runtime-only path root for a resolved profile configuration.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub resolved_source_dir: Option<PathBuf>,
+
     /// If true, generate a compressed AGENTS.md and point AGENTS.md symlinks to it.
     #[serde(default)]
     pub compress_agents_md: bool,
@@ -94,6 +99,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             source_dir: default_source_dir(),
+            resolved_source_dir: None,
             compress_agents_md: false,
             default_agents: Vec::new(),
             profiles: ProfileSelection::default(),
@@ -434,8 +440,10 @@ impl Config {
 
     /// Get the source directory (where source files are located)
     pub fn source_dir(&self, config_path: &Path) -> PathBuf {
-        let config_dir = config_directory(config_path);
-        config_dir.join(&self.source_dir)
+        self.resolved_source_dir.clone().unwrap_or_else(|| {
+            let config_dir = config_directory(config_path);
+            config_dir.join(&self.source_dir)
+        })
     }
 
     /// Get all gitignore entries (from config + auto-generated from targets + known patterns)

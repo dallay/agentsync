@@ -1033,14 +1033,15 @@ impl Linker {
             let Ok(dest_rel) = dest.strip_prefix(&self.project_root) else {
                 continue;
             };
-            let dest_rel_str = dest_rel.to_string_lossy().replace('\\', "/");
+            let dest_rel_str = super::normalize_managed_destination(dest_rel);
             if !prefix.is_empty() {
-                let prefix_norm = prefix.replace('\\', "/");
+                let prefix_norm = super::normalize_managed_destination(Path::new(&prefix));
                 if !dest_rel_str.starts_with(prefix_norm.as_str()) {
                     continue;
                 }
             }
-            if !suffix_needle.is_empty() && !dest_rel_str.ends_with(suffix_needle.as_str()) {
+            let suffix_norm = super::normalize_managed_destination(Path::new(&suffix_needle));
+            if !suffix_norm.is_empty() && !dest_rel_str.ends_with(suffix_norm.as_str()) {
                 continue;
             }
             // Ownership: dangling symlink into the search root + regular
@@ -3070,6 +3071,7 @@ mod tests {
         };
         let config = crate::config::Config {
             source_dir: ".agents".to_string(),
+            resolved_source_dir: None,
             compress_agents_md,
             default_agents: vec![],
             profiles: Default::default(),
@@ -4148,6 +4150,7 @@ mod tests {
         };
         let config = crate::config::Config {
             source_dir: ".agents".to_string(),
+            resolved_source_dir: None,
             compress_agents_md: false,
             default_agents: vec![],
             profiles: Default::default(),
@@ -4287,6 +4290,7 @@ mod tests {
         };
         let config = crate::config::Config {
             source_dir: ".agents".to_string(),
+            resolved_source_dir: None,
             compress_agents_md: false,
             default_agents: vec![],
             profiles: Default::default(),
@@ -4340,6 +4344,7 @@ mod tests {
         };
         let config = crate::config::Config {
             source_dir: ".agents".to_string(),
+            resolved_source_dir: None,
             compress_agents_md: false,
             default_agents: vec![],
             profiles: Default::default(),
@@ -4396,6 +4401,7 @@ mod tests {
         };
         let config = crate::config::Config {
             source_dir: ".agents".to_string(),
+            resolved_source_dir: None,
             compress_agents_md: false,
             default_agents: vec![],
             profiles: Default::default(),
@@ -4464,6 +4470,7 @@ mod tests {
         };
         let config = crate::config::Config {
             source_dir: ".agents".to_string(),
+            resolved_source_dir: None,
             compress_agents_md: false,
             default_agents: vec![],
             profiles: Default::default(),

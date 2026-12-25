@@ -1399,6 +1399,7 @@ mod tests {
         }
         Config {
             source_dir: ".".to_string(),
+            resolved_source_dir: None,
             compress_agents_md: false,
             default_agents: default_agents.into_iter().map(str::to_string).collect(),
             profiles: Default::default(),

@@ -586,6 +586,9 @@ fn apply_profiles_with_source_root(
     }
 
     let mut current = base.clone();
+    if !selected_profiles.is_empty() {
+        rebase_effective_source_paths(&mut current, base_source_root, project_root)?;
+    }
     let mut warnings = Vec::new();
     let mut applied_profiles = Vec::new();
     let mut origins = BTreeMap::new();
@@ -611,19 +614,11 @@ fn apply_profiles_with_source_root(
     validate_profile_conflicts(&profile_documents, &chains)?;
     for (name, profile, _) in &profile_documents {
         record_profile_origins(profile, name, &mut origins);
-        current = merge_profile(
-            &current,
-            base,
-            profile,
-            name,
-            &mut warnings,
-            base_source_root,
-            project_root,
-        )?;
+        current = merge_profile(&current, base, profile, name, &mut warnings, project_root)?;
         applied_profiles.push(name.clone());
     }
-    if !applied_profiles.is_empty() {
-        rebase_effective_source_paths(&mut current, base_source_root, project_root)?;
+    if !selected_profiles.is_empty() {
+        finalize_effective_source_paths(&mut current, project_root)?;
     }
 
     Ok(ProfileApplyResult {
@@ -639,32 +634,58 @@ fn rebase_effective_source_paths(
     base_source_root: &Path,
     project_root: &Path,
 ) -> Result<()> {
+    let project_root = canonicalize_profile_path_with_missing_tail(project_root)?;
     for agent in config.agents.values_mut() {
         for target in agent.targets.values_mut() {
             let source_root = if target.sync_type == SyncType::NestedGlob {
-                project_root
+                project_root.as_path()
             } else {
                 base_source_root
             };
-            target.source = absolute_effective_source(&target.source, source_root)?;
+            let source = absolute_effective_source(&target.source, source_root)?;
+            target.source = relative_path_from(&source, &project_root)?;
             for mapping in &mut target.mappings {
-                mapping.source = absolute_effective_source(&mapping.source, base_source_root)?;
+                let source = absolute_effective_source(&mapping.source, base_source_root)?;
+                mapping.source = relative_path_from(&source, &project_root)?;
             }
         }
     }
-    config.source_dir = project_root.to_string_lossy().into_owned();
+    config.resolved_source_dir = Some(project_root);
     Ok(())
 }
 
-fn absolute_effective_source(source: &str, source_root: &Path) -> Result<String> {
+fn finalize_effective_source_paths(config: &mut Config, project_root: &Path) -> Result<()> {
+    let project_root = canonicalize_profile_path_with_missing_tail(project_root)?;
+    for agent in config.agents.values_mut() {
+        for target in agent.targets.values_mut() {
+            let source = absolute_effective_source(&target.source, &project_root)?;
+            target.source = if let Some(source) = source.to_str() {
+                source.to_string()
+            } else {
+                relative_path_from(&source, &project_root)?
+            };
+            for mapping in &mut target.mappings {
+                let source = absolute_effective_source(&mapping.source, &project_root)?;
+                mapping.source = if let Some(source) = source.to_str() {
+                    source.to_string()
+                } else {
+                    relative_path_from(&source, &project_root)?
+                };
+            }
+        }
+    }
+    config.resolved_source_dir = Some(project_root);
+    Ok(())
+}
+
+fn absolute_effective_source(source: &str, source_root: &Path) -> Result<PathBuf> {
     // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- profile sources are resolved and contained before merge; base paths retain existing config semantics and are revalidated by Linker before filesystem access.
     let path = Path::new(source);
-    let resolved = if path.is_absolute() {
-        absolute_lexical_path(path)?
+    if path.is_absolute() {
+        absolute_lexical_path(path)
     } else {
-        absolute_lexical_path(&source_root.join(path))?
-    };
-    Ok(resolved.to_string_lossy().into_owned())
+        absolute_lexical_path(&source_root.join(path))
+    }
 }
 
 fn normalize_profile_document_paths(document: &mut toml::Value, profile: &Profile) -> Result<()> {
@@ -933,7 +954,6 @@ fn merge_profile(
     profile: &Profile,
     profile_name: &str,
     _warnings: &mut Vec<String>,
-    base_source_root: &Path,
     project_root: &Path,
 ) -> Result<Config> {
     let mut result = current.clone();
@@ -969,7 +989,6 @@ fn merge_profile(
                             .map(|agent| agent.enabled),
                         profile_name,
                         agent_name,
-                        base_source_root,
                         project_root,
                     )?,
                 ))
@@ -1006,7 +1025,6 @@ fn merge_profile(
                             profile_name,
                             agent_name,
                             target_name,
-                            base_source_root,
                             project_root,
                         )?;
                         base_agent.targets.insert(target_name.clone(), target);
@@ -1030,7 +1048,6 @@ fn merge_profile(
                             inherited_enabled,
                             profile_name,
                             agent_name,
-                            base_source_root,
                             project_root,
                         )?,
                     );
@@ -1136,7 +1153,6 @@ fn materialize_profile_agent(
     inherited_enabled: Option<bool>,
     profile_name: &str,
     agent_name: &str,
-    base_source_root: &Path,
     project_root: &Path,
 ) -> Result<AgentConfig> {
     let mut targets = BTreeMap::new();
@@ -1149,7 +1165,6 @@ fn materialize_profile_agent(
                 profile_name,
                 agent_name,
                 target_name,
-                base_source_root,
                 project_root,
             )?,
         );
@@ -1167,7 +1182,6 @@ fn merge_profile_target(
     profile_name: &str,
     agent_name: &str,
     target_name: &str,
-    base_source_root: &Path,
     project_root: &Path,
 ) -> Result<TargetConfig> {
     anyhow::ensure!(
@@ -1195,14 +1209,9 @@ fn merge_profile_target(
     let previous_source = target.source.clone();
     let effective_sync_type = overlay.sync_type.unwrap_or(previous_sync_type);
     let resolved_source = if let Some(source) = &overlay.source {
-        Some(absolute_lexical_path(Path::new(source))?)
+        Some(absolute_effective_source(source, project_root)?)
     } else if effective_sync_type != previous_sync_type {
-        let previous_root = if previous_sync_type == SyncType::NestedGlob {
-            project_root
-        } else {
-            base_source_root
-        };
-        Some(absolute_lexical_path(&previous_root.join(previous_source))?)
+        Some(absolute_effective_source(&previous_source, project_root)?)
     } else {
         None
     };
@@ -1211,12 +1220,7 @@ fn merge_profile_target(
     }
     target.sync_type = effective_sync_type;
     if let Some(source) = resolved_source {
-        let next_root = if effective_sync_type == SyncType::NestedGlob {
-            project_root
-        } else {
-            base_source_root
-        };
-        target.source = relative_path_from(&source, next_root)?;
+        target.source = relative_path_from(&source, project_root)?;
     }
     if overlay.clear_pattern {
         target.pattern = None;
@@ -1229,7 +1233,8 @@ fn merge_profile_target(
     if let Some(mappings) = &overlay.mappings {
         target.mappings = mappings.clone();
         for mapping in &mut target.mappings {
-            mapping.source = relative_path_from(Path::new(&mapping.source), base_source_root)?;
+            let source = absolute_effective_source(&mapping.source, project_root)?;
+            mapping.source = relative_path_from(&source, project_root)?;
         }
     }
     Ok(target)
@@ -1439,8 +1444,12 @@ fn resolve_profile_source(
     project_root: &Path,
     key: &str,
 ) -> Result<String> {
-    resolve_profile_path(value, profile_dir, project_root, key)
-        .map(|path| path.to_string_lossy().into_owned())
+    let path = resolve_profile_path(value, profile_dir, project_root, key)?;
+    let root = absolute_lexical_path(project_root)?;
+    let relative = path
+        .strip_prefix(&root)
+        .with_context(|| format!("Profile path {key} escapes the project root"))?;
+    Ok(relative.to_string_lossy().into_owned())
 }
 
 fn resolve_profile_destination(
@@ -1812,6 +1821,128 @@ mod tests {
         config
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn active_profile_resolution_preserves_non_utf8_project_root() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = temp_dir
+            .path()
+            .join(OsString::from_vec(b"project-\x80".to_vec()));
+        let agents_dir = project_root.join(".agents");
+        let profiles_dir = agents_dir.join(PROFILES_DIR);
+        fs::create_dir_all(&profiles_dir).unwrap();
+        let source_path = agents_dir.join("source.md");
+        fs::write(&source_path, "source").unwrap();
+
+        let config_path = agents_dir.join("agentsync.toml");
+        fs::write(
+            &config_path,
+            r#"
+[profiles]
+active = ["description-only"]
+
+[agents.test.targets.instructions]
+source = "source.md"
+destination = "AGENTS.md"
+type = "symlink"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            profiles_dir.join("description-only.toml"),
+            "schema_version = 1\ndescription = \"Description only\"\n",
+        )
+        .unwrap();
+
+        let resolved = resolve_project_config(&config_path).unwrap();
+        let source_root = resolved.config.source_dir(&config_path);
+        let target = &resolved.config.agents["test"].targets["instructions"];
+        let resolved_source = source_root.join(&target.source);
+
+        assert_eq!(source_root, project_root.canonicalize().unwrap());
+        assert_eq!(
+            resolved_source.canonicalize().unwrap(),
+            source_path.canonicalize().unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_and_module_map_sources_keep_the_same_canonical_base() {
+        use std::os::unix::fs::symlink;
+
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = temp_dir.path();
+        let source_root = project_root.join("real/sub");
+        fs::create_dir_all(&source_root).unwrap();
+        fs::write(source_root.join("placeholder.md"), "placeholder").unwrap();
+        let alias = project_root.join("alias");
+        symlink(&source_root, &alias).unwrap();
+        let readme_path = project_root.join("README.md");
+        fs::write(&readme_path, "readme").unwrap();
+
+        let profiles_dir = project_root.join(".agents").join(PROFILES_DIR);
+        fs::create_dir_all(&profiles_dir).unwrap();
+        let config_path = project_root.join("agentsync.toml");
+        fs::write(
+            &config_path,
+            r#"
+source_dir = "alias"
+
+[profiles]
+active = ["readme"]
+
+[agents.test.targets.instructions]
+source = "placeholder.md"
+destination = "AGENTS.md"
+type = "symlink"
+
+[agents.test.targets.modules]
+source = "placeholder.md"
+destination = "modules"
+type = "module-map"
+mappings = [{ source = "placeholder.md", destination = "src" }]
+"#,
+        )
+        .unwrap();
+        fs::write(
+            profiles_dir.join("readme.toml"),
+            r#"
+schema_version = 1
+
+[agents.test.targets.instructions]
+source = "../../README.md"
+
+[agents.test.targets.modules]
+mappings = [{ source = "../../README.md", destination = "src" }]
+"#,
+        )
+        .unwrap();
+
+        let resolved = resolve_project_config(&config_path).unwrap();
+        let source_root = resolved.config.source_dir(&config_path);
+        let instruction = &resolved.config.agents["test"].targets["instructions"];
+        let module_mapping = &resolved.config.agents["test"].targets["modules"].mappings[0];
+
+        assert_eq!(
+            source_root
+                .join(&instruction.source)
+                .canonicalize()
+                .unwrap(),
+            readme_path.canonicalize().unwrap()
+        );
+        assert_eq!(
+            source_root
+                .join(&module_mapping.source)
+                .canonicalize()
+                .unwrap(),
+            readme_path.canonicalize().unwrap()
+        );
+    }
+
     #[test]
     fn conflicting_active_profiles_fail_with_both_origins() {
         let temp_dir = TempDir::new().unwrap();
@@ -1918,7 +2049,8 @@ destination = "child.md"
         let profiles_dir = temp_dir.path().join(PROFILES_DIR);
 
         let result = apply_profile(&base_config(), &profiles_dir, "child").unwrap();
-        let expected_source = absolute_lexical_path(&profiles_dir.join("base.md")).unwrap();
+        let expected_source =
+            canonicalize_profile_path_with_missing_tail(&profiles_dir.join("base.md")).unwrap();
         assert_eq!(result.applied_profiles, vec!["base", "child"]);
         assert_eq!(
             Path::new(&result.config.agents["test"].targets["instructions"].source),
@@ -2511,7 +2643,7 @@ description = "Overridden agent"
 
         let result = apply_profile(&base, &profiles_dir, "destination-override").unwrap();
         let target = &result.config.agents["test"].targets["instructions"];
-        let project_root = absolute_lexical_path(temp_dir.path()).unwrap();
+        let project_root = canonicalize_profile_path_with_missing_tail(temp_dir.path()).unwrap();
         assert_eq!(
             target.source,
             project_root.join("source.md").to_string_lossy()

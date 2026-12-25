@@ -157,7 +157,7 @@ pub(crate) fn has_opaque_sensitive_url_value(value: &str) -> bool {
             .next()
             .map(|(_, value)| value.into_owned())
             .unwrap_or_else(|| value.to_string());
-        !contains_environment_reference(&decoded_value)
+        !is_environment_reference(&decoded_value)
     })
 }
 
