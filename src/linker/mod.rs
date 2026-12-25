@@ -415,8 +415,11 @@ impl Linker {
             && let Some(pending_target) = record.pending_target.as_deref()
             && pending_target != expected_target
         {
-            let reconciled_target = self.reconcile_pending_managed_symlink(dest, record)?;
-            self.record_managed_symlink(agent_id, dest, &reconciled_target, false)?;
+            if let Some(reconciled_target) = self.reconcile_pending_managed_symlink(dest, record)? {
+                self.record_managed_symlink(agent_id, dest, &reconciled_target, false)?;
+            } else {
+                self.clear_pending_managed_symlink(dest)?;
+            }
             existing_record = self
                 .managed_symlink_records
                 .borrow()
@@ -479,7 +482,7 @@ impl Linker {
         &self,
         dest: &Path,
         record: &crate::mcp_ownership::ManagedSymlinkRecord,
-    ) -> Result<PathBuf> {
+    ) -> Result<Option<PathBuf>> {
         let (Some(name), Some(parent_path)) = (dest.file_name(), dest.parent()) else {
             anyhow::bail!("managed symlink destination has no parent or final component");
         };
@@ -501,19 +504,28 @@ impl Linker {
             }
         };
         let Some(current_target) = current_target else {
-            return Ok(PathBuf::from(&record.expected_target));
+            return Ok(None);
         };
-        let matches_recorded_target = current_target == Path::new(&record.expected_target)
-            || record
-                .pending_target
-                .as_deref()
-                .is_some_and(|pending| current_target == Path::new(pending));
+        let current_target_text = current_target.to_string_lossy();
+        let matches_recorded_target = current_target_text == record.expected_target
+            || record.pending_target.as_deref() == Some(current_target_text.as_ref());
         anyhow::ensure!(
             matches_recorded_target,
             "destination {} has an unrecognized symlink target while a previous update is pending",
             dest.display()
         );
-        Ok(current_target)
+        Ok(Some(current_target))
+    }
+
+    fn clear_pending_managed_symlink(&self, dest: &Path) -> Result<()> {
+        let destination = self.managed_destination_key(dest)?;
+        let mut records = self.managed_symlink_records.borrow_mut();
+        let record = records
+            .get_mut(&destination)
+            .context("pending managed symlink disappeared during reconciliation")?;
+        record.pending_target = None;
+        drop(records);
+        self.update_locked_managed_symlink_snapshot()
     }
 
     fn selected_shared_symlink_projection_matches(

@@ -642,6 +642,72 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn preparing_a_new_target_clears_pending_state_when_destination_is_missing() {
+        let temp = TempDir::new().unwrap();
+        let project_root = temp.path().join("project");
+        let data_root = temp.path().join("data");
+        fs::create_dir_all(project_root.join(".agents")).unwrap();
+        for source in ["old.md", "new.md", "latest.md"] {
+            fs::write(project_root.join(".agents").join(source), source).unwrap();
+        }
+        let destination = project_root.join("dest.md");
+        let config_path = project_root.join("agentsync.toml");
+        let config = Config {
+            source_dir: ".agents".into(),
+            agents: BTreeMap::from([(
+                "test".into(),
+                AgentConfig {
+                    targets: BTreeMap::from([(
+                        "instructions".into(),
+                        TargetConfig {
+                            source: "old.md".into(),
+                            destination: "dest.md".into(),
+                            sync_type: SyncType::Symlink,
+                            pattern: None,
+                            exclude: Vec::new(),
+                            mappings: Vec::new(),
+                        },
+                    )]),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        let original = Linker::new(config.clone(), config_path.clone())
+            .with_mcp_ownership_data_root_for_tests(data_root.clone());
+        assert!(original.sync(&SyncOptions::default()).unwrap().created > 0);
+        drop(original);
+        fs::remove_file(&destination).unwrap();
+
+        let next = Linker::new(config, config_path.clone())
+            .with_mcp_ownership_data_root_for_tests(data_root.clone());
+        next.begin_managed_symlink_operation(false, false).unwrap();
+        let destination_key = next.managed_destination_key(&destination).unwrap();
+        next.managed_symlink_records
+            .borrow_mut()
+            .get_mut(&destination_key)
+            .unwrap()
+            .pending_target = Some(".agents/new.md".into());
+
+        next.prepare_managed_symlink(
+            "test",
+            &destination,
+            Path::new(".agents/latest.md"),
+            &SyncOptions::default(),
+        )
+        .unwrap();
+        next.finish_managed_symlink_operation(false).unwrap();
+
+        let store = McpOwnershipStore::open_at(&project_root, &data_root).unwrap();
+        let manifest = store.read_existing_read_only().unwrap().unwrap();
+        let config_id = store.config_path_id(&project_root, &config_path);
+        let record = &manifest.managed_symlink_targets[&config_id]["dest.md"];
+        assert_eq!(record.expected_target, ".agents/old.md");
+        assert_eq!(record.pending_target.as_deref(), Some(".agents/latest.md"));
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn shared_destination_updates_when_all_owners_select_the_same_target() {
         let temp = TempDir::new().unwrap();
         let project_root = temp.path().join("project");
