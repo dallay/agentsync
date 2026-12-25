@@ -11,9 +11,13 @@ fn agentsync_bin() -> &'static str {
     env!("CARGO_BIN_EXE_agentsync")
 }
 
-fn run_agentsync(project_root: &Path, args: &[&str]) -> Output {
+fn run_agentsync(project_root: &Path, data_root: &Path, args: &[&str]) -> Output {
     Command::new(agentsync_bin())
         .current_dir(project_root)
+        // These tests run concurrently. Keep the ownership journal and its
+        // permission hardening out of the runner's shared local data directory.
+        .env("AGENTSYNC_DATA_DIR", data_root)
+        .env("AGENTSYNC_NO_UPDATE_CHECK", "1")
         .args(args)
         .output()
         .unwrap_or_else(|error| panic!("failed to run agentsync {args:?}: {error}"))
@@ -26,6 +30,15 @@ fn assert_success(output: &Output, context: &str) {
         output.status.code(),
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn assert_private_ownership_store(data_root: &Path) {
+    let projects = fs::read_dir(data_root.join("agentsync/mcp-ownership")).unwrap();
+    assert_eq!(
+        projects.count(),
+        1,
+        "expected only this test's ownership journal"
     );
 }
 
@@ -115,6 +128,7 @@ fn test_merge_cleanup_bug() -> Result<()> {
 fn test_apply_removes_stale_gitignore_block_when_disabled() {
     let temp_dir = TempDir::new().unwrap();
     let project_root = temp_dir.path();
+    let data_dir = TempDir::new().unwrap();
     write_apply_fixture(project_root, false, "AI Agent Symlinks");
     fs::write(
         project_root.join(".gitignore"),
@@ -122,8 +136,9 @@ fn test_apply_removes_stale_gitignore_block_when_disabled() {
     )
     .unwrap();
 
-    let output = run_agentsync(project_root, &["apply"]);
+    let output = run_agentsync(project_root, data_dir.path(), &["apply"]);
     assert_success(&output, "agentsync apply");
+    assert_private_ownership_store(data_dir.path());
 
     let gitignore = fs::read_to_string(project_root.join(".gitignore")).unwrap();
     assert_eq!(gitignore, "node_modules/\ndist/\n");
@@ -133,6 +148,7 @@ fn test_apply_removes_stale_gitignore_block_when_disabled() {
 fn test_apply_cleanup_is_idempotent_when_disabled() {
     let temp_dir = TempDir::new().unwrap();
     let project_root = temp_dir.path();
+    let data_dir = TempDir::new().unwrap();
     write_apply_fixture(project_root, false, "AI Agent Symlinks");
     fs::write(
         project_root.join(".gitignore"),
@@ -140,8 +156,9 @@ fn test_apply_cleanup_is_idempotent_when_disabled() {
     )
     .unwrap();
 
-    let first = run_agentsync(project_root, &["apply"]);
+    let first = run_agentsync(project_root, data_dir.path(), &["apply"]);
     assert_success(&first, "initial agentsync apply");
+    assert_private_ownership_store(data_dir.path());
     let cleaned = fs::read_to_string(project_root.join(".gitignore")).unwrap();
 
     std::thread::sleep(std::time::Duration::from_millis(20));
@@ -149,8 +166,9 @@ fn test_apply_cleanup_is_idempotent_when_disabled() {
         .unwrap()
         .modified()
         .unwrap();
-    let second = run_agentsync(project_root, &["apply"]);
+    let second = run_agentsync(project_root, data_dir.path(), &["apply"]);
     assert_success(&second, "repeat agentsync apply");
+    assert_private_ownership_store(data_dir.path());
     let mtime_after = fs::metadata(project_root.join(".gitignore"))
         .unwrap()
         .modified()
@@ -165,12 +183,14 @@ fn test_apply_cleanup_is_idempotent_when_disabled() {
 fn test_apply_disabled_gitignore_dry_run_and_no_gitignore_variants() {
     let temp_dir = TempDir::new().unwrap();
     let project_root = temp_dir.path();
+    let data_dir = TempDir::new().unwrap();
     write_apply_fixture(project_root, false, "Custom Marker");
     let original = "target/\n# START Other Marker\nkeep\n# END Other Marker\n# START Custom Marker\nremove\n# END Custom Marker\n".to_string();
     fs::write(project_root.join(".gitignore"), &original).unwrap();
 
-    let dry_run = run_agentsync(project_root, &["apply", "--dry-run"]);
+    let dry_run = run_agentsync(project_root, data_dir.path(), &["apply", "--dry-run"]);
     assert_success(&dry_run, "agentsync apply --dry-run");
+    assert_eq!(fs::read_dir(data_dir.path()).unwrap().count(), 0);
     let dry_run_stdout = String::from_utf8_lossy(&dry_run.stdout);
     assert!(dry_run_stdout.contains("Would remove managed .gitignore section"));
     assert_eq!(
@@ -178,15 +198,19 @@ fn test_apply_disabled_gitignore_dry_run_and_no_gitignore_variants() {
         original
     );
 
-    let no_gitignore = run_agentsync(project_root, &["apply", "--no-gitignore"]);
+    let no_gitignore = run_agentsync(project_root, data_dir.path(), &["apply", "--no-gitignore"]);
     assert_success(&no_gitignore, "agentsync apply --no-gitignore");
+    assert_private_ownership_store(data_dir.path());
     assert_eq!(
         fs::read_to_string(project_root.join(".gitignore")).unwrap(),
         original
     );
 
-    let dry_run_no_gitignore =
-        run_agentsync(project_root, &["apply", "--dry-run", "--no-gitignore"]);
+    let dry_run_no_gitignore = run_agentsync(
+        project_root,
+        data_dir.path(),
+        &["apply", "--dry-run", "--no-gitignore"],
+    );
     assert_success(
         &dry_run_no_gitignore,
         "agentsync apply --dry-run --no-gitignore",
@@ -203,12 +227,14 @@ fn test_apply_disabled_gitignore_dry_run_and_no_gitignore_variants() {
 fn test_apply_disabled_gitignore_dry_run_without_matching_block_is_silent_noop() {
     let temp_dir = TempDir::new().unwrap();
     let project_root = temp_dir.path();
+    let data_dir = TempDir::new().unwrap();
     write_apply_fixture(project_root, false, "Custom Marker");
     let original = "target/\n# START Other Marker\nkeep\n# END Other Marker\n";
     fs::write(project_root.join(".gitignore"), original).unwrap();
 
-    let output = run_agentsync(project_root, &["apply", "--dry-run"]);
+    let output = run_agentsync(project_root, data_dir.path(), &["apply", "--dry-run"]);
     assert_success(&output, "agentsync apply --dry-run without matching block");
+    assert_eq!(fs::read_dir(data_dir.path()).unwrap().count(), 0);
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(!stdout.contains("Would remove managed .gitignore section"));
