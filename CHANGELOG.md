@@ -21,6 +21,18 @@
 
 * `BoundedTraversal::traverse` returns success when its callback stops early; symlinks and unsupported entries remain traversal errors.
 
+## [1.56.1](https://github.com/dallay/agentsync/compare/v1.56.0...v1.56.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **mcp:** preserve unmanaged Codex servers during merge ([#838](https://github.com/dallay/agentsync/issues/838)) ([f92ea3f](https://github.com/dallay/agentsync/commit/f92ea3f5d0c33522a62953f2b5ae6cca54e35a30))
+
+
+### Chores
+
+* **deps:** update github actions ([#836](https://github.com/dallay/agentsync/issues/836)) ([7d851c1](https://github.com/dallay/agentsync/commit/7d851c12b4ede9d10c67aefe1d2d5bab21783705))
+
 ## [1.56.0](https://github.com/dallay/agentsync/compare/v1.55.0...v1.56.0) (2026-12-25)
 
 
