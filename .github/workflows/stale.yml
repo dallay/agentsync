@@ -10,6 +10,6 @@ permissions:
 
 jobs:
   stale:
-    uses: dallay/common-actions/.github/workflows/stale.yml@13a3239e57b0d5731c5e136a12b8912175cf1099 # v2.9.6
+    uses: dallay/common-actions/.github/workflows/stale.yml@fa3f470e88a8971a1fccc54795efa6cc95767c65 # v2.9.7
     secrets:
       github-token: ${{ secrets.GITHUB_TOKEN }}
