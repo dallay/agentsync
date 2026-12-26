@@ -85,6 +85,25 @@ Si no existe un journal de una versión anterior de AgentSync, `revert` no puede
 
 Este mecanismo de instantáneas se aplica de manera uniforme a los 18 registros de agentes MCP nativos. En los formatos que incluyen ajustes de nivel superior junto a la lista de servidores, como Claude Desktop, Gemini CLI, OpenCode, Pi, Qwen Code, Kimi Code CLI, Kilo Code, Z-Code y Junie, la restauración exacta en bytes los conserva sin lógica de eliminación específica.
 
+#### Recuperar servidores de Codex restaurados a mano
+
+Usa una versión que incluya la corrección de [#835](https://github.com/dallay/agentsync/issues/835).
+Guarda una copia privada de `.codex/config.toml`, restaura las tablas que falten desde una copia
+de confianza y confirma que `merge_strategy = "merge"`. Comprueba si hay nombres que también
+estén definidos en AgentSync, ya que AgentSync sustituye esas entradas.
+
+Desde la raíz del proyecto, revisa todos los cambios de Codex antes de aceptar el archivo editado.
+
+```sh
+agentsync inspect --agent codex
+agentsync apply --agents codex --dry-run --rebase-mcp-journal
+agentsync apply --agents codex --rebase-mcp-journal
+```
+
+Comprueba después la lista de servidores. La opción acepta el archivo actual como entrada y
+no reconstruye servidores perdidos. El filtro incluye otros destinos de Codex. Un `revert`
+posterior restaura la instantánea original y descarta las ediciones posteriores.
+
 #### Ubicación y privacidad del journal
 
 Si se define `AGENTSYNC_DATA_DIR`, el journal se guarda en `AGENTSYNC_DATA_DIR/agentsync/mcp-ownership/<sha256-canonical-project-root>/ownership.json`. De lo contrario, se usa `dirs::data_local_dir()/agentsync/mcp-ownership/<sha256-canonical-project-root>/ownership.json`. Un proyecto cuya raíz coincida exactamente con el directorio personal puede usar el directorio local de datos del sistema operativo dentro de esa raíz. Aun en ese caso, un `AGENTSYNC_DATA_DIR` explícito debe resolverse fuera de la raíz del proyecto. El directorio de datos de la plataforma es:
