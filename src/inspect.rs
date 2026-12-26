@@ -580,7 +580,7 @@ fn resolve_mcp(
         BTreeMap::new()
     };
     let mut existing_names = existing_servers.keys().cloned().collect::<Vec<_>>();
-    if agent == McpAgent::Junie {
+    if matches!(agent, McpAgent::Junie | McpAgent::CodexCli) {
         let store = McpOwnershipStore::open(root)?;
         if let Some(manifest) = store.read_existing_read_only()? {
             let config_id = store.config_path_id(root, &path);
