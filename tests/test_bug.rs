@@ -243,3 +243,113 @@ fn test_apply_disabled_gitignore_dry_run_without_matching_block_is_silent_noop()
         original
     );
 }
+
+#[test]
+fn codex_merge_preserves_unmanaged_servers_across_apply_and_rebase() -> Result<()> {
+    for count in 0..=3 {
+        let project = TempDir::new()?;
+        let data = TempDir::new()?;
+        let root = project.path();
+        let run = |args: &[&str]| run_agentsync(root, data.path(), args);
+        fs::create_dir_all(root.join(".agents/skills"))?;
+        fs::create_dir(root.join(".codex"))?;
+        let config = root.join(".agents/agentsync.toml");
+        let native = root.join(".codex/config.toml");
+        let base = r#"source_dir = "."
+[gitignore]
+enabled = false
+[mcp]
+enabled = true
+merge_strategy = "merge"
+[agents.codex]
+enabled = true
+[agents.codex.targets.skills]
+source = "skills"
+destination = ".codex/skills"
+type = "symlink"
+"#;
+        fs::write(
+            &config,
+            format!("{base}[mcp_servers.shared]\ncommand = \"echo\"\n"),
+        )?;
+        let mut original = String::from("model = 'local'\n");
+        for name in ["a", "b", "c"].iter().take(count) {
+            original.push_str(&format!("[mcp_servers.{name}]\ncommand = 'echo'\n"));
+        }
+        fs::write(&native, &original)?;
+        let inspect = run(&["inspect", "--agent", "codex"]);
+        assert_success(&inspect, "inspect");
+        assert_eq!(
+            String::from_utf8_lossy(&inspect.stdout)
+                .matches("ExistingMcpServer")
+                .count(),
+            count
+        );
+        assert_success(&run(&["apply", "--dry-run"]), "dry run");
+        assert_eq!(fs::read_to_string(&native)?, original);
+        assert_success(&run(&["apply"]), "first apply");
+        let first = fs::read_to_string(&native)?;
+        let expected = format!("{original}[mcp_servers.shared]\ncommand = 'echo'\n");
+        assert_eq!(
+            first.parse::<toml::Table>()?,
+            expected.parse::<toml::Table>()?
+        );
+        assert_success(&run(&["apply"]), "repeat apply");
+        assert_eq!(fs::read_to_string(&native)?, first);
+
+        let edited = format!("{first}\n[mcp_servers.restored]\ncommand = 'manual'\n");
+        fs::write(&native, &edited)?;
+        let blocked = run(&["apply"]);
+        assert!(!blocked.status.success());
+        assert!(String::from_utf8_lossy(&blocked.stderr).contains("ownership journal"));
+        assert_success(
+            &run(&[
+                "apply",
+                "--agents",
+                "codex",
+                "--dry-run",
+                "--rebase-mcp-journal",
+            ]),
+            "preview rebase",
+        );
+        assert_eq!(fs::read_to_string(&native)?, edited);
+        assert_success(
+            &run(&["apply", "--agents", "codex", "--rebase-mcp-journal"]),
+            "rebase",
+        );
+        assert_eq!(
+            fs::read_to_string(&native)?.parse::<toml::Table>()?,
+            edited.parse::<toml::Table>()?
+        );
+        fs::write(
+            &config,
+            format!("{base}[mcp_servers.next]\ncommand = 'new'\n"),
+        )?;
+        assert_success(&run(&["apply"]), "replace managed server");
+        let after = fs::read_to_string(&native)?.parse::<toml::Table>()?;
+        assert_eq!(after["mcp_servers"].as_table().unwrap().len(), count + 2);
+        assert_eq!(
+            after["mcp_servers"]["restored"]["command"].as_str(),
+            Some("manual")
+        );
+        assert!(after["mcp_servers"].get("shared").is_none());
+        assert_eq!(
+            after["mcp_servers"]["next"]["command"].as_str(),
+            Some("new")
+        );
+
+        fs::write(
+            &config,
+            base.replace(
+                "merge_strategy = \"merge\"",
+                "merge_strategy = \"overwrite\"",
+            ) + "[mcp_servers.next]\ncommand = 'new'\n",
+        )?;
+        assert_success(&run(&["apply"]), "overwrite");
+        let overwritten = fs::read_to_string(&native)?.parse::<toml::Table>()?;
+        assert_eq!(overwritten["model"].as_str(), Some("local"));
+        assert_eq!(overwritten["mcp_servers"].as_table().unwrap().len(), 1);
+        assert!(overwritten["mcp_servers"].get("next").is_some());
+    }
+    Ok(())
+}

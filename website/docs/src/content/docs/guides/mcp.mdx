@@ -86,6 +86,25 @@ If there is no journal from an earlier AgentSync version, `revert` cannot recons
 
 This snapshot mechanism applies uniformly to all 18 native MCP agent registrations. For formats that carry extra top-level settings alongside the server list, including Claude Desktop, Gemini CLI, OpenCode, Pi, Qwen Code, Kimi Code CLI, Kilo Code, Z-Code, and Junie, byte-exact restore preserves those settings without format-specific removal logic.
 
+#### Recovering manually restored Codex servers
+
+Use a build with the fix for [#835](https://github.com/dallay/agentsync/issues/835).
+Back up `.codex/config.toml` privately, restore any missing server tables from a trusted copy,
+and confirm that `merge_strategy = "merge"`. Check for names also defined in AgentSync.
+AgentSync replaces those entries.
+
+From the project root, preview all Codex changes before accepting the edited file:
+
+```sh
+agentsync inspect --agent codex
+agentsync apply --agents codex --dry-run --rebase-mcp-journal
+agentsync apply --agents codex --rebase-mcp-journal
+```
+
+Check the server list afterwards. The flag accepts the current file as input. It cannot
+reconstruct missing servers. The agent filter includes other Codex targets. A later
+`revert` still restores the original snapshot, discarding subsequent edits.
+
 #### Journal location and privacy
 
 The journal is stored at `AGENTSYNC_DATA_DIR/agentsync/mcp-ownership/<sha256-canonical-project-root>/ownership.json` when `AGENTSYNC_DATA_DIR` is set; otherwise it uses `dirs::data_local_dir()/agentsync/mcp-ownership/<sha256-canonical-project-root>/ownership.json`. A project rooted exactly at the user's home directory may use the OS default local data directory beneath that root. An explicit `AGENTSYNC_DATA_DIR` must still resolve outside the project root, even for a home-directory project. The platform data directory is:

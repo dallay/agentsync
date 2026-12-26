@@ -926,6 +926,19 @@ impl McpFormatter for CodexCliFormatter {
         existing_content: &str,
         new_servers: &BTreeMap<&str, &McpServerConfig>,
     ) -> Result<String> {
+        self.merge_with_unmanaged_servers(existing_content, new_servers, None)
+    }
+
+    fn preserve_unmanaged_on_merge(&self) -> bool {
+        true
+    }
+
+    fn merge_with_unmanaged_servers(
+        &self,
+        existing_content: &str,
+        new_servers: &BTreeMap<&str, &McpServerConfig>,
+        unmanaged_server_names: Option<&BTreeSet<String>>,
+    ) -> Result<String> {
         let mut doc = parse_codex_doc(existing_content)?;
         let mut existing_servers = if let Some(TomlValue::Table(table)) = doc.remove("mcp_servers")
         {
@@ -933,6 +946,11 @@ impl McpFormatter for CodexCliFormatter {
         } else {
             TomlTable::new()
         };
+
+        // A first apply or legacy journal has no evidence of prior ownership.
+        if let Some(unmanaged) = unmanaged_server_names {
+            existing_servers.retain(|name, _| unmanaged.contains(name));
+        }
 
         for (name, config) in new_servers {
             existing_servers.insert((*name).to_string(), server_to_codex_toml(config));
@@ -952,29 +970,7 @@ impl McpFormatter for CodexCliFormatter {
         existing_content: &str,
         new_servers: &BTreeMap<&str, &McpServerConfig>,
     ) -> Result<String> {
-        let mut doc = parse_codex_doc(existing_content)?;
-        let existing_servers = if let Some(TomlValue::Table(table)) = doc.remove("mcp_servers") {
-            table
-        } else {
-            TomlTable::new()
-        };
-
-        let mut filtered_servers: TomlTable = existing_servers
-            .into_iter()
-            .filter(|(name, _)| new_servers.contains_key(name.as_str()))
-            .collect();
-
-        for (name, config) in new_servers {
-            filtered_servers.insert((*name).to_string(), server_to_codex_toml(config));
-        }
-
-        doc.insert(
-            "mcp_servers".to_string(),
-            TomlValue::Table(filtered_servers),
-        );
-
-        toml::to_string_pretty(&TomlValue::Table(doc))
-            .context("Failed to serialize cleaned Codex config")
+        self.merge_with_unmanaged_servers(existing_content, new_servers, Some(&BTreeSet::new()))
     }
 
     fn preserve_on_overwrite(&self) -> bool {
