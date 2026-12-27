@@ -2654,15 +2654,27 @@ fn adr_702_inspect_hides_approved_plugin_header_reference() {
             serde_json::json!({"Authorization": "Bearer ${ADR_PLUGIN_CANARY}"});
         std::fs::write(path, serde_json::to_vec(&declaration).unwrap()).unwrap();
     });
-    for agent in ["opencode", "human"] {
-        let output = inspect(&project, agent, false);
+    let data = TempDir::new().unwrap();
+    let expanded = "TEST_PLUGIN_HEADER_VALUE_702";
+    for json in [true, false] {
+        let mut command = Command::new(binary());
+        command
+            .current_dir(project.path())
+            .env("AGENTSYNC_DATA_DIR", data.path())
+            .env("ADR_PLUGIN_CANARY", expanded)
+            .args(["inspect", "--agent", "opencode"]);
+        if json {
+            command.arg("--json");
+        }
+        let output = command.output().unwrap();
         assert!(output.status.success());
         for stream in [&output.stdout, &output.stderr] {
             let text = String::from_utf8_lossy(stream);
+            assert!(!text.contains(expanded));
             assert!(!text.contains("ADR_PLUGIN_CANARY"));
             assert!(!text.contains("Authorization"));
         }
-        if agent == "opencode" {
+        if json {
             let report: Value = serde_json::from_slice(&output.stdout).unwrap();
             let plugin = report["mcp"]["servers"]
                 .as_array()
