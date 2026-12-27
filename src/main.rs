@@ -811,19 +811,19 @@ fn handle_clean(
 fn resolve_recovery_config(config_path: &Path) -> Result<(Config, bool)> {
     match resolve_project_config(config_path) {
         Ok(resolved) => Ok((resolved.config, false)),
-        Err(profile_error) => {
-            let config = Config::load(config_path).with_context(|| {
+        Err(resolution_error) => {
+            let config = Config::load_without_agent_definitions(config_path).with_context(|| {
                 format!(
-                    "profile resolution failed ({profile_error}); failed to load base config for recovery"
+                    "configuration resolution failed ({resolution_error}); failed to load base config for recovery"
                 )
             })?;
             tracing::warn!(
-                error = %profile_error,
+                error = %resolution_error,
                 config_path = %config_path.display(),
-                "Profile resolution failed; using base config and ownership ledger for recovery"
+                "Configuration resolution failed; using base config and ownership ledger for recovery"
             );
             println!(
-                "  {} Profile resolution failed; using base config and ownership ledger for recovery: {profile_error}",
+                "  {} Configuration resolution failed; using base config and ownership ledger for recovery: {resolution_error}",
                 "!".yellow()
             );
             Ok((config, true))
@@ -874,7 +874,7 @@ fn handle_revert(
         Some(p) => p,
         None => Config::find_config(&start_dir)?,
     };
-    let (config, profile_resolution_failed) = resolve_recovery_config(&config_path)?;
+    let (config, config_resolution_failed) = resolve_recovery_config(&config_path)?;
     let linker = Linker::new(config, config_path);
     let use_color = human_use_color();
     if dry_run {
@@ -890,7 +890,7 @@ fn handle_revert(
         ..Default::default()
     };
     let mut result = linker.revert(&options)?;
-    let cleanup_gitignore = !profile_resolution_failed
+    let cleanup_gitignore = !config_resolution_failed
         && revert_should_cleanup_gitignore(linker.config(), &options.agents, &result);
     println!();
     print_lines(&render_mcp_phase(dry_run, use_color));
@@ -1571,5 +1571,65 @@ mod tests {
         assert!(!super::revert_should_cleanup_gitignore(
             &config, &None, &result
         ));
+    }
+
+    #[test]
+    fn clean_and_revert_recover_from_unsupported_agent_definition_schema() {
+        for operation in ["clean", "revert"] {
+            let project = tempfile::TempDir::new().unwrap();
+            let agents_dir = project.path().join(".agents");
+            std::fs::create_dir_all(&agents_dir).unwrap();
+            std::fs::write(agents_dir.join("AGENTS.md"), "managed agent instructions\n").unwrap();
+            std::fs::write(
+                agents_dir.join("agentsync.toml"),
+                r#"
+[agents.codex]
+enabled = true
+[agents.codex.targets.instructions]
+source = "AGENTS.md"
+destination = "AGENTS.md"
+type = "symlink"
+"#,
+            )
+            .unwrap();
+
+            super::handle_apply(super::ApplyArgs {
+                path: Some(project.path().to_path_buf()),
+                config: None,
+                clean: false,
+                dry_run: false,
+                verbose: false,
+                agents: None,
+                no_gitignore: true,
+                gitignore_local: false,
+                offline: true,
+                rebase_mcp_journal: false,
+            })
+            .unwrap();
+            let config_path = agents_dir.join("agentsync.toml");
+            let mut config = std::fs::read_to_string(&config_path).unwrap();
+            config.push_str("\n[agent_definitions]\nschema_version = 99\n");
+            std::fs::write(config_path, config).unwrap();
+
+            match operation {
+                "clean" => {
+                    super::handle_clean(Some(project.path().to_path_buf()), None, false, false)
+                        .unwrap()
+                }
+                "revert" => super::handle_revert(
+                    Some(project.path().to_path_buf()),
+                    None,
+                    false,
+                    false,
+                    None,
+                    false,
+                )
+                .unwrap(),
+                _ => unreachable!(),
+            }
+
+            assert!(std::fs::symlink_metadata(project.path().join("AGENTS.md")).is_err());
+            assert!(agents_dir.join("AGENTS.md").is_file());
+        }
     }
 }

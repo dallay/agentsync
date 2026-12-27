@@ -575,7 +575,7 @@ type = "symlink"
     assert!(!cleanup.status.success());
     assert!(
         String::from_utf8_lossy(&cleanup.stdout)
-            .contains("Profile resolution failed; using base config and ownership ledger"),
+            .contains("Configuration resolution failed; using base config and ownership ledger"),
         "{}",
         String::from_utf8_lossy(&cleanup.stdout)
     );

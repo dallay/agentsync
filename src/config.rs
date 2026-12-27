@@ -374,31 +374,27 @@ fn is_false(v: &bool) -> bool {
 impl Config {
     /// Load configuration from a file
     pub fn load(path: &Path) -> Result<Self> {
-        // SECURITY: Limit config file size to prevent DoS via memory exhaustion when parsing untrusted TOML
-        let file = fs::File::open(path)
-            .with_context(|| format!("Failed to open config file: {}", path.display()))?;
-        let metadata = file
-            .metadata()
-            .with_context(|| format!("Failed to stat config file: {}", path.display()))?;
-        if metadata.len() > MAX_CONFIG_FILE_SIZE {
-            anyhow::bail!(
-                "Config file size ({} bytes) exceeds maximum limit of {} bytes: {}",
-                metadata.len(),
-                MAX_CONFIG_FILE_SIZE,
-                path.display()
-            );
-        }
-
-        let content = read_config_bytes(file, MAX_CONFIG_FILE_SIZE)
-            .with_context(|| format!("Failed to read config file: {}", path.display()))?;
-        let content = String::from_utf8(content)
-            .with_context(|| format!("Config file is not valid UTF-8: {}", path.display()))?;
-
-        let config: Config = toml::from_str(&content)
+        let document = read_config_document(path)?;
+        let config: Config = document
+            .try_into()
             .with_context(|| format!("Failed to parse config file: {}", path.display()))?;
         config.validate_agent_definitions()?;
 
         Ok(config)
+    }
+
+    /// Load configuration for operations that do not consume adapter definitions.
+    ///
+    /// This preserves every other config section and does not block cleanup or plugin operations
+    /// when adapter-only data is unsupported or invalid.
+    pub fn load_without_agent_definitions(path: &Path) -> Result<Self> {
+        let mut document = read_config_document(path)?;
+        if let Some(root) = document.as_table_mut() {
+            root.remove("agent_definitions");
+        }
+        document
+            .try_into()
+            .with_context(|| format!("Failed to parse config file: {}", path.display()))
     }
 
     fn validate_agent_definitions(&self) -> Result<()> {
@@ -538,6 +534,31 @@ impl Config {
     pub fn known_ignore_patterns(agent_name: &str) -> &'static [&'static str] {
         agent_ids::known_ignore_patterns(agent_name)
     }
+}
+
+fn read_config_document(path: &Path) -> Result<toml::Value> {
+    // SECURITY: Limit config file size to prevent DoS via memory exhaustion when parsing untrusted TOML
+    let file = fs::File::open(path)
+        .with_context(|| format!("Failed to open config file: {}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("Failed to stat config file: {}", path.display()))?;
+    if metadata.len() > MAX_CONFIG_FILE_SIZE {
+        anyhow::bail!(
+            "Config file size ({} bytes) exceeds maximum limit of {} bytes: {}",
+            metadata.len(),
+            MAX_CONFIG_FILE_SIZE,
+            path.display()
+        );
+    }
+
+    let content = read_config_bytes(file, MAX_CONFIG_FILE_SIZE)
+        .with_context(|| format!("Failed to read config file: {}", path.display()))?;
+    let content = String::from_utf8(content)
+        .with_context(|| format!("Config file is not valid UTF-8: {}", path.display()))?;
+
+    toml::from_str(&content)
+        .with_context(|| format!("Failed to parse config file: {}", path.display()))
 }
 
 fn safe_agent_definition_id(value: &str) -> bool {

@@ -361,3 +361,26 @@ fn apply_dry_run_prints_unknown_schema_without_inventing_support() {
     assert!(stdout.contains("unknown schema"), "{stdout}");
     assert!(stdout.contains("unknown"), "{stdout}");
 }
+
+#[test]
+fn audit_remains_available_with_unsupported_agent_definition_schema() {
+    let project = project();
+    let skill = project.path().join(".agents/skills/demo");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(skill.join("SKILL.md"), "Read the local guide.\n").unwrap();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    let config = std::fs::read_to_string(&config_path)
+        .unwrap()
+        .replace("schema_version = 1", "schema_version = 99");
+    std::fs::write(config_path, config).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_agentsync"))
+        .current_dir(project.path())
+        .args(["audit", "--skill", "demo", "--format", "json"])
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["status"], "complete");
+}
