@@ -384,3 +384,65 @@ fn audit_remains_available_with_unsupported_agent_definition_schema() {
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["status"], "complete");
 }
+
+#[test]
+fn clean_and_revert_recover_with_unsupported_agent_definition_schema() {
+    for operation in ["clean", "revert"] {
+        let project = TempDir::new().unwrap();
+        let agents = project.path().join(".agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(agents.join("AGENTS.md"), "managed agent instructions\n").unwrap();
+        std::fs::write(
+            agents.join("agentsync.toml"),
+            r#"
+[agents.codex]
+enabled = true
+[agents.codex.targets.instructions]
+source = "AGENTS.md"
+destination = "AGENTS.md"
+type = "symlink"
+"#,
+        )
+        .unwrap();
+
+        let apply = Command::new(env!("CARGO_BIN_EXE_agentsync"))
+            .current_dir(project.path())
+            .args([
+                "--log-level",
+                "off",
+                "apply",
+                "--offline",
+                "--no-gitignore",
+                "--project-root",
+            ])
+            .arg(project.path())
+            .output()
+            .unwrap();
+        assert!(apply.status.success(), "{apply:?}");
+        let destination = project.path().join("AGENTS.md");
+        assert!(
+            std::fs::symlink_metadata(&destination)
+                .unwrap()
+                .is_symlink()
+        );
+
+        let config_path = agents.join("agentsync.toml");
+        let mut config = std::fs::read_to_string(&config_path).unwrap();
+        config.push_str("\n[agent_definitions]\nschema_version = 99\n");
+        std::fs::write(config_path, config).unwrap();
+
+        let cleanup = Command::new(env!("CARGO_BIN_EXE_agentsync"))
+            .current_dir(project.path())
+            .args(["--log-level", "off", operation, "--project-root"])
+            .arg(project.path())
+            .output()
+            .unwrap();
+
+        assert!(cleanup.status.success(), "{operation}: {cleanup:?}");
+        assert!(std::fs::symlink_metadata(destination).is_err());
+        assert_eq!(
+            std::fs::read_to_string(agents.join("AGENTS.md")).unwrap(),
+            "managed agent instructions\n"
+        );
+    }
+}
