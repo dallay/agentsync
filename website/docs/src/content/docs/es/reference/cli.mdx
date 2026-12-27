@@ -475,6 +475,10 @@ guidance = "Team writing guide"
 instructions = "AGENTS.md"
 ```
 
+El esquema 2 requiere una versión de AgentSync que lo admita explícitamente. Las versiones anteriores
+pueden ignorar campos nuevos y devolver éxito sin aplicar esas reglas. Fija en CI una CLI compatible
+con el esquema 2 y no reviertas solo el binario mientras mantengas packs de esquema 2.
+
 Cada pack se evalúa por separado en orden de nombre. Una denegación prevalece aunque otro
 pack permita la misma entrada. Un perfil puede cambiar la configuración pero no eximirla de
 una regla. Para una excepción, modifica el pack de origen en un commit revisado y documenta
