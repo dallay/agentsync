@@ -431,6 +431,42 @@ enabled = true
 }
 
 #[test]
+fn policy_uses_agent_origin_when_target_origin_is_missing() {
+    let dir = fixture();
+    fs::write(
+        dir.path().join("agentsync.toml"),
+        r#"
+[profiles]
+active = ["dev"]
+[agents.codex]
+enabled = true
+[mcp]
+enabled = true
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join(".agents/profiles/dev.toml"),
+        "schema_version=1\n[agents.codex]\nenabled=true",
+    )
+    .unwrap();
+    policy(
+        &dir,
+        "team",
+        "schema_version=2\n[expected_destinations.codex]\ninstructions='AGENTS.md'",
+    );
+
+    let out = run(&dir, &["check", "--json"]);
+
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let report = json(&out);
+    let diagnostics = report["reports"][0]["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 1, "{report}");
+    assert_eq!(diagnostics[0]["rule_id"], "expected-destinations");
+    assert_eq!(diagnostics[0]["source_path"], ".agents/profiles/dev.toml");
+}
+
+#[test]
 fn policy_rejects_windows_equivalent_parent_components() {
     let dir = fixture();
     policy(
@@ -506,11 +542,10 @@ fn policy_cli_does_not_connect_to_declared_mcp_urls_or_change_project_files() {
 
 #[test]
 fn policy_checks_marketplace_hosts_without_selected_plugins() {
-    for schema_version in [1, 2] {
-        let dir = fixture();
-        fs::write(
-            dir.path().join("agentsync.toml"),
-            r#"
+    let dir = fixture();
+    fs::write(
+        dir.path().join("agentsync.toml"),
+        r#"
 [profiles]
 active = ["dev"]
 [agents.codex]
@@ -522,26 +557,43 @@ enabled = false
 [plugins.marketplaces.untrusted]
 source = "https://untrusted.invalid/marketplace.git"
 "#,
-        )
-        .unwrap();
-        policy(
-            &dir,
-            "team",
-            &format!("schema_version={schema_version}\nallowed_source_hosts=['example.invalid']"),
-        );
+    )
+    .unwrap();
+    policy(
+        &dir,
+        "team",
+        "schema_version=2\nallowed_source_hosts=['example.invalid']",
+    );
 
-        let out = run(&dir, &["check", "--json"]);
+    let out = run(&dir, &["check", "--json"]);
 
-        assert_eq!(
-            out.status.code(),
-            Some(1),
-            "schema {schema_version}: {out:?}"
-        );
-        let report = json(&out);
-        let diagnostics = report["reports"][0]["diagnostics"].as_array().unwrap();
-        assert_eq!(diagnostics.len(), 1, "schema {schema_version}: {report}");
-        assert_eq!(diagnostics[0]["rule_id"], "allowed-source-hosts");
-        assert_eq!(diagnostics[0]["source_path"], "agentsync.toml");
-        assert_eq!(diagnostics[0]["target"], "plugins.marketplaces.untrusted");
-    }
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let report = json(&out);
+    let diagnostics = report["reports"][0]["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 1, "{report}");
+    assert_eq!(diagnostics[0]["rule_id"], "allowed-source-hosts");
+    assert_eq!(diagnostics[0]["source_path"], "agentsync.toml");
+    assert_eq!(diagnostics[0]["target"], "plugins.marketplaces.untrusted");
+}
+
+#[test]
+fn policy_rejects_source_host_allowlists_in_schema_one() {
+    let dir = fixture();
+    policy(
+        &dir,
+        "team",
+        "schema_version=1\nallowed_source_hosts=['example.invalid']",
+    );
+
+    let out = run(&dir, &["check", "--json"]);
+
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let report = json(&out);
+    let diagnostics = report["reports"][0]["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 1, "{report}");
+    assert_eq!(diagnostics[0]["rule_id"], "policy-parse");
+    assert_eq!(
+        diagnostics[0]["message"],
+        "allowed_source_hosts requires policy schema version 2"
+    );
 }

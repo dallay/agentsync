@@ -538,9 +538,9 @@ guidance = "Team writing guide"
 instructions = "AGENTS.md"
 ```
 
-Schema 2 requires an AgentSync release that explicitly supports policy schema 2. Older validators can
-ignore schema-2-only fields and return success without enforcing them. Pin a schema-2-capable CLI in
-CI, and do not roll back only the binary while retaining schema-2 packs.
+`allowed_source_hosts` requires schema 2; current validators reject it in schema 1. Older AgentSync
+releases do not support schema 2 and cannot enforce this rule. Pin a schema-2-capable CLI in CI, and
+roll back the binary and policy packs together.
 
 Each pack is evaluated independently in filename order. A denial in any pack wins.
 A profile can change configuration but cannot waive a policy. To make an exception,

@@ -203,6 +203,10 @@ pub fn load_policy(dir: &Path, name: &str) -> Result<PolicyPack> {
         matches!(pack.schema_version, POLICY_SCHEMA_VERSION | STRICT_SCHEMA),
         "Unsupported policy schema version"
     );
+    ensure!(
+        pack.allowed_source_hosts.is_empty() || pack.schema_version == STRICT_SCHEMA,
+        "allowed_source_hosts requires policy schema version 2"
+    );
     for path in pack.required_instructions.iter().chain(
         pack.expected_destinations
             .values()
@@ -374,6 +378,14 @@ impl Evaluation<'_> {
             .unwrap_or_else(|| self.source.to_string())
     }
 
+    fn origin_with_fallback(&self, key: &str, fallback: &str) -> String {
+        self.origins
+            .get(key)
+            .or_else(|| self.origins.get(fallback))
+            .map(|p| format!(".agents/profiles/{p}.toml"))
+            .unwrap_or_else(|| self.source.to_string())
+    }
+
     fn check_destinations(&self, pack: &PolicyPack, findings: &mut Vec<Diagnostic>) {
         for (agent, targets) in &pack.expected_destinations {
             let enabled = self
@@ -383,14 +395,15 @@ impl Evaluation<'_> {
                 .filter(|config| config.enabled);
             for (name, expected) in targets {
                 let key = format!("agents.{agent}.targets.{name}");
+                let agent_key = format!("agents.{agent}");
                 let target = enabled.and_then(|config| config.targets.get(name));
                 if !target.is_some_and(|t| {
                     normalize_destination(&t.destination).as_deref() == Some(expected.as_str())
                 }) {
                     let source = if enabled.is_none() {
-                        self.origin(&format!("agents.{agent}"))
+                        self.origin(&agent_key)
                     } else {
-                        self.origin(&key)
+                        self.origin_with_fallback(&key, &agent_key)
                     };
                     findings.push(finding(
                         "expected-destinations",
@@ -416,6 +429,18 @@ impl Evaluation<'_> {
                     &path,
                     name,
                     "Policy disabled. Review this pack before proceeding.",
+                )],
+            );
+        }
+        if !pack.allowed_source_hosts.is_empty() && pack.schema_version != STRICT_SCHEMA {
+            return PolicyReport::from_diagnostics(
+                name.into(),
+                vec![finding(
+                    "policy-parse",
+                    Severity::Error,
+                    &path,
+                    "allowed_source_hosts",
+                    "allowed_source_hosts requires policy schema version 2",
                 )],
             );
         }
@@ -512,7 +537,7 @@ impl Evaluation<'_> {
                         findings.push(finding(
                             "required-targets",
                             Severity::Error,
-                            &self.origin(&target_key),
+                            &self.origin_with_fallback(&target_key, &key),
                             &target_key,
                             format!("Agent '{id}' lacks target '{target}'"),
                         ));
@@ -628,7 +653,7 @@ fn check_host(
     key: &str,
     findings: &mut Vec<Diagnostic>,
 ) {
-    if pack.allowed_source_hosts.is_empty() {
+    if pack.schema_version != STRICT_SCHEMA || pack.allowed_source_hosts.is_empty() {
         return;
     }
     let allowed = url::Url::parse(value).ok().is_some_and(|url| {
