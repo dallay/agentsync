@@ -1355,6 +1355,10 @@ type = "symlink"
 }
 
 fn inspect_plugin_project() -> TempDir {
+    inspect_plugin_project_with(|_| {})
+}
+
+fn inspect_plugin_project_with(configure: impl FnOnce(&std::path::Path)) -> TempDir {
     let project = project();
     let fixture =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/plugin-marketplace");
@@ -1378,6 +1382,7 @@ plugin = "engineering"
 "#,
     );
     std::fs::write(config_path, config).unwrap();
+    configure(project.path());
     let add = Command::new(binary())
         .args(["plugin", "--project-root"])
         .arg(project.path())
@@ -2637,4 +2642,133 @@ disabled = true
         unconfigured_diagnostics, configured_diagnostics,
         "Junie diagnostics must have the same sorted order before and after its agent block is added"
     );
+}
+
+#[test]
+fn adr_702_inspect_hides_approved_plugin_header_reference() {
+    let project = inspect_plugin_project_with(|root| {
+        let path = root.join("marketplace/plugins/engineering/.mcp.json");
+        let mut declaration: Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        declaration["mcpServers"]["safe-fixture"]["headers"] =
+            serde_json::json!({"Authorization": "Bearer ${ADR_PLUGIN_CANARY}"});
+        std::fs::write(path, serde_json::to_vec(&declaration).unwrap()).unwrap();
+    });
+    for agent in ["opencode", "human"] {
+        let output = inspect(&project, agent, false);
+        assert!(output.status.success());
+        for stream in [&output.stdout, &output.stderr] {
+            let text = String::from_utf8_lossy(stream);
+            assert!(!text.contains("ADR_PLUGIN_CANARY"));
+            assert!(!text.contains("Authorization"));
+        }
+        if agent == "opencode" {
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            let plugin = report["mcp"]["servers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|server| server["name"] == "plugin/internal/engineering/safe-fixture")
+                .unwrap();
+            assert_eq!(plugin["included"], true);
+            assert_eq!(plugin["headers"].as_object().unwrap().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn adr_702_cli_preserves_references_without_expanding_environment_values() {
+    let project = project();
+    let data = TempDir::new().unwrap();
+    let root = project.path();
+    let config = root.join(".agents/agentsync.toml");
+    let mut source = std::fs::read_to_string(&config).unwrap();
+    source.push_str(
+        r#"
+[mcp_servers.refs]
+command = "echo"
+[mcp_servers.refs.env]
+API_TOKEN = "${ADR_REF_CANARY}"
+LEGACY_TOKEN = "$ADR_LEGACY_CANARY"
+ESCAPED_TOKEN = "$$${ADR_ESCAPED_CANARY}"
+INVALID_TOKEN = "${ADR-INVALID-CANARY}"
+"#,
+    );
+    std::fs::write(&config, &source).unwrap();
+    let run = |args: &[&str], value: &str| {
+        let output = Command::new(binary())
+            .current_dir(root)
+            .env("AGENTSYNC_NO_UPDATE_CHECK", "1")
+            .env("AGENTSYNC_DATA_DIR", data.path())
+            .env("ADR_REF_CANARY", value)
+            .env("ADR_LEGACY_CANARY", value)
+            .env("ADR_ESCAPED_CANARY", value)
+            .args(args)
+            .args(["--log-level", "trace", "--log-format", "json"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?} failed");
+        for stream in [&output.stdout, &output.stderr] {
+            let text = String::from_utf8_lossy(stream);
+            for marker in [
+                value,
+                "ADR_REF_CANARY",
+                "ADR_LEGACY_CANARY",
+                "ADR_ESCAPED_CANARY",
+                "ADR-INVALID-CANARY",
+                "CANARY_ENV_SECRET",
+            ] {
+                assert!(!text.contains(marker), "{args:?} exposed a canary");
+            }
+        }
+        output.stdout
+    };
+    let first = "TEST_SECRET_CANARY_12345";
+    let second = "TEST_SECRET_CANARY_67890";
+    let native = root.join(".codex/config.toml");
+    let report = run(&["inspect", "--agent", "codex", "--json"], first);
+    let parsed: Value = serde_json::from_slice(&report).unwrap();
+    let refs = parsed["mcp"]["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|server| server["name"] == "refs")
+        .unwrap();
+    let values = refs["environment"].as_object().unwrap();
+    assert_eq!(
+        values
+            .values()
+            .filter(|v| **v == "environment-reference")
+            .count(),
+        2
+    );
+    assert_eq!(
+        values
+            .values()
+            .filter(|v| **v == "redacted-literal")
+            .count(),
+        2
+    );
+    run(
+        &["apply", "--agents", "codex", "--offline", "--dry-run"],
+        first,
+    );
+    assert!(!native.exists());
+    let lock = agentsync::lock::EnvLock::lockfile_path(root);
+    run(&["lock", "generate"], first);
+    let before = std::fs::read_to_string(&lock).unwrap();
+    assert!(!before.contains(first));
+    assert!(!before.contains("CANARY_ENV_SECRET"));
+    run(&["lock", "generate"], second);
+    assert_eq!(before, std::fs::read_to_string(lock).unwrap());
+    run(&["apply", "--agents", "codex", "--offline"], first);
+    let generated = std::fs::read_to_string(native).unwrap();
+    assert!(!generated.contains(first));
+    let doc = generated.parse::<toml::Table>().unwrap();
+    let env = &doc["mcp_servers"]["refs"]["env"];
+    assert_eq!(env["API_TOKEN"].as_str(), Some("${ADR_REF_CANARY}"));
+    assert_eq!(env["LEGACY_TOKEN"].as_str(), Some("$ADR_LEGACY_CANARY"));
+    assert_eq!(env["ESCAPED_TOKEN"].as_str(), Some("${ADR_ESCAPED_CANARY}"));
+    assert_eq!(env["INVALID_TOKEN"].as_str(), Some("${ADR-INVALID-CANARY}"));
+    assert_eq!(std::fs::read_to_string(config).unwrap(), source);
 }
