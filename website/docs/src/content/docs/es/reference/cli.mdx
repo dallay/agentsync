@@ -447,6 +447,32 @@ agentsync plugin remove <MARKETPLACE/PLUGIN> [--json]
 
 Las declaraciones MCP de plugins se generan durante el flujo normal de `agentsync apply`. Se identifican con el espacio de nombres `plugin/<marketplace>/<plugin>/<server>` y AgentSync nunca inicia esos servidores.
 
+### `lock`
+
+```sh
+agentsync lock generate
+agentsync lock verify --offline --fail-on-drift
+```
+
+Ejecuta el comando desde la raíz del proyecto o pasa `--project-root RUTA` antes o después del
+subcomando. Ambas operaciones funcionan sin red y omiten la búsqueda de actualizaciones.
+La generación sustituye `.agents/agentsync.lock.json` de forma atómica. Revisa las diferencias
+antes de guardarlas en Git. La verificación solo lee. Si hay diferencias, `--fail-on-drift`
+devuelve el código 1. Sin esa opción, el comando informa de los cambios y termina con éxito.
+Las entradas inválidas provocan un error.
+
+El esquema 2 registra la configuración seleccionada, los perfiles, la configuración MCP efectiva,
+las capacidades de los adaptadores disponibles, los archivos de skills locales y las revisiones
+de plugins seleccionados. Las rutas usan barras `/`. Si tienes el esquema 1, conserva el archivo
+anterior en Git y ejecuta `lock generate` tras actualizar. La verificación rechaza otras versiones.
+
+Las revisiones de plugins siguen en `plugins.lock.toml`. Restaura por separado las copias locales
+que falten antes de verificar. El comando no instala dependencias, ejecuta `apply` ni requiere
+enlaces generados. Para las skills instaladas se omiten fechas y rutas locales de instalación.
+Se verifica el contenido local sin garantizar que esté en Git. Una skill registrada ausente o
+una URL remota sin revisión fija impiden generar el archivo. Evita guardar credenciales en las
+skills porque las huellas de contenido no garantizan la confidencialidad.
+
 ### `audit`
 
 Ejecuta una auditoría estática local y de solo lectura de las skills de AgentSync, los servidores

@@ -9,14 +9,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::config::Config;
 use crate::profile::profiles_dir_for_project;
 
 /// Schema version for the environment lockfile.
-pub const ENV_LOCK_SCHEMA_VERSION: u32 = 1;
+pub const ENV_LOCK_SCHEMA_VERSION: u32 = 2;
 
 /// Default lockfile name.
 pub const ENV_LOCK_FILE: &str = "agentsync.lock.json";
@@ -39,6 +39,8 @@ pub enum LockCategory {
     Plugin,
     Mcp,
     Profile,
+    Adapter,
+    SkillOrigin,
     Other,
 }
 
@@ -81,24 +83,50 @@ impl EnvLock {
     /// Load a lockfile from disk.
     pub fn load(project_root: &Path) -> Result<Self> {
         let path = Self::lockfile_path(project_root);
+        anyhow::ensure!(
+            !has_symlink_component(&path, project_root)?,
+            "Refusing symlink in environment lock path"
+        );
         // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- path is fixed lockfile location within project
         let content = fs::read_to_string(&path)
             .with_context(|| format!("Failed to read lockfile: {}", path.display()))?;
         let lock: EnvLock = serde_json::from_str(&content)
             .with_context(|| format!("Failed to parse lockfile: {}", path.display()))?;
+        anyhow::ensure!(
+            lock.schema_version == ENV_LOCK_SCHEMA_VERSION,
+            "Unsupported environment lock schema {}. Regenerate with lock generate",
+            lock.schema_version
+        );
+        let mut paths = std::collections::BTreeSet::new();
+        for entry in lock.entries.values().flatten() {
+            anyhow::ensure!(paths.insert(&entry.path), "Duplicate environment lock path");
+        }
+        anyhow::ensure!(
+            paths.len() == lock.total,
+            "Incorrect environment lock entry count"
+        );
         Ok(lock)
     }
 
     /// Save a lockfile to disk.
     pub fn save(&self, project_root: &Path) -> Result<()> {
         let path = Self::lockfile_path(project_root);
+        anyhow::ensure!(
+            !has_symlink_component(&path, project_root)?,
+            "Refusing symlink in environment lock path"
+        );
         let dir = path.parent().ok_or_else(|| {
             anyhow::anyhow!("Lockfile path has no parent directory: {}", path.display())
         })?;
         fs::create_dir_all(dir)
             .with_context(|| format!("Failed to create directory: {}", dir.display()))?;
         let content = serde_json::to_string_pretty(self).context("Failed to serialize lockfile")?;
-        fs::write(&path, content)
+        let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+        staged.write_all(content.as_bytes())?;
+        staged.as_file().sync_all()?;
+        staged
+            .persist(&path)
+            .map(|_| ())
             .with_context(|| format!("Failed to write lockfile: {}", path.display()))?;
         Ok(())
     }
@@ -117,22 +145,133 @@ pub struct VerifyResult {
     pub removed: Vec<String>,
 }
 
+fn fingerprint(value: &impl Serialize) -> Result<String> {
+    let digest = Sha256::digest(serde_json::to_vec(value)?);
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+// Installation times and absolute staging paths vary between otherwise identical clones.
+// Trust the checked-in skill bytes, and never publish a raw source path or URL.
+fn add_skill_origins(lock: &mut EnvLock, root: &Path) -> Result<()> {
+    let registry_path = root.join(".agents/skills/registry.json");
+    if has_symlink_component(&registry_path, root)? || !registry_path.try_exists()? {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        registry_path.is_file(),
+        "Expected a regular installed skill registry"
+    );
+    let registry = crate::skills::registry::read_registry(&registry_path)?;
+    anyhow::ensure!(
+        registry.schema_version == 1,
+        "Unsupported installed skill registry schema"
+    );
+    let manifests: std::collections::BTreeSet<_> = lock
+        .entries
+        .get(&LockCategory::Skill)
+        .into_iter()
+        .flatten()
+        .filter_map(|file| file.path.strip_suffix("/SKILL.md").map(str::to_owned))
+        .collect();
+    for (id, entry) in registry.skills.unwrap_or_default() {
+        anyhow::ensure!(
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+            "Invalid installed skill ID"
+        );
+        anyhow::ensure!(
+            manifests.contains(&format!(".agents/skills/{id}")),
+            "Environment is not reproducible: missing registered skill {id}"
+        );
+        let mut owners = entry.plugin_owners.unwrap_or_default();
+        owners.sort_by(|a, b| {
+            (&a.marketplace, &a.plugin, &a.revision).cmp(&(&b.marketplace, &b.plugin, &b.revision))
+        });
+        let kind = if !owners.is_empty() || entry.plugin_revision.is_some() {
+            "plugin"
+        } else if entry
+            .source
+            .as_deref()
+            .is_some_and(|s| s.contains("://") && !s.starts_with("file://"))
+        {
+            anyhow::bail!("Environment is not reproducible: unpinned remote skill {id}");
+        } else {
+            "local"
+        };
+        let identity = (
+            entry.provider,
+            entry.version,
+            entry.marketplace,
+            entry.plugin,
+            entry.plugin_revision,
+            entry.content_sha256,
+            entry.manifest_hash,
+            owners,
+        );
+        lock.add_entry(
+            LockCategory::SkillOrigin,
+            format!("skill-origins/{kind}/{id}"),
+            fingerprint(&identity)?,
+        );
+    }
+    Ok(())
+}
+
+fn add_plugin_pins(
+    lock: &mut EnvLock,
+    project_root: &Path,
+    config_path: PathBuf,
+    config: &Config,
+) -> Result<()> {
+    if !config.plugins.enabled || config.plugins.selections.is_empty() {
+        return Ok(());
+    }
+    let manager = crate::plugins::PluginManager::new(
+        project_root.to_path_buf(),
+        config_path,
+        config.plugins.clone(),
+    );
+    anyhow::ensure!(
+        !has_symlink_component(&manager.lock_path()?, project_root)?,
+        "Refusing symlink in plugin lock path"
+    );
+    let (_, pins) = manager.inspect_with_lock_read_only()
+            .map_err(|_| anyhow::anyhow!("Environment is not reproducible: check selected plugin pins and local snapshots with plugin status"))?;
+    for selection in &config.plugins.selections {
+        let key = selection.key();
+        let pin = pins
+            .plugins
+            .get(&key)
+            .context("Missing selected plugin pin")?;
+
+        lock.add_entry(
+            LockCategory::Plugin,
+            format!("plugins/{key}"),
+            fingerprint(pin)?,
+        );
+    }
+    Ok(())
+}
+
 /// Generate a lockfile from the current project state.
 pub fn generate_lock(project_root: &Path, config: &Config) -> Result<EnvLock> {
     let mut lock = EnvLock::default();
 
     // Hash the main config file
-    let config_path = project_root.join(".agents").join("agentsync.toml");
-    if config_path.exists()
-        && !has_symlink_component(&config_path, project_root)?
-        && let Some(hash) = hash_secret_safe_toml_file(&config_path)?
-    {
+    let nested = project_root.join(".agents/agentsync.toml");
+    let config_path = if nested.try_exists()? {
+        nested
+    } else {
+        project_root.join("agentsync.toml")
+    };
+    if config_path.try_exists()? && !has_symlink_component(&config_path, project_root)? {
+        let hash = hash_secret_safe_toml_file(&config_path)?
+            .context("Cannot fingerprint configuration")?;
         lock.add_entry(
             LockCategory::Config,
-            config_path
-                .strip_prefix(project_root)
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|_| ".agents/agentsync.toml".to_string()),
+            portable_path(project_root, &config_path)?,
             hash,
         );
     }
@@ -142,6 +281,23 @@ pub fn generate_lock(project_root: &Path, config: &Config) -> Result<EnvLock> {
     if skills_dir.exists() {
         hash_directory_recursively(&mut lock, &skills_dir, project_root, LockCategory::Skill)?;
     }
+
+    add_skill_origins(&mut lock, project_root)?;
+    for (id, agent) in &config.agents {
+        if agent.enabled
+            && let Some(adapter) = crate::adapters::get_adapter(id)
+        {
+            // Version the portable capability contract independently of the CLI release.
+            let capabilities = adapter.supported_capabilities();
+            lock.add_entry(
+                LockCategory::Adapter,
+                format!("adapters/v1/{id}"),
+                fingerprint(&capabilities)?,
+            );
+        }
+    }
+
+    add_plugin_pins(&mut lock, project_root, config_path, config)?;
 
     // Hash plugins
     let plugins_dir = project_root.join(".agents").join("plugins");
@@ -278,6 +434,20 @@ fn hash_file(path: &Path) -> Result<Option<String>> {
     Ok(Some(hash))
 }
 
+fn portable_path(root: &Path, path: &Path) -> Result<String> {
+    let relative = path.strip_prefix(root)?;
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        let name = component
+            .as_os_str()
+            .to_str()
+            .context("Lock paths must be UTF-8")?;
+        anyhow::ensure!(!name.contains('\\'), "Non-portable lock path");
+        parts.push(name);
+    }
+    Ok(parts.join("/"))
+}
+
 /// Recursively hash all files in a directory.
 fn hash_directory_recursively(
     lock: &mut EnvLock,
@@ -307,6 +477,12 @@ fn hash_directory_recursively(
         } else if metadata.is_dir() {
             hash_directory_recursively(lock, &path, project_root, category)?;
         } else if metadata.is_file() {
+            if category == LockCategory::Skill
+                && path == project_root.join(".agents/skills/registry.json")
+            {
+                // Canonicalized separately by add_skill_origins.
+                continue;
+            }
             let hash = if category == LockCategory::Profile
                 && path.extension().and_then(|extension| extension.to_str()) == Some("toml")
             {
@@ -315,10 +491,7 @@ fn hash_directory_recursively(
                 hash_file(&path)?
             };
             if let Some(hash) = hash {
-                let relative = path
-                    .strip_prefix(project_root)
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_else(|_| path.to_string_lossy().to_string());
+                let relative = portable_path(project_root, &path)?;
                 lock.add_entry(category, relative, hash);
             }
         }

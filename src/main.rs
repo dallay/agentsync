@@ -52,7 +52,7 @@ fn should_spawn_update_check(command: &Commands) -> bool {
     if matches!(command, Commands::Profile { .. }) {
         return false;
     }
-    !matches!(command, Commands::Inspect { .. })
+    !matches!(command, Commands::Inspect { .. } | Commands::Lock { .. })
 }
 
 fn current_project_root<F>(path: Option<PathBuf>, current_dir: F) -> Result<PathBuf>
@@ -180,7 +180,7 @@ enum Commands {
         #[command(flatten)]
         args: LockArgs,
         /// Project root (defaults to CWD)
-        #[arg(short, long)]
+        #[arg(short, long, global = true)]
         project_root: Option<PathBuf>,
     },
     /// Validate configuration against policy packs
@@ -1296,7 +1296,7 @@ mod tests {
     #[test]
     fn update_check_decision_matches_command_contract() {
         // Only offline or read-only commands must avoid the background update check.
-        let cases: [(&[&str], bool); 52] = [
+        let cases: [(&[&str], bool); 54] = [
             (&["agentsync", "apply"], true),
             (&["agentsync", "apply", "--offline"], false),
             (&["agentsync", "apply", "--dry-run"], true),
@@ -1309,6 +1309,8 @@ mod tests {
             (&["agentsync", "status"], true),
             (&["agentsync", "doctor"], true),
             (&["agentsync", "inspect", "--agent", "claude"], false),
+            (&["agentsync", "lock", "generate"], false),
+            (&["agentsync", "lock", "verify"], false),
             (&["agentsync", "init"], true),
             (&["agentsync", "init", "--force"], true),
             (&["agentsync", "skill", "list"], false),
