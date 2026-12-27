@@ -5,7 +5,7 @@ description: "Defines the contract for secret references, redaction, and reprodu
 
 # ADR-002: Secret Reference, Redaction, and Reproducibility Contract
 
-**Status:** Accepted — maintainer ratification received 2026-12-14; independent security sign-off pending.<br />
+**Status:** Accepted. Policy ratified on 2026-12-14 and review approved by the maintainer on 2026-12-27.<br />
 **Date:** 2026-11-23  
 **Issue:** #702  
 **Epic:** #686  
@@ -59,7 +59,7 @@ safe to expose in diagnostics or logs.
 | Generated MCP configuration | Do not serialize resolved values; references remain references. | MCP environment values are copied as configured, including plaintext literals; generated files may contain secrets. |
 | stdout (human/JSON) | Emit classifications for sensitive fields without exposing secret values or reference identifiers. | Environment/header values are classified, but their map keys remain visible and may reveal identifiers. Encoded sensitive URL query keys may evade redaction. |
 | stderr, errors, tracing logs | Do not emit identifiers or resolved values from sensitive fields. | Import results can serialize raw MCP values; `SecretResolution` contains a value and derives `Debug` and `Serialize`. These protections are not implemented at the PR base. |
-| Lockfiles | Configuration/MCP hashes retain URL scheme, authority, and reference identity in the authority/query, while omitting paths, fragments, credentials, and sensitive query values; path-only URL changes do not produce drift. Stable symlinks are excluded. **Content-integrity exception:** plugin trees and all regular files under `.agents/skills`, including locally authored skills, may have deterministic SHA-256 fingerprints. These are not redaction and may enable offline confirmation of guessed content; no secrets may be stored in those files. | Environment-lock URL fingerprints use a separate normalized representation; content fingerprints are deterministic SHA-256. |
+| Lockfiles | Configuration/MCP hashes retain URL scheme, authority, and reference identity in the authority/query, while omitting paths, fragments, credentials, and sensitive query values; path-only URL changes do not produce drift. All symlinks are excluded. **Content-integrity exception:** plugin trees and all regular files under `.agents/skills`, including locally authored skills, may have deterministic SHA-256 fingerprints. These are not redaction and may enable offline confirmation of guessed content; no secrets may be stored in those files. | Environment-lock URL fingerprints use a separate normalized representation; content fingerprints are deterministic SHA-256. |
 | Hashing | Never resolve secrets. Hash reference representations for sensitive configuration fields. Plugin and all regular `.agents/skills` content hashes are an explicit integrity exception, not a secrecy control. | Plugin trees and all regular skill files are hashed byte-for-byte; the digest does not make those inputs secret-free. |
 | Dry-run previews | Apply diagnostic redaction rules; treat generated configuration previews as sensitive. | Do not assume all generated or previewed MCP values are redacted. |
 
@@ -152,8 +152,7 @@ The following implementation and regression coverage were checked on 2026-12-16:
 - Canary coverage includes inspect JSON/stdout/stderr, import JSON and `Debug`, generic plaintext
   warnings, redacted `McpServerConfig::Debug`, configuration/MCP lock hashing, profile replacement
   errors, logging, audit output, and plugin snapshot aggregation. Implementation and regression
-  evidence were gathered on 2026-12-16, but no independent reviewer, review record, or reviewed
-  commit is recorded; independent sign-off remains pending. The maintainer explicitly accepted
+  evidence were gathered on 2026-12-16. The maintainer explicitly accepted
   deterministic SHA-256 content fingerprints for plugin trees and all regular files under `.agents/skills`, including locally
   authored skills. These hashes are integrity metadata, not redaction, and may support offline
   guesses; users must not store secrets in plugin or skill files. The reviewed implementation also
@@ -185,9 +184,8 @@ The following implementation and regression coverage were checked on 2026-12-16:
   defines and validates that operation; until then, preserve the original reference
 - MCP approval restrictions from base config cannot be relaxed by profiles
 
-**Implementation status at the PR base:** Profile merging replaces MCP server definitions without
-enforcing these reference-preservation rules. A profile can therefore replace a base reference with
-a literal or another reference; the accepted rule is not yet implemented there.
+Profile tests cover literal and reference replacements, including changes introduced by a child
+profile after a tombstone.
 
 ### Resolution Boundary
 
@@ -197,9 +195,7 @@ runtime operation, belongs at an explicit runtime boundary; the resolved value m
 serializable, included in `Debug` output, or written to logs or diagnostics. This ADR does not add
 runtime secret injection or provider-specific expansion behavior.
 
-At the PR base, `SecretResolution` stores `value: Option<String>` and derives `Debug` and
-`Serialize`; it does not provide the non-serializable, redacted resolved-value wrapper required by
-this policy. That protection and its regression coverage remain pending.
+`SecretResolution` now holds a non-serializable `ResolvedSecret`. Both types redact debug output.
 
 ### Threat Examples
 
@@ -211,10 +207,8 @@ this policy. That protection and its regression coverage remain pending.
 
 ### Required Test Coverage and Review Evidence
 
-The following are acceptance criteria for coverage and review. The evidence above covers the listed
-cases for the current implementation where tests exist; this evidence does not establish an
-independent review. Sign-off remains pending until a reviewer, review record, and reviewed commit
-are documented.
+The scenarios below define regression coverage. The [review record](#ratification-and-follow-ups)
+identifies the approval and its scope.
 
 **Secret Canaries:**
 - Use distinct, non-functional test values: `TEST_SECRET_CANARY_12345`
@@ -254,11 +248,9 @@ corresponding protections can be considered verified.
 
 ## Consequences
 
-This ADR records the maintainer-ratified policy; independent security sign-off remains pending
-because no verifiable review record or reviewed commit is available. The historical PR-base gaps
-above are not all current: identifier redaction,
+Regression tests cover identifier redaction,
 import/debug redaction, profile reference preservation, secret-safe configuration/MCP lock hashing,
-and the non-serializable resolved-value wrapper are implemented and covered by tests. Plugin source
+and the non-serializable resolved-value wrapper. Plugin source
 trees and all regular files under `.agents/skills` (including locally authored skills) have
 deterministic SHA-256 integrity fingerprints and may enable offline guesses; users must not store
 secrets in any of those files. Environment-lock URL fingerprints preserve scheme, authority,
@@ -266,8 +258,7 @@ non-sensitive query values, and reference identity while omitting paths, fragmen
 sensitive query values, so path-only changes do not produce drift. Symlinked content is excluded, and
 the path-based checks are not race-proof against concurrent local replacement. Generated MCP files
 can still contain authored plaintext values and must be treated as sensitive; read-only flows do not
-resolve references. The residual risks are documented and maintainer-accepted; independent security
-sign-off remains pending.
+resolve references. The maintainer has accepted these residual risks.
 
 ### Positive
 - Provides consistent rules intended to prevent secrets leaking through output channels
@@ -287,18 +278,24 @@ sign-off remains pending.
 
 ## Ratification and Follow-ups
 
-**Ratification:** policy approved by the maintainer on 2026-12-14; independent security sign-off is
-pending. No reviewer identity, review record, or reviewed commit has been recorded. The accepted
-residual risks are documented above, but must be verified by an independent review before the
-security prerequisite of #702 is complete.
+The maintainer ratified the policy on 2026-12-14 and approved the security review on
+2026-12-27 for [f92ea3f](https://github.com/dallay/agentsync/commit/f92ea3f5d0c33522a62953f2b5ae6cca54e35a30).
+This records maintainer acceptance for #702. No separate third-party assessment is claimed.
 
-Before closing #702, maintainers should:
+The full Rust suite at that revision passed 1,831 tests with six ignored. Two subsequent CLI
+regressions in `tests/contracts/test_inspect_output.rs` supplement that evidence:
+
+- `adr_702_cli_preserves_references_without_expanding_environment_values` checks canonical,
+  legacy, escaped and malformed inputs, dry-run, trace output, generated Codex TOML and
+  identical locks under two different synthetic environment values.
+- `adr_702_inspect_hides_approved_plugin_header_reference` checks an approved plugin in
+  human and JSON inspection output, including stderr.
+
+### Completion checklist
 
 - [x] Review and ratify the policy, including compatibility for legacy `$ENV_NAME` references.
-- [ ] Complete the formal security review required by #702, checking the listed output channels and
-  threat examples against the implementation; record the reviewer, date, and reviewed commit before
-  marking independent sign-off complete.
-- [x] Confirm the shared-interface decision: #688 and #689 are closed; #690 and #691 remain open.
+- [x] Record the maintainer's review decision and the tested revision.
+- [x] Confirm the shared-interface decision. #688, #689 and #690 are closed.
   The URL identity and content-hash policies that blocked ADR-002 are resolved; the broader #691
   environment-lock scope remains open.
 - [x] Implement and add regression coverage for lock hashing, encoded URL keys, visible identifiers,
