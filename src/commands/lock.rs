@@ -5,7 +5,6 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use colored::Colorize;
-use std::path::PathBuf;
 
 use agentsync::config::Config;
 use agentsync::lock::{EnvLock, VerifyResult, generate_lock, verify_lock};
@@ -14,19 +13,15 @@ use agentsync::lock::{EnvLock, VerifyResult, generate_lock, verify_lock};
 #[derive(Subcommand, Debug)]
 pub enum LockCommand {
     /// Generate a new lockfile from the current project state.
-    Generate {
-        /// Project root (defaults to CWD).
-        #[arg(short, long)]
-        project_root: Option<PathBuf>,
-    },
+    Generate,
     /// Verify the current environment against the lockfile.
     Verify {
+        /// Verify only local files (already the default).
+        #[arg(long)]
+        offline: bool,
         /// Fail with non-zero exit code if drift is detected.
         #[arg(long)]
         fail_on_drift: bool,
-        /// Project root (defaults to CWD).
-        #[arg(short, long)]
-        project_root: Option<PathBuf>,
     },
 }
 
@@ -39,18 +34,24 @@ pub struct LockArgs {
 
 /// Run the lock command.
 pub fn run_lock(args: LockArgs, project_root: &std::path::Path) -> Result<()> {
+    let root = project_root
+        .canonicalize()
+        .context("Cannot resolve lock project root")?;
+    let path = Config::find_config(&root)?;
+    anyhow::ensure!(
+        Config::project_root(&path) == root,
+        "No AgentSync config in selected project root"
+    );
+    let config = agentsync::profile::resolve_project_config(&path)?.config;
     match args.cmd {
-        LockCommand::Generate { .. } => run_generate(project_root),
-        LockCommand::Verify { fail_on_drift, .. } => run_verify(project_root, fail_on_drift),
+        LockCommand::Generate => run_generate(&root, &config),
+        LockCommand::Verify { fail_on_drift, .. } => run_verify(&root, &config, fail_on_drift),
     }
 }
 
-/// Generate a new lockfile.
-fn run_generate(project_root: &std::path::Path) -> Result<()> {
-    let config_path = Config::find_config(project_root)?;
-    let config = Config::load(&config_path)?;
-
-    let lock = generate_lock(project_root, &config).context("Failed to generate lockfile")?;
+/// Generate a new lockfile from the current project state.
+fn run_generate(project_root: &std::path::Path, config: &Config) -> Result<()> {
+    let lock = generate_lock(project_root, config)?;
 
     lock.save(project_root).context("Failed to save lockfile")?;
 
@@ -77,12 +78,10 @@ fn run_generate(project_root: &std::path::Path) -> Result<()> {
 }
 
 /// Verify the current environment against the lockfile.
-fn run_verify(project_root: &std::path::Path, fail_on_drift: bool) -> Result<()> {
+fn run_verify(project_root: &std::path::Path, config: &Config, fail_on_drift: bool) -> Result<()> {
     let lock = EnvLock::load(project_root)?;
-    let config_path = Config::find_config(project_root)?;
-    let config = Config::load(&config_path)?;
 
-    let result = verify_lock(project_root, &config, &lock)?;
+    let result = verify_lock(project_root, config, &lock)?;
 
     print_verify_result(&result)?;
 

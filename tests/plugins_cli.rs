@@ -281,3 +281,37 @@ fn plugin_cli_restore_local_source_is_noop() {
     assert_eq!(json["status"], "restored");
     assert_eq!(json["skipped"], 1);
 }
+
+#[test]
+fn environment_lock_tracks_plugin_pins_and_requires_local_snapshots() {
+    let project = setup_project();
+    let root = project.path();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_agentsync"))
+            .current_dir(root)
+            .arg("lock")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let add = run_plugin(&project, &["add", "internal/engineering"]);
+    assert!(add.status.success(), "{add:?}");
+    let generate = run(&["generate"]);
+    assert!(generate.status.success(), "{generate:?}");
+    let path = agentsync::lock::EnvLock::lockfile_path(root);
+    let initial = fs::read_to_string(&path).unwrap();
+    assert!(initial.contains("plugins/internal/engineering"));
+    let verify = || run(&["verify", "--offline", "--fail-on-drift"]);
+    assert!(verify().status.success());
+    fs::write(root.join("marketplace/revision.txt"), "revision two").unwrap();
+    let update = run_plugin(&project, &["update", "internal/engineering"]);
+    assert!(update.status.success(), "{update:?}");
+    let drift = verify();
+    assert!(!drift.status.success());
+    assert!(String::from_utf8_lossy(&drift.stdout).contains("plugins/internal/engineering"));
+    fs::rename(root.join("marketplace"), root.join("missing")).unwrap();
+    assert!(!verify().status.success());
+    assert!(!run(&["generate"]).status.success());
+    assert_eq!(fs::read_to_string(path).unwrap(), initial);
+    assert!(!root.join("marketplace").exists());
+}

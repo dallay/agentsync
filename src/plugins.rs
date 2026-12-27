@@ -475,6 +475,11 @@ impl PluginManager {
     /// Unlike `status_report`, this method never materializes a local plugin source. Git snapshots
     /// must already exist in the local cache. This is intended for offline inspection.
     pub(crate) fn inspect_status_report_read_only(&self) -> Result<PluginStatusReport> {
+        self.inspect_with_lock_read_only().map(|(report, _)| report)
+    }
+
+    /// Return the exact pins checked against local snapshots without reading the lock twice.
+    pub(crate) fn inspect_with_lock_read_only(&self) -> Result<(PluginStatusReport, PluginLock)> {
         self.config.validate()?;
         let mut report = PluginStatusReport {
             status: "ok".to_string(),
@@ -486,7 +491,7 @@ impl PluginManager {
                 "plugin MCP approvals are stale: no selected plugin can provide {}",
                 self.config.allowed_mcp.join(", ")
             );
-            return Ok(report);
+            return Ok((report, PluginLock::default()));
         }
         ensure!(
             self.config.selections.len() <= MAX_PLUGIN_AUDIT_TARGETS,
@@ -567,7 +572,7 @@ impl PluginManager {
         report
             .servers
             .sort_by(|left, right| left.name.cmp(&right.name));
-        Ok(report)
+        Ok((report, lock))
     }
 
     /// Return already-present, lock-verified plugin roots for offline auditing.
