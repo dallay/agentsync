@@ -8,7 +8,8 @@ use colored::Colorize;
 use std::env;
 use std::path::{Path, PathBuf};
 
-use agentsync::adapters::{AdapterReport, adapter_reports_for_provider};
+use agentsync::adapters::{AdapterReport, adapter_reports_for_provider, render_adapter_reports};
+use agentsync::linker::agent_selected;
 use agentsync::logging::LogFormat;
 use agentsync::{
     Linker, PluginApplyMode, PluginManager, SyncOptions, SyncResult, config::Config, gitignore,
@@ -549,20 +550,15 @@ fn handle_apply(args: ApplyArgs) -> Result<()> {
         Err(error) => return Err(error),
     };
     let adapter_reports = if args.dry_run {
-        let target_agents = args.agents.clone().unwrap_or_else(|| {
-            if config.default_agents.is_empty() {
-                config
-                    .agents
-                    .iter()
-                    .filter(|(_, agent)| agent.enabled)
-                    .map(|(name, _)| name.clone())
-                    .collect()
-            } else {
-                config.default_agents.clone()
-            }
-        });
-        let target_agents = target_agents
-            .into_iter()
+        let selection = SyncOptions {
+            agents: args.agents.clone(),
+            ..Default::default()
+        };
+        let target_agents = config
+            .agents
+            .iter()
+            .filter(|(name, agent)| agent_selected(&config, name, agent.enabled, &selection))
+            .map(|(name, _)| name.clone())
             .collect::<std::collections::BTreeSet<_>>();
         let project_root = Config::project_root(&config_path);
         target_agents
@@ -658,48 +654,9 @@ fn handle_apply(args: ApplyArgs) -> Result<()> {
 }
 
 fn print_adapter_reports(reports: &[AdapterReport]) {
-    if reports.is_empty() {
-        return;
+    for line in render_adapter_reports(reports) {
+        println!("{line}");
     }
-
-    println!("Adapter compatibility");
-    for report in reports {
-        println!(
-            "  {} -> {} ({})",
-            report.definition_id,
-            report.provider,
-            report.schema_id.as_deref().unwrap_or("unknown schema")
-        );
-        println!(
-            "    Verified: {}; runtime version: not detected",
-            report.verified_on.as_deref().unwrap_or("not verified")
-        );
-        println!(
-            "    Result: {} ({} field loss/review item(s))",
-            report.disposition.as_str(),
-            report.loss_count
-        );
-        for field in &report.fields {
-            if matches!(
-                field.disposition,
-                agentsync::adapters::FieldDisposition::Translated
-                    | agentsync::adapters::FieldDisposition::Defaulted
-            ) {
-                continue;
-            }
-            println!(
-                "    - {}: {}{}",
-                field.field.as_str(),
-                field.disposition.as_str(),
-                field
-                    .reason
-                    .as_ref()
-                    .map(|reason| format!(" — {reason}"))
-                    .unwrap_or_default()
-            );
-        }
-    }
-    println!();
 }
 
 fn handle_apply_gitignore(

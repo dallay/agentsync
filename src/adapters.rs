@@ -709,9 +709,16 @@ pub struct AdapterReport {
 
 /// Return the known, date-verified schema profile for a provider.
 pub fn provider_schema(provider: &str) -> Option<&'static ProviderSchema> {
+    let provider = canonical_provider_id(provider);
     PROVIDER_SCHEMAS
         .iter()
         .find(|schema| schema.provider.eq_ignore_ascii_case(provider))
+}
+
+fn canonical_provider_id(provider: &str) -> &str {
+    crate::agent_ids::canonical_mcp_agent_id(provider)
+        .or_else(|| crate::agent_ids::canonical_configurable_agent_id(provider))
+        .unwrap_or(provider)
 }
 
 /// Assess all canonical definitions against one provider without network access or writes.
@@ -720,6 +727,7 @@ pub fn adapter_reports_for_provider(
     provider: &str,
     project_root: &Path,
 ) -> Vec<AdapterReport> {
+    let provider = canonical_provider_id(provider);
     let Some(schema) = provider_schema(provider) else {
         return definitions
             .definitions
@@ -743,6 +751,57 @@ pub fn adapter_reports_for_provider(
             )
         })
         .collect()
+}
+
+/// Render field losses in a stable human-readable format.
+pub fn render_adapter_reports(reports: &[AdapterReport]) -> Vec<String> {
+    if reports.is_empty() {
+        return Vec::new();
+    }
+
+    let mut lines = vec!["Adapter compatibility".to_string()];
+    for report in reports {
+        lines.push(format!(
+            "  {} -> {} ({})",
+            report.definition_id,
+            report.provider,
+            report.schema_id.as_deref().unwrap_or("unknown schema")
+        ));
+        lines.push(format!(
+            "    Verified: {}; runtime version: not detected",
+            report.verified_on.as_deref().unwrap_or("not verified")
+        ));
+        lines.push(format!(
+            "    Result: {} ({} field loss/review item(s))",
+            report.disposition.as_str(),
+            report.loss_count
+        ));
+        for field in &report.fields {
+            if matches!(
+                field.disposition,
+                FieldDisposition::Translated | FieldDisposition::Defaulted
+            ) {
+                continue;
+            }
+            let mut line = format!(
+                "    - {}{}: {}",
+                field.field.as_str(),
+                field
+                    .target_field
+                    .as_deref()
+                    .map(|target| format!(" -> {target}"))
+                    .unwrap_or_default(),
+                field.disposition.as_str()
+            );
+            if let Some(reason) = &field.reason {
+                line.push_str(" — ");
+                line.push_str(reason);
+            }
+            lines.push(line);
+        }
+    }
+    lines.push(String::new());
+    lines
 }
 
 fn unknown_adapter_report(
@@ -867,6 +926,12 @@ fn assess_field(
     provider: &str,
 ) -> FieldAssessment {
     let (disposition, reason) = match capability.field {
+        AgentField::Name if provider == "claude" && !valid_claude_name(&definition.name) => (
+            FieldDisposition::Incompatible,
+            Some(
+                "Claude Code skips names that start with '-', contain ':', or exceed 256 characters.",
+            ),
+        ),
         AgentField::Name | AgentField::Description => (FieldDisposition::Translated, None),
         AgentField::Role => match (definition.role, capability.support) {
             (_, CapabilitySupport::Exact) => (FieldDisposition::Translated, None),
@@ -953,9 +1018,13 @@ fn assess_field(
                 Some("Reasoning-effort values are provider-specific."),
             ),
         },
-        AgentField::MaxSteps => match provider {
-            "opencode" => (FieldDisposition::Translated, None),
-            "codex" => (
+        AgentField::MaxSteps => match (provider, definition.metadata.max_steps) {
+            ("opencode", Some(0)) => (
+                FieldDisposition::Incompatible,
+                Some("OpenCode steps must be a positive maximum."),
+            ),
+            ("opencode", _) => (FieldDisposition::Translated, None),
+            ("codex", _) => (
                 FieldDisposition::Incompatible,
                 Some("Codex custom agents have no equivalent maximum-steps field."),
             ),
@@ -983,6 +1052,10 @@ fn assess_field(
         disposition,
         reason: reason.map(str::to_string),
     }
+}
+
+fn valid_claude_name(name: &str) -> bool {
+    !name.starts_with('-') && !name.contains(':') && name.chars().count() <= 256
 }
 
 fn regular_project_file(project_root: &Path, relative_path: &str) -> bool {

@@ -58,10 +58,25 @@ fn inspect_for(project: &TempDir, agent: &str) -> Output {
         .unwrap()
 }
 
-fn apply_dry_run(project: &TempDir) -> Output {
+fn inspect_human_for(project: &TempDir, agent: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_agentsync"))
         .current_dir(project.path())
-        .args(["apply", "--dry-run", "--offline", "--project-root"])
+        .args(["inspect", "--agent", agent, "--project-root"])
+        .arg(project.path())
+        .output()
+        .unwrap()
+}
+
+fn apply_dry_run(project: &TempDir) -> Output {
+    apply_dry_run_with(project, &[])
+}
+
+fn apply_dry_run_with(project: &TempDir, options: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_agentsync"))
+        .current_dir(project.path())
+        .args(["apply", "--dry-run", "--offline"])
+        .args(options)
+        .arg("--project-root")
         .arg(project.path())
         .output()
         .unwrap()
@@ -145,6 +160,42 @@ fn inspect_reports_versioned_field_support_without_writing_generated_files() {
         before
     );
     assert!(!project.path().join(".agents/generated-adapters").exists());
+}
+
+#[test]
+fn inspect_normalizes_provider_aliases_before_schema_lookup() {
+    let project = project();
+
+    let output = inspect_for(&project, "codex-cli");
+
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["adapter_reports"].as_array().unwrap().len(), 1);
+    assert_eq!(report["adapter_reports"][0]["provider"], "codex");
+    assert_eq!(
+        report["adapter_reports"][0]["schema_id"],
+        "codex-custom-agent-toml-2026-12-27"
+    );
+}
+
+#[test]
+fn inspect_human_output_prints_field_level_adapter_losses() {
+    let project = project();
+    let before = snapshot(project.path());
+
+    let output = inspect_human_for(&project, "codex");
+
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Adapter compatibility"), "{stdout}");
+    assert!(stdout.contains("reviewer -> codex"), "{stdout}");
+    assert!(
+        stdout.contains("instructions -> developer_instructions: requires-human-review"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("permissions: incompatible"), "{stdout}");
+    assert!(!stdout.contains("Review source changes without editing files"));
+    assert_eq!(snapshot(project.path()), before);
 }
 
 #[test]
@@ -278,6 +329,48 @@ fn inspect_reports_claude_permission_semantics_for_human_review() {
 }
 
 #[test]
+fn inspect_reports_claude_name_constraints_as_incompatible() {
+    let invalid_names = [
+        "-reviewer".to_string(),
+        "bad:reviewer".to_string(),
+        "x".repeat(257),
+    ];
+    for name in invalid_names {
+        let project = project_for("claude");
+        let config_path = project.path().join(".agents/agentsync.toml");
+        let config = std::fs::read_to_string(&config_path)
+            .unwrap()
+            .replace("name = \"reviewer\"", &format!("name = \"{name}\""));
+        std::fs::write(config_path, config).unwrap();
+
+        let output = inspect_for(&project, "claude");
+
+        assert!(output.status.success(), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(field(&report, "name")["disposition"], "incompatible");
+    }
+}
+
+#[test]
+fn inspect_requires_positive_opencode_max_steps() {
+    for (steps, expected) in [(0, "incompatible"), (8, "translated")] {
+        let project = project_for("opencode");
+        let config_path = project.path().join(".agents/agentsync.toml");
+        let config = std::fs::read_to_string(&config_path).unwrap().replace(
+            "model = \"anthropic/claude-sonnet-5-5\"",
+            &format!("model = \"anthropic/claude-sonnet-5-5\"\nmax_steps = {steps}"),
+        );
+        std::fs::write(config_path, config).unwrap();
+
+        let output = inspect_for(&project, "opencode");
+
+        assert!(output.status.success(), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(field(&report, "max_steps")["disposition"], expected);
+    }
+}
+
+#[test]
 fn inspect_reports_unknown_fields_for_providers_without_versioned_schemas() {
     let project = project_for("copilot");
 
@@ -360,6 +453,46 @@ fn apply_dry_run_prints_unknown_schema_without_inventing_support() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("unknown schema"), "{stdout}");
     assert!(stdout.contains("unknown"), "{stdout}");
+}
+
+#[test]
+fn apply_dry_run_uses_the_linker_agent_filter_for_aliases() {
+    let project = project();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    let config = std::fs::read_to_string(&config_path).unwrap().replace(
+        "[agents.codex]\nenabled = true",
+        "[agents.codex]\nenabled = true\n[agents.opencode]\nenabled = true",
+    );
+    std::fs::write(config_path, config).unwrap();
+
+    let output = apply_dry_run_with(&project, &["--agents", "code"]);
+
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("reviewer -> codex"), "{stdout}");
+    assert!(stdout.contains("reviewer -> opencode"), "{stdout}");
+    assert!(!stdout.contains("unknown schema"), "{stdout}");
+}
+
+#[test]
+fn apply_dry_run_does_not_report_disabled_agent_matches() {
+    let project = project();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    let config = std::fs::read_to_string(&config_path)
+        .unwrap()
+        .replace(
+            "[agents.codex]\nenabled = true",
+            "[agents.codex]\nenabled = true\n[agents.opencode]\nenabled = true\n[agents.copilot]\nenabled = false",
+        );
+    std::fs::write(config_path, config).unwrap();
+
+    let output = apply_dry_run_with(&project, &["--agents", "c"]);
+
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("reviewer -> codex"), "{stdout}");
+    assert!(stdout.contains("reviewer -> opencode"), "{stdout}");
+    assert!(!stdout.contains("copilot"), "{stdout}");
 }
 
 #[test]

@@ -699,6 +699,8 @@ and `unknown`. A `requires-human-review` or `incompatible` field is not silently
 custom agents inherit parent permissions and cannot override them; a canonical permission policy
 other than `inherit` is incompatible. Instruction fields require review because OpenCode Markdown
 bodies, Codex `developer_instructions`, and Claude subagent Markdown have different prompt context.
+Claude Code rejects names that start with `-`, contain `:`, or exceed 256 characters; the adapter
+reports those names as incompatible. OpenCode `max_steps` must be positive; `0` is incompatible.
 See <BaseLink href="/reference/inspect-output/">Inspect output</BaseLink> for the JSON contract.
 
 Environment and header names and values are omitted; their objects use deterministic `entry_N`
