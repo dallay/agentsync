@@ -52,7 +52,10 @@ fn should_spawn_update_check(command: &Commands) -> bool {
     if matches!(command, Commands::Profile { .. }) {
         return false;
     }
-    !matches!(command, Commands::Inspect { .. } | Commands::Lock { .. })
+    !matches!(
+        command,
+        Commands::Inspect { .. } | Commands::Lock { .. } | Commands::Policy { .. }
+    )
 }
 
 fn current_project_root<F>(path: Option<PathBuf>, current_dir: F) -> Result<PathBuf>
@@ -360,13 +363,7 @@ fn run() -> Result<()> {
             run_lock(args, &project_root)?;
             Ok(())
         }),
-        Commands::Policy { args } => run_in_root_span("policy", || {
-            let project_root = env::current_dir()
-                .map_err(anyhow::Error::new)
-                .context("failed to determine current directory")?;
-            run_policy(args, project_root)?;
-            Ok(())
-        }),
+        Commands::Policy { args } => run_in_root_span("policy", || run_policy(args)),
         Commands::Init {
             path,
             force,
@@ -1296,7 +1293,7 @@ mod tests {
     #[test]
     fn update_check_decision_matches_command_contract() {
         // Only offline or read-only commands must avoid the background update check.
-        let cases: [(&[&str], bool); 54] = [
+        let cases: [(&[&str], bool); 56] = [
             (&["agentsync", "apply"], true),
             (&["agentsync", "apply", "--offline"], false),
             (&["agentsync", "apply", "--dry-run"], true),
@@ -1311,6 +1308,8 @@ mod tests {
             (&["agentsync", "inspect", "--agent", "claude"], false),
             (&["agentsync", "lock", "generate"], false),
             (&["agentsync", "lock", "verify"], false),
+            (&["agentsync", "policy", "list"], false),
+            (&["agentsync", "policy", "check"], false),
             (&["agentsync", "init"], true),
             (&["agentsync", "init", "--force"], true),
             (&["agentsync", "skill", "list"], false),
