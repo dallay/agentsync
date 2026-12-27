@@ -3,6 +3,8 @@ mod audit_output_contract;
 #[path = "contracts/test_inspect_output.rs"]
 mod inspect_output_contract;
 mod integration;
+#[path = "contracts/test_policy_output.rs"]
+mod policy_output_contract;
 mod real_world_skills;
 mod security_repro;
 #[path = "contracts/test_skill_list_output.rs"]

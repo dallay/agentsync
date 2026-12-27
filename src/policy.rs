@@ -4,8 +4,10 @@
 //! current AgentSync configuration. They are stored in `.agents/policies/*.toml`
 //! and use the shared diagnostic schema from `src/diagnostics.rs`.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -15,68 +17,75 @@ use crate::diagnostics::{DIAGNOSTICS_SCHEMA_VERSION, Diagnostic, Severity};
 /// Default directory for policy files relative to `.agents/`.
 pub const POLICIES_DIR: &str = "policies";
 
-/// Schema version for policy packs.
+/// Default schema for unversioned policy packs.
 pub const POLICY_SCHEMA_VERSION: u32 = 1;
+const STRICT_SCHEMA: u32 = 2;
 
 /// A policy pack containing validation rules.
 #[derive(Debug, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
 pub struct PolicyPack {
+    /// Disabled packs are reported explicitly and cannot satisfy an enforced check.
+    pub enabled: bool,
+    /// Skill IDs that must be installed.
+    pub required_skills: Vec<String>,
+    /// Project-relative instruction files that must exist.
+    pub required_instructions: Vec<String>,
+    /// Logical targets required on each enabled agent.
+    pub required_targets: Vec<String>,
+    /// Required project-relative destinations indexed by agent and logical target.
+    pub expected_destinations: BTreeMap<String, BTreeMap<String, String>>,
+    /// Exact permitted DNS hosts for MCP endpoints and remote marketplaces.
+    pub allowed_source_hosts: Vec<String>,
+    /// Optional team style reference. Never fetched or interpreted.
+    pub guidance: Option<String>,
     /// Human-readable description.
-    #[serde(default)]
     pub description: String,
 
     /// Schema version.
-    #[serde(default = "default_schema_version")]
     pub schema_version: u32,
 
     /// Agents that are allowed. If empty, all agents are allowed.
-    #[serde(default)]
     pub allowed_agents: Vec<String>,
 
     /// Agents that are explicitly denied.
-    #[serde(default)]
     pub denied_agents: Vec<String>,
 
     /// Skills that are allowed. If empty, all skills are allowed.
-    #[serde(default)]
     pub allowed_skills: Vec<String>,
 
     /// Skills that are explicitly denied.
-    #[serde(default)]
     pub denied_skills: Vec<String>,
 
     /// MCP servers that are allowed. If empty, all MCP servers are allowed.
-    #[serde(default)]
     pub allowed_mcp_servers: Vec<String>,
 
     /// MCP servers that are explicitly denied.
-    #[serde(default)]
     pub denied_mcp_servers: Vec<String>,
 
     /// Maximum number of agents allowed.
-    #[serde(default)]
     pub max_agents: Option<usize>,
 
     /// Maximum number of MCP servers allowed.
-    #[serde(default)]
     pub max_mcp_servers: Option<usize>,
 
     /// Require all agents to have a description.
-    #[serde(default)]
     pub require_agent_descriptions: bool,
 
     /// Require all agents to have at least one target.
-    #[serde(default)]
     pub require_agent_targets: bool,
-}
-
-fn default_schema_version() -> u32 {
-    POLICY_SCHEMA_VERSION
 }
 
 impl Default for PolicyPack {
     fn default() -> Self {
         Self {
+            enabled: true,
+            required_skills: Vec::new(),
+            required_instructions: Vec::new(),
+            required_targets: Vec::new(),
+            expected_destinations: BTreeMap::new(),
+            allowed_source_hosts: Vec::new(),
+            guidance: None,
             description: String::new(),
             schema_version: POLICY_SCHEMA_VERSION,
             allowed_agents: Vec::new(),
@@ -115,7 +124,7 @@ impl PolicyReport {
         counts.insert(Severity::Warning, 0);
         counts.insert(Severity::Error, 0);
         for d in &diagnostics {
-            *counts.get_mut(&d.severity).unwrap() += 1;
+            *counts.entry(d.severity).or_default() += 1;
         }
         Self {
             schema_version: DIAGNOSTICS_SCHEMA_VERSION,
@@ -132,242 +141,633 @@ impl PolicyReport {
     }
 }
 
-/// Load a policy pack by name.
-pub fn load_policy(policies_dir: &Path, name: &str) -> Result<PolicyPack> {
-    let policy_path = policies_dir.join(format!("{name}.toml"));
-    // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- policy_path is fixed location within .agents/policies/
-    let content = fs::read_to_string(&policy_path)
-        .with_context(|| format!("Failed to read policy file: {}", policy_path.display()))?;
-    let policy: PolicyPack = toml::from_str(&content)
-        .with_context(|| format!("Failed to parse policy file: {}", policy_path.display()))?;
-    Ok(policy)
+fn safe_name(value: &str) -> bool {
+    !value.is_empty()
+        && !matches!(value, "." | "..")
+        && !value.contains(['/', '\\', ':'])
+        && !value.chars().any(char::is_control)
 }
 
-/// List all available policy packs.
-pub fn list_policies(policies_dir: &Path) -> Result<Vec<String>> {
-    let mut policies = Vec::new();
-    if !policies_dir.exists() {
-        return Ok(policies);
+fn safe_path_component(value: &str) -> bool {
+    safe_name(value) && !value.ends_with(' ') && !value.ends_with('.')
+}
+
+fn check_directory(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure!(
+                meta.is_dir(),
+                "Expected a regular directory without symlinks"
+            );
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
     }
-    for entry in fs::read_dir(policies_dir).with_context(|| {
-        format!(
-            "Failed to read policies directory: {}",
-            policies_dir.display()
+}
+
+fn policy_directory_present(dir: &Path) -> Result<bool> {
+    if let Some(parent) = dir.parent().filter(|p| p.ends_with(".agents")) {
+        check_directory(parent)?;
+    }
+    check_directory(dir)
+}
+
+/// Load one versioned pack. Never include TOML source lines in errors.
+pub fn load_policy(dir: &Path, name: &str) -> Result<PolicyPack> {
+    ensure!(
+        safe_name(name) && policy_directory_present(dir)?,
+        "Invalid policy location"
+    );
+    let path = dir.join(format!("{name}.toml"));
+    ensure!(
+        fs::symlink_metadata(&path)?.is_file(),
+        "Policy must be a regular file"
+    );
+    // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- The name is one safe component under the fixed policy directory, and symlink files are rejected.
+    let content = fs::read_to_string(path).context("Cannot read policy")?;
+    let pack: PolicyPack = toml::from_str(&content).map_err(|e| {
+        let line = e.span().map(|span| {
+            content.as_bytes()[..span.start]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count()
+                + 1
+        });
+        anyhow::anyhow!(
+            "Invalid policy syntax, unknown rule or invalid type at line {}",
+            line.unwrap_or(1)
         )
-    })? {
-        // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- policies_dir is fixed location within .agents/policies/
+    })?;
+    ensure!(
+        matches!(pack.schema_version, POLICY_SCHEMA_VERSION | STRICT_SCHEMA),
+        "Unsupported policy schema version"
+    );
+    ensure!(
+        pack.allowed_source_hosts.is_empty() || pack.schema_version == STRICT_SCHEMA,
+        "allowed_source_hosts requires policy schema version 2"
+    );
+    for path in pack.required_instructions.iter().chain(
+        pack.expected_destinations
+            .values()
+            .flat_map(|targets| targets.values()),
+    ) {
+        ensure!(
+            path.split('/').all(safe_path_component),
+            "Invalid project-relative policy path"
+        );
+    }
+    ensure!(
+        pack.required_skills
+            .iter()
+            .all(|id| safe_path_component(id)),
+        "Invalid required skill name"
+    );
+    ensure!(
+        pack.guidance
+            .as_ref()
+            .is_none_or(|g| !g.trim().is_empty() && !g.chars().any(char::is_control)),
+        "Invalid guidance label"
+    );
+    Ok(pack)
+}
+
+/// List policy packs in stable filename order.
+pub fn list_policies(dir: &Path) -> Result<Vec<String>> {
+    if !policy_directory_present(dir)? {
+        return Ok(Vec::new());
+    }
+    let mut names = Vec::new();
+    // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- The CLI supplies the policy directory below the canonical selected project root; this only enumerates names.
+    for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("toml")
-            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-        {
-            policies.push(stem.to_string());
+        if path.extension().is_some_and(|ext| ext == "toml") {
+            let name = path
+                .file_stem()
+                .and_then(|v| v.to_str())
+                .filter(|v| safe_name(v))
+                .context("Invalid policy filename")?;
+            ensure!(
+                entry.file_type()?.is_file(),
+                "Policy must be a regular file"
+            );
+            names.push(name.to_owned());
         }
     }
-    policies.sort();
-    Ok(policies)
+    names.sort();
+    Ok(names)
 }
 
-/// Evaluate a policy pack against a config.
-pub fn evaluate_policy(policy: &PolicyPack, config: &Config, project_root: &Path) -> PolicyReport {
-    let mut diagnostics = Vec::new();
+fn finding(
+    rule: &str,
+    severity: Severity,
+    source: &str,
+    target: &str,
+    message: impl Into<String>,
+) -> Diagnostic {
+    Diagnostic {
+        rule_id: rule.into(),
+        severity,
+        source_path: source.into(),
+        target: Some(target.into()),
+        span: None,
+        message: message.into(),
+        evidence: None,
+        fingerprint: format!("{rule}:{target}"),
+    }
+}
 
-    // Check allowed agents
-    if !policy.allowed_agents.is_empty() {
-        for agent_name in config.agents.keys() {
-            if !policy.allowed_agents.contains(agent_name) {
-                diagnostics.push(Diagnostic {
-                    rule_id: "allowed-agents".to_string(),
-                    target: None,
-                    severity: Severity::Error,
-                    source_path: ".agents/agentsync.toml".to_string(),
-                    span: None,
-                    message: format!("Agent '{}' is not in the allowed agents list", agent_name),
-                    evidence: Some(format!("Allowed: {:?}", policy.allowed_agents)),
-                    fingerprint: format!("allowed-agents:{}", agent_name),
-                });
-            }
+fn regular_input(root: &Path, relative: &str) -> bool {
+    let Ok(canonical_root) = root.canonicalize() else {
+        return false;
+    };
+    let mut current = canonical_root.clone();
+    for part in relative.split('/') {
+        if !safe_path_component(part) {
+            return false;
+        }
+        current.push(part);
+        let Ok(meta) = fs::symlink_metadata(&current) else {
+            return false;
+        };
+        if meta.is_symlink() {
+            return false;
         }
     }
+    let Ok(canonical_path) = current.canonicalize() else {
+        return false;
+    };
+    canonical_path.starts_with(canonical_root) && canonical_path.is_file()
+}
 
-    // Check denied agents
-    for agent_name in config.agents.keys() {
-        if policy.denied_agents.contains(agent_name) {
-            diagnostics.push(Diagnostic {
-                rule_id: "denied-agents".to_string(),
-                target: None,
-                severity: Severity::Error,
-                source_path: ".agents/agentsync.toml".to_string(),
-                span: None,
-                message: format!("Agent '{}' is explicitly denied", agent_name),
-                evidence: None,
-                fingerprint: format!("denied-agents:{}", agent_name),
-            });
-        }
+fn installed_skills(root: &Path) -> Result<BTreeMap<String, String>> {
+    let mut skills = BTreeMap::new();
+    let dir = root.join(".agents/skills");
+    if !check_directory(&root.join(".agents"))? || !check_directory(&dir)? {
+        return Ok(skills);
     }
-
-    // Check allowed MCP servers
-    if !policy.allowed_mcp_servers.is_empty() {
-        for server_name in config.mcp_servers.keys() {
-            if !policy.allowed_mcp_servers.contains(server_name) {
-                diagnostics.push(Diagnostic {
-                    rule_id: "allowed-mcp-servers".to_string(),
-                    target: None,
-                    severity: Severity::Warning,
-                    source_path: ".agents/agentsync.toml".to_string(),
-                    span: None,
-                    message: format!("MCP server '{}' is not in the allowed list", server_name),
-                    evidence: Some(format!("Allowed: {:?}", policy.allowed_mcp_servers)),
-                    fingerprint: format!("allowed-mcp-servers:{}", server_name),
-                });
-            }
+    // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- The directory is fixed under the project root and checked without following symlinks; entries are names and file types only.
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("Invalid skill name"))?;
+        if name == "registry.json" {
+            continue;
         }
+        ensure!(safe_path_component(&name), "Invalid skill name");
+        let kind = entry.file_type()?;
+        ensure!(kind.is_file() || kind.is_dir(), "Unexpected skill entry");
+        let id = if kind.is_file() {
+            name.strip_suffix(".md").unwrap_or(&name)
+        } else {
+            &name
+        };
+        ensure!(
+            skills
+                .insert(id.to_owned(), format!(".agents/skills/{name}"))
+                .is_none(),
+            "Ambiguous skill ID"
+        );
     }
+    Ok(skills)
+}
 
-    // Check denied MCP servers
-    for server_name in config.mcp_servers.keys() {
-        if policy.denied_mcp_servers.contains(server_name) {
-            diagnostics.push(Diagnostic {
-                rule_id: "denied-mcp-servers".to_string(),
-                target: None,
-                severity: Severity::Error,
-                source_path: ".agents/agentsync.toml".to_string(),
-                span: None,
-                message: format!("MCP server '{}' is explicitly denied", server_name),
-                evidence: None,
-                fingerprint: format!("denied-mcp-servers:{}", server_name),
-            });
-        }
-    }
+struct Evaluation<'a> {
+    root: &'a Path,
+    config: &'a Config,
+    origins: &'a BTreeMap<String, String>,
+    source: &'a str,
+    plugins: OnceCell<
+        Result<(
+            crate::plugins::PluginStatusReport,
+            crate::plugins::PluginLock,
+        )>,
+    >,
+    skills: OnceCell<Result<BTreeMap<String, String>>>,
+}
 
-    // Check max agents
-    if let Some(max) = policy.max_agents
-        && config.agents.len() > max
+fn normalize_destination(value: &str) -> Option<String> {
+    let value = value.replace('\\', "/");
+    let mut chars = value.chars();
+    if value.starts_with('/')
+        || matches!((chars.next(), chars.next()), (Some(drive), Some(':')) if drive.is_ascii_alphabetic())
     {
-        diagnostics.push(Diagnostic {
-            rule_id: "max-agents".to_string(),
-            target: None,
-            severity: Severity::Warning,
-            source_path: ".agents/agentsync.toml".to_string(),
-            span: None,
-            message: format!(
-                "{} agents configured, maximum is {}",
-                config.agents.len(),
-                max
-            ),
-            evidence: None,
-            fingerprint: "max-agents".to_string(),
-        });
+        return None;
     }
 
-    // Check max MCP servers
-    if let Some(max) = policy.max_mcp_servers
-        && config.mcp_servers.len() > max
-    {
-        diagnostics.push(Diagnostic {
-            rule_id: "max-mcp-servers".to_string(),
-            target: None,
-            severity: Severity::Warning,
-            source_path: ".agents/agentsync.toml".to_string(),
-            span: None,
-            message: format!(
-                "{} MCP servers configured, maximum is {}",
-                config.mcp_servers.len(),
-                max
-            ),
-            evidence: None,
-            fingerprint: "max-mcp-servers".to_string(),
-        });
-    }
-
-    // Check require agent descriptions
-    if policy.require_agent_descriptions {
-        for (name, agent) in &config.agents {
-            if agent.description.is_empty() {
-                diagnostics.push(Diagnostic {
-                    rule_id: "require-agent-descriptions".to_string(),
-                    target: None,
-                    severity: Severity::Info,
-                    source_path: ".agents/agentsync.toml".to_string(),
-                    span: None,
-                    message: format!("Agent '{}' is missing a description", name),
-                    evidence: None,
-                    fingerprint: format!("require-agent-descriptions:{}", name),
-                });
-            }
+    let mut components = Vec::new();
+    for component in value.split('/') {
+        match component {
+            "" | ".." => return None,
+            "." => {}
+            component if safe_path_component(component) => components.push(component),
+            _ => return None,
         }
     }
+    Some(components.join("/"))
+}
 
-    // Check require agent targets
-    if policy.require_agent_targets {
-        for (name, agent) in &config.agents {
-            if agent.targets.is_empty() {
-                diagnostics.push(Diagnostic {
-                    rule_id: "require-agent-targets".to_string(),
-                    target: None,
-                    severity: Severity::Warning,
-                    source_path: ".agents/agentsync.toml".to_string(),
-                    span: None,
-                    message: format!("Agent '{}' has no targets configured", name),
-                    evidence: None,
-                    fingerprint: format!("require-agent-targets:{}", name),
-                });
-            }
-        }
+impl Evaluation<'_> {
+    fn origin(&self, key: &str) -> String {
+        self.origins
+            .get(key)
+            .map(|p| format!(".agents/profiles/{p}.toml"))
+            .unwrap_or_else(|| self.source.to_string())
     }
 
-    // Check skills against policy
-    if !policy.allowed_skills.is_empty() || !policy.denied_skills.is_empty() {
-        let skills_dir = project_root.join(".agents").join("skills");
-        if skills_dir.exists()
-            && let Ok(entries) = fs::read_dir(&skills_dir)
-        {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if let Some(name) = path.file_stem().and_then(|n| n.to_str()) {
-                    if !policy.allowed_skills.is_empty()
-                        && !policy.allowed_skills.contains(&name.to_string())
-                    {
-                        diagnostics.push(Diagnostic {
-                            rule_id: "allowed-skills".to_string(),
-                            target: None,
-                            severity: Severity::Warning,
-                            source_path: format!(
-                                ".agents/skills/{}",
-                                path.file_name()
-                                    .map(|n| n.to_string_lossy().to_string())
-                                    .unwrap_or_default()
-                            ),
-                            span: None,
-                            message: format!("Skill '{}' is not in the allowed list", name),
-                            evidence: Some(format!("Allowed: {:?}", policy.allowed_skills)),
-                            fingerprint: format!("allowed-skills:{}", name),
-                        });
-                    }
-                    if policy.denied_skills.contains(&name.to_string()) {
-                        diagnostics.push(Diagnostic {
-                            rule_id: "denied-skills".to_string(),
-                            target: None,
-                            severity: Severity::Error,
-                            source_path: format!(
-                                ".agents/skills/{}",
-                                path.file_name()
-                                    .map(|n| n.to_string_lossy().to_string())
-                                    .unwrap_or_default()
-                            ),
-                            span: None,
-                            message: format!("Skill '{}' is explicitly denied", name),
-                            evidence: None,
-                            fingerprint: format!("denied-skills:{}", name),
-                        });
-                    }
+    fn origin_with_fallback(&self, key: &str, fallback: &str) -> String {
+        self.origins
+            .get(key)
+            .or_else(|| self.origins.get(fallback))
+            .map(|p| format!(".agents/profiles/{p}.toml"))
+            .unwrap_or_else(|| self.source.to_string())
+    }
+
+    fn check_destinations(&self, pack: &PolicyPack, findings: &mut Vec<Diagnostic>) {
+        for (agent, targets) in &pack.expected_destinations {
+            let enabled = self
+                .config
+                .agents
+                .get(agent)
+                .filter(|config| config.enabled);
+            for (name, expected) in targets {
+                let key = format!("agents.{agent}.targets.{name}");
+                let agent_key = format!("agents.{agent}");
+                let target = enabled.and_then(|config| config.targets.get(name));
+                if !target.is_some_and(|t| {
+                    normalize_destination(&t.destination).as_deref() == Some(expected.as_str())
+                }) {
+                    let source = if enabled.is_none() {
+                        self.origin(&agent_key)
+                    } else {
+                        self.origin_with_fallback(&key, &agent_key)
+                    };
+                    findings.push(finding(
+                        "expected-destinations",
+                        Severity::Error,
+                        &source,
+                        &key,
+                        format!("Missing or mismatched destination for '{key}'"),
+                    ));
                 }
             }
         }
     }
 
-    let name = "policy".to_string();
-    PolicyReport::from_diagnostics(name, diagnostics)
+    fn evaluate(&self, name: &str, pack: &PolicyPack) -> PolicyReport {
+        let mut findings = Vec::new();
+        let path = format!(".agents/policies/{name}.toml");
+        if !pack.enabled {
+            return PolicyReport::from_diagnostics(
+                name.into(),
+                vec![finding(
+                    "policy-disabled",
+                    Severity::Error,
+                    &path,
+                    name,
+                    "Policy disabled. Review this pack before proceeding.",
+                )],
+            );
+        }
+        if !pack.allowed_source_hosts.is_empty() && pack.schema_version != STRICT_SCHEMA {
+            return PolicyReport::from_diagnostics(
+                name.into(),
+                vec![finding(
+                    "policy-parse",
+                    Severity::Error,
+                    &path,
+                    "allowed_source_hosts",
+                    "allowed_source_hosts requires policy schema version 2",
+                )],
+            );
+        }
+        let strict = pack.schema_version == STRICT_SCHEMA;
+        let limit = if strict {
+            Severity::Error
+        } else {
+            Severity::Warning
+        };
+        self.check_agents(pack, limit, &mut findings);
+        self.check_destinations(pack, &mut findings);
+        self.check_servers(pack, limit, &mut findings);
+        for file in &pack.required_instructions {
+            if !regular_input(self.root, file) {
+                findings.push(finding(
+                    "required-instructions",
+                    Severity::Error,
+                    file,
+                    file,
+                    format!("Missing or unsafe instruction file '{file}'"),
+                ));
+            }
+        }
+        if !pack.required_skills.is_empty()
+            || !pack.allowed_skills.is_empty()
+            || !pack.denied_skills.is_empty()
+        {
+            check_skills(self, pack, limit, &mut findings);
+        }
+        if let Some(guidance) = &pack.guidance {
+            findings.push(finding(
+                "advisory-guidance",
+                Severity::Warning,
+                &path,
+                name,
+                format!("Advisory guidance only: {guidance}. Model behavior is not verified."),
+            ));
+        }
+        findings.sort_by(|a, b| {
+            (&a.rule_id, &a.target, &a.source_path).cmp(&(&b.rule_id, &b.target, &b.source_path))
+        });
+        findings.dedup();
+        PolicyReport::from_diagnostics(name.into(), findings)
+    }
+
+    fn check_agents(&self, pack: &PolicyPack, limit: Severity, findings: &mut Vec<Diagnostic>) {
+        for (id, agent) in &self.config.agents {
+            let key = format!("agents.{id}");
+            let source = self.origin(&key);
+            if excluded(&pack.allowed_agents, id) {
+                findings.push(finding(
+                    "allowed-agents",
+                    Severity::Error,
+                    &source,
+                    &key,
+                    format!("Agent '{id}' is outside the allowlist"),
+                ));
+            }
+            if pack.denied_agents.contains(id) {
+                findings.push(finding(
+                    "denied-agents",
+                    Severity::Error,
+                    &source,
+                    &key,
+                    format!("Agent '{id}' is denied"),
+                ));
+            }
+            if pack.require_agent_descriptions && agent.description.is_empty() {
+                findings.push(finding(
+                    "require-agent-descriptions",
+                    if pack.schema_version == STRICT_SCHEMA {
+                        Severity::Error
+                    } else {
+                        Severity::Info
+                    },
+                    &source,
+                    &key,
+                    format!("Agent '{id}' lacks a description"),
+                ));
+            }
+            if pack.require_agent_targets && agent.targets.is_empty() {
+                findings.push(finding(
+                    "require-agent-targets",
+                    limit,
+                    &source,
+                    &key,
+                    format!("Agent '{id}' lacks targets"),
+                ));
+            }
+            if agent.enabled {
+                for target in &pack.required_targets {
+                    if !agent.targets.contains_key(target) {
+                        let target_key = format!("{key}.targets.{target}");
+                        findings.push(finding(
+                            "required-targets",
+                            Severity::Error,
+                            &self.origin_with_fallback(&target_key, &key),
+                            &target_key,
+                            format!("Agent '{id}' lacks target '{target}'"),
+                        ));
+                    }
+                }
+            }
+        }
+        let agents = self.config.agents.len();
+        if pack.max_agents.is_some_and(|max| agents > max) {
+            findings.push(finding(
+                "max-agents",
+                limit,
+                self.source,
+                "agents",
+                format!("{agents} configured agents exceed the limit"),
+            ));
+        }
+    }
+
+    fn check_servers(&self, pack: &PolicyPack, limit: Severity, findings: &mut Vec<Diagnostic>) {
+        let mut servers = BTreeSet::new();
+        for (id, server) in &self.config.mcp_servers {
+            let key = format!("mcp_servers.{id}");
+            let source = self.origin(&key);
+            check_server(pack, id, server, &source, limit, findings);
+            servers.insert(id.clone());
+        }
+        let plugins = &self.config.plugins;
+        for (id, market) in &plugins.marketplaces {
+            if market.source.contains("://") {
+                check_host(
+                    pack,
+                    &market.source,
+                    self.source,
+                    &format!("plugins.marketplaces.{id}"),
+                    findings,
+                );
+            }
+        }
+        if plugins.enabled && !plugins.selections.is_empty() && pack.schema_version == STRICT_SCHEMA
+        {
+            let inventory = self.plugins.get_or_init(|| {
+                crate::plugins::PluginManager::new(
+                    self.root.to_owned(),
+                    self.root.join(self.source),
+                    plugins.clone(),
+                )
+                .inspect_with_lock_read_only()
+            });
+            match inventory {
+                Err(_) => findings.push(finding(
+                    "plugin-inventory",
+                    Severity::Error,
+                    self.source,
+                    "plugins",
+                    "Cannot verify selected plugins offline",
+                )),
+                Ok((report, lock)) => {
+                    // Restore follows the recorded source even when the marketplace has changed.
+                    for selection in &plugins.selections {
+                        let key = selection.key();
+                        if let Some(pin) = lock.plugins.get(&key)
+                            && pin.source.kind == crate::plugins::LockedSourceKind::Git
+                        {
+                            let config_dir =
+                                Path::new(self.source).parent().unwrap_or(Path::new(""));
+                            let path = config_dir.join(&plugins.lockfile);
+                            check_host(
+                                pack,
+                                &pin.source.location,
+                                &path.to_string_lossy().replace('\\', "/"),
+                                &format!("plugins.{key}"),
+                                findings,
+                            );
+                        }
+                    }
+                    for plugin in &report.servers {
+                        if matches!(plugin.approval, crate::plugins::PluginMcpApproval::Allowed) {
+                            check_server(
+                                pack,
+                                &plugin.name,
+                                &plugin.server,
+                                self.source,
+                                limit,
+                                findings,
+                            );
+                            servers.insert(plugin.name.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if pack.max_mcp_servers.is_some_and(|max| servers.len() > max) {
+            findings.push(finding(
+                "max-mcp-servers",
+                limit,
+                self.source,
+                "mcp_servers",
+                format!("{} configured MCP servers exceed the limit", servers.len()),
+            ));
+        }
+    }
+}
+
+fn excluded(allowed: &[String], id: &str) -> bool {
+    !allowed.is_empty() && !allowed.iter().any(|a| a == id)
+}
+
+fn check_host(
+    pack: &PolicyPack,
+    value: &str,
+    source: &str,
+    key: &str,
+    findings: &mut Vec<Diagnostic>,
+) {
+    if pack.schema_version != STRICT_SCHEMA || pack.allowed_source_hosts.is_empty() {
+        return;
+    }
+    let allowed = url::Url::parse(value).ok().is_some_and(|url| {
+        url.host_str().is_some_and(|host| {
+            pack.allowed_source_hosts
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(host))
+        })
+    });
+    if !allowed {
+        findings.push(finding(
+            "allowed-source-hosts",
+            Severity::Error,
+            source,
+            key,
+            format!("Source host for '{key}' is unknown or outside the allowlist"),
+        ));
+    }
+}
+
+fn check_server(
+    pack: &PolicyPack,
+    id: &str,
+    server: &crate::config::McpServerConfig,
+    source: &str,
+    limit: Severity,
+    findings: &mut Vec<Diagnostic>,
+) {
+    let key = format!("mcp_servers.{id}");
+    if excluded(&pack.allowed_mcp_servers, id) {
+        findings.push(finding(
+            "allowed-mcp-servers",
+            limit,
+            source,
+            &key,
+            format!("MCP server '{id}' is outside the allowlist"),
+        ));
+    }
+    if pack.denied_mcp_servers.iter().any(|s| s == id) {
+        findings.push(finding(
+            "denied-mcp-servers",
+            Severity::Error,
+            source,
+            &key,
+            format!("MCP server '{id}' is denied"),
+        ));
+    }
+    if let Some(url) = &server.url {
+        check_host(pack, url, source, &key, findings);
+    }
+}
+
+fn check_skills(
+    context: &Evaluation<'_>,
+    pack: &PolicyPack,
+    limit: Severity,
+    findings: &mut Vec<Diagnostic>,
+) {
+    let root = context.root;
+    let Ok(skills) = context.skills.get_or_init(|| installed_skills(root)) else {
+        findings.push(finding(
+            "skill-inventory",
+            Severity::Error,
+            ".agents/skills",
+            "skills",
+            "Cannot safely inventory skills",
+        ));
+        return;
+    };
+    for (id, path) in skills {
+        if excluded(&pack.allowed_skills, id) {
+            findings.push(finding(
+                "allowed-skills",
+                limit,
+                path,
+                id,
+                format!("Skill '{id}' is outside the allowlist"),
+            ));
+        }
+        if pack.denied_skills.contains(id) {
+            findings.push(finding(
+                "denied-skills",
+                Severity::Error,
+                path,
+                id,
+                format!("Skill '{id}' is denied"),
+            ));
+        }
+    }
+    for id in &pack.required_skills {
+        let path = format!(".agents/skills/{id}/SKILL.md");
+        if !regular_input(root, &path) && !regular_input(root, &format!(".agents/skills/{id}.md")) {
+            findings.push(finding(
+                "required-skills",
+                Severity::Error,
+                &path,
+                id,
+                format!("Missing required skill '{id}'"),
+            ));
+        }
+    }
+}
+
+/// Evaluate an in-memory pack against a config.
+pub fn evaluate_policy(policy: &PolicyPack, config: &Config, project_root: &Path) -> PolicyReport {
+    Evaluation {
+        root: project_root,
+        config,
+        origins: &BTreeMap::new(),
+        source: ".agents/agentsync.toml",
+        plugins: OnceCell::new(),
+        skills: OnceCell::new(),
+    }
+    .evaluate("policy", policy)
 }
 
 /// Get the policies directory for a project.
@@ -377,39 +777,49 @@ pub fn policies_dir_for_project(project_root: &Path) -> PathBuf {
 
 /// Evaluate all policy packs against a config.
 pub fn evaluate_all_policies(project_root: &Path, config: &Config) -> Result<Vec<PolicyReport>> {
-    let policies_dir = policies_dir_for_project(project_root);
-    let mut reports = Vec::new();
-
-    if !policies_dir.exists() {
-        return Ok(reports);
-    }
-
-    let policy_names = list_policies(&policies_dir)?;
-    for name in policy_names {
-        let policy = match load_policy(&policies_dir, &name) {
-            Ok(p) => p,
-            Err(e) => {
-                let diagnostics = vec![Diagnostic {
-                    rule_id: "policy-parse".to_string(),
-                    target: None,
-                    severity: Severity::Error,
-                    source_path: format!(".agents/policies/{}.toml", name),
-                    span: None,
-                    message: format!("Failed to parse policy: {}", e),
-                    evidence: None,
-                    fingerprint: format!("policy-parse:{}", name),
-                }];
-                reports.push(PolicyReport::from_diagnostics(name, diagnostics));
-                continue;
-            }
-        };
-        let report = evaluate_policy(&policy, config, project_root);
-        reports.push(report);
-    }
-
-    Ok(reports)
+    let names = list_policies(&policies_dir_for_project(project_root))?;
+    evaluate_resolved_policies(project_root, config, &BTreeMap::new(), &names)
 }
 
+/// Check every listed pack independently. A later pack cannot cancel another pack's findings.
+pub fn evaluate_resolved_policies(
+    root: &Path,
+    config: &Config,
+    origins: &BTreeMap<String, String>,
+    names: &[String],
+) -> Result<Vec<PolicyReport>> {
+    let dir = policies_dir_for_project(root);
+    let source = if root.join(".agents/agentsync.toml").try_exists()? {
+        ".agents/agentsync.toml"
+    } else {
+        "agentsync.toml"
+    };
+    let context = Evaluation {
+        root,
+        config,
+        origins,
+        source,
+        plugins: OnceCell::new(),
+        skills: OnceCell::new(),
+    };
+    let mut reports = Vec::new();
+    for name in names {
+        reports.push(match load_policy(&dir, name) {
+            Ok(pack) => context.evaluate(name, &pack),
+            Err(e) => PolicyReport::from_diagnostics(
+                name.clone(),
+                vec![finding(
+                    "policy-parse",
+                    Severity::Error,
+                    &format!(".agents/policies/{name}.toml"),
+                    name,
+                    e.to_string(),
+                )],
+            ),
+        });
+    }
+    Ok(reports)
+}
 #[cfg(test)]
 mod tests {
     use super::*;

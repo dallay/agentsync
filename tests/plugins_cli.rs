@@ -315,3 +315,44 @@ fn environment_lock_tracks_plugin_pins_and_requires_local_snapshots() {
     assert_eq!(fs::read_to_string(path).unwrap(), initial);
     assert!(!root.join("marketplace").exists());
 }
+
+#[test]
+fn policy_checks_approved_plugin_servers_without_materializing_or_fetching() {
+    let project = setup_project();
+    let root = project.path();
+    assert!(
+        run_plugin(&project, &["add", "internal/engineering"])
+            .status
+            .success()
+    );
+    fs::create_dir(root.join(".agents/policies")).unwrap();
+    fs::write(
+        root.join(".agents/policies/team.toml"),
+        "schema_version=2\ndenied_mcp_servers=['plugin/internal/engineering/safe-fixture']",
+    )
+    .unwrap();
+    let check = || {
+        Command::new(env!("CARGO_BIN_EXE_agentsync"))
+            .current_dir(root)
+            .args(["policy", "check", "--json"])
+            .output()
+            .unwrap()
+    };
+    let out = check();
+    assert_eq!(out.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        report["reports"][0]["diagnostics"][0]["rule_id"],
+        "denied-mcp-servers"
+    );
+    fs::rename(root.join("marketplace"), root.join("missing")).unwrap();
+    let out = check();
+    assert_eq!(out.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        report["reports"][0]["diagnostics"][0]["rule_id"],
+        "plugin-inventory"
+    );
+    assert!(!root.join("marketplace").exists());
+    assert!(!root.join(".mcp.json").exists());
+}

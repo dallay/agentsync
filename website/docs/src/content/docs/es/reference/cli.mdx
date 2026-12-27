@@ -447,6 +447,65 @@ agentsync plugin remove <MARKETPLACE/PLUGIN> [--json]
 
 Las declaraciones MCP de plugins se generan durante el flujo normal de `agentsync apply`. Se identifican con el espacio de nombres `plugin/<marketplace>/<plugin>/<server>` y AgentSync nunca inicia esos servidores.
 
+### `policy`
+
+```sh
+agentsync policy list --json
+agentsync policy check --project-root . --json
+```
+
+Lista los archivos de `.agents/policies/` o comprueba todos los packs TOML con los perfiles
+activos. `agentsync policy` sigue ejecutando la comprobación. Ambos comandos funcionan sin
+red, omiten la búsqueda de actualizaciones y dejan el proyecto intacto. Guarda cada pack en
+un archivo como `.agents/policies/team.toml`.
+
+```toml
+schema_version = 2
+allowed_agents = ["codex"]
+required_skills = ["review"]
+denied_skills = ["legacy"]
+allowed_mcp_servers = ["docs"]
+allowed_source_hosts = ["docs.example.org"]
+required_instructions = [".agents/AGENTS.md"]
+required_targets = ["instructions"]
+max_mcp_servers = 1
+guidance = "Team writing guide"
+
+[expected_destinations.codex]
+instructions = "AGENTS.md"
+```
+
+`allowed_source_hosts` requiere el esquema 2; las versiones actuales lo rechazan en el esquema 1. Las
+versiones anteriores de AgentSync ignoran los campos de política desconocidos y pueden devolver éxito
+sin aplicar esta regla. Fija en CI una versión exacta que admita el esquema 2. Revierte juntos el
+binario y los packs de políticas.
+
+Cada pack se evalúa por separado en orden de nombre. Una denegación prevalece aunque otro
+pack permita la misma entrada. Un perfil puede cambiar la configuración pero no eximirla de
+una regla. Para una excepción, modifica el pack de origen en un commit revisado y documenta
+allí el motivo.
+
+- El esquema 2 trata como errores los incumplimientos de listas de permitidos, denegaciones,
+  límites, requisitos y destinos. Una lista de permitidos vacía no restringe. Los límites
+  cuentan las entradas configuradas. Se comprueban los servidores MCP aprobados de plugins
+  mediante copias locales. Si no se puede verificar el inventario, falla la comprobación.
+- El esquema 1 se usa por defecto. Conserva los avisos para listas de skills y MCP permitidos,
+  límites y `require_agent_targets`. La falta de descripción con `require_agent_descriptions`
+  es informativa. Incumplir la lista de agentes permitidos o una denegación produce un error.
+- `allowed_source_hosts` exige coincidencia exacta del host para URL de MCP y mercados remotos
+  de plugins. No se conecta a esos destinos. Las instrucciones deben ser archivos regulares
+  dentro del proyecto. Las skills requeridas se buscan en `.agents/skills/ID/SKILL.md`
+  o `.agents/skills/ID.md`. `required_targets` se aplica a agentes habilitados. Los destinos
+  se verifican antes de crear enlaces. Usa rutas con barras `/` y sin componentes `..`.
+- `guidance` es una etiqueta pública de orientación. Genera un aviso sin descargar
+  documentos ni certificar el comportamiento del modelo o el cumplimiento de normas de estilo.
+- Campos desconocidos, versiones incompatibles y packs desactivados con `enabled = false`
+  producen errores. Sin packs no se aplican reglas. El esquema JSON 1 devuelve `policies`
+  al listar y `passed` con `reports` al comprobar. Cada informe identifica el pack y cada
+  hallazgo su regla, gravedad, objetivo y ruta de origen relativa. Los errores operativos
+  devuelven `passed: false` y `error`. El comando termina con 0 si pasa, 1 si hay errores
+  de validación o entrada y 2 si los argumentos de la CLI son inválidos.
+
 ### `lock`
 
 ```sh
