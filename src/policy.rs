@@ -184,6 +184,7 @@ pub fn load_policy(dir: &Path, name: &str) -> Result<PolicyPack> {
         fs::symlink_metadata(&path)?.is_file(),
         "Policy must be a regular file"
     );
+    // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- The name is one safe component under the fixed policy directory, and symlink files are rejected.
     let content = fs::read_to_string(path).context("Cannot read policy")?;
     let pack: PolicyPack = toml::from_str(&content).map_err(|e| {
         let line = e.span().map(|span| {
@@ -233,6 +234,7 @@ pub fn list_policies(dir: &Path) -> Result<Vec<String>> {
         return Ok(Vec::new());
     }
     let mut names = Vec::new();
+    // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- The CLI supplies the policy directory below the canonical selected project root; this only enumerates names.
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -301,6 +303,7 @@ fn installed_skills(root: &Path) -> Result<BTreeMap<String, String>> {
     if !check_directory(&root.join(".agents"))? || !check_directory(&dir)? {
         return Ok(skills);
     }
+    // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- The directory is fixed under the project root and checked without following symlinks; entries are names and file types only.
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry
