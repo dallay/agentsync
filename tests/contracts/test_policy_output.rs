@@ -1,6 +1,9 @@
 use serde_json::Value;
 use std::{
+    collections::BTreeMap,
     fs,
+    net::TcpListener,
+    path::{Path, PathBuf},
     process::{Command, Output},
 };
 use tempfile::TempDir;
@@ -59,6 +62,35 @@ fn json(out: &Output) -> Value {
         assert!(!String::from_utf8_lossy(stream).contains("POLICY_SECRET_CANARY"));
     }
     serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{out:?}"))
+}
+
+fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    fn visit(root: &Path, directory: &Path, entries: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        for entry in fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            let relative = path.strip_prefix(root).unwrap().to_owned();
+            let metadata = fs::symlink_metadata(&path).unwrap();
+            if metadata.is_symlink() {
+                entries.insert(
+                    relative,
+                    fs::read_link(&path)
+                        .unwrap()
+                        .to_string_lossy()
+                        .as_bytes()
+                        .to_vec(),
+                );
+            } else if metadata.is_dir() {
+                entries.insert(relative, b"directory".to_vec());
+                visit(root, &path, entries);
+            } else {
+                entries.insert(relative, fs::read(&path).unwrap());
+            }
+        }
+    }
+
+    let mut entries = BTreeMap::new();
+    visit(root, root, &mut entries);
+    entries
 }
 
 #[test]
@@ -289,4 +321,77 @@ fn policy_does_not_follow_instruction_links() {
         json(&out)["reports"][0]["diagnostics"][0]["rule_id"],
         "required-instructions"
     );
+}
+
+#[test]
+fn policy_cli_does_not_connect_to_declared_mcp_urls_or_change_project_files() {
+    let dir = fixture();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    fs::write(
+        dir.path().join(".agents/profiles/dev.toml"),
+        format!("schema_version=1\n[mcp_servers.extra]\nurl='http://{address}/health'"),
+    )
+    .unwrap();
+    policy(
+        &dir,
+        "offline",
+        &format!(
+            "schema_version=2\nallowed_source_hosts=['{}']",
+            address.ip()
+        ),
+    );
+    let before = snapshot(dir.path());
+
+    let out = run(&dir, &["check", "--json"]);
+
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(snapshot(dir.path()), before);
+    assert!(matches!(
+        listener.accept(),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+    ));
+}
+
+#[test]
+fn policy_checks_marketplace_hosts_without_selected_plugins() {
+    for schema_version in [1, 2] {
+        let dir = fixture();
+        fs::write(
+            dir.path().join("agentsync.toml"),
+            r#"
+[profiles]
+active = ["dev"]
+[agents.codex]
+enabled = true
+[mcp]
+enabled = true
+[plugins]
+enabled = false
+[plugins.marketplaces.untrusted]
+source = "https://untrusted.invalid/marketplace.git"
+"#,
+        )
+        .unwrap();
+        policy(
+            &dir,
+            "team",
+            &format!("schema_version={schema_version}\nallowed_source_hosts=['example.invalid']"),
+        );
+
+        let out = run(&dir, &["check", "--json"]);
+
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "schema {schema_version}: {out:?}"
+        );
+        let report = json(&out);
+        let diagnostics = report["reports"][0]["diagnostics"].as_array().unwrap();
+        assert_eq!(diagnostics.len(), 1, "schema {schema_version}: {report}");
+        assert_eq!(diagnostics[0]["rule_id"], "allowed-source-hosts");
+        assert_eq!(diagnostics[0]["source_path"], "agentsync.toml");
+        assert_eq!(diagnostics[0]["target"], "plugins.marketplaces.untrusted");
+    }
 }

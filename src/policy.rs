@@ -502,6 +502,17 @@ impl Evaluation<'_> {
             servers.insert(id.clone());
         }
         let plugins = &self.config.plugins;
+        for (id, market) in &plugins.marketplaces {
+            if market.source.contains("://") {
+                check_host(
+                    pack,
+                    &market.source,
+                    self.source,
+                    &format!("plugins.marketplaces.{id}"),
+                    findings,
+                );
+            }
+        }
         if plugins.enabled && !plugins.selections.is_empty() && pack.schema_version == STRICT_SCHEMA
         {
             let inventory = self.plugins.get_or_init(|| {
@@ -552,17 +563,6 @@ impl Evaluation<'_> {
                             servers.insert(plugin.name.clone());
                         }
                     }
-                }
-            }
-            for (id, market) in &plugins.marketplaces {
-                if market.source.contains("://") {
-                    check_host(
-                        pack,
-                        &market.source,
-                        self.source,
-                        &format!("plugins.marketplaces.{id}"),
-                        findings,
-                    );
                 }
             }
         }
