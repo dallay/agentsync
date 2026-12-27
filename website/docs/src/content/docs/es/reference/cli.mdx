@@ -476,8 +476,9 @@ instructions = "AGENTS.md"
 ```
 
 `allowed_source_hosts` requiere el esquema 2; las versiones actuales lo rechazan en el esquema 1. Las
-versiones anteriores de AgentSync no admiten el esquema 2 y no pueden aplicar esta regla. Fija en CI
-una CLI compatible con el esquema 2 y revierte juntos el binario y los packs de políticas.
+versiones anteriores de AgentSync ignoran los campos de política desconocidos y pueden devolver éxito
+sin aplicar esta regla. Fija en CI una versión exacta que admita el esquema 2. Revierte juntos el
+binario y los packs de políticas.
 
 Cada pack se evalúa por separado en orden de nombre. Una denegación prevalece aunque otro
 pack permita la misma entrada. Un perfil puede cambiar la configuración pero no eximirla de

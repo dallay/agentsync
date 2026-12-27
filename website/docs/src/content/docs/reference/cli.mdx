@@ -539,8 +539,8 @@ instructions = "AGENTS.md"
 ```
 
 `allowed_source_hosts` requires schema 2; current validators reject it in schema 1. Older AgentSync
-releases do not support schema 2 and cannot enforce this rule. Pin a schema-2-capable CLI in CI, and
-roll back the binary and policy packs together.
+releases ignore unknown policy fields and can return success without enforcing this rule. Pin an
+exact release that supports schema 2 in CI. Roll back the binary and policy packs together.
 
 Each pack is evaluated independently in filename order. A denial in any pack wins.
 A profile can change configuration but cannot waive a policy. To make an exception,
