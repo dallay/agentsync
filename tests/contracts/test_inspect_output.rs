@@ -1817,7 +1817,8 @@ fn inspect_json_is_stable_read_only_and_secret_safe() {
     assert_eq!(first.stdout, second.stdout);
     assert!(first.stderr.is_empty());
     let value: Value = serde_json::from_slice(&first.stdout).unwrap();
-    assert_eq!(value["schema_version"], 3);
+    assert_eq!(value["schema_version"], 4);
+    assert!(value["adapter_reports"].as_array().unwrap().is_empty());
     assert_eq!(value["scope"], "agentsync-managed");
     assert!(
         value["scope_notice"]

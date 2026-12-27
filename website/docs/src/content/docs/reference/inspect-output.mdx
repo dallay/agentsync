@@ -1,6 +1,6 @@
 ---
 title: Inspect Output
-description: Stable JSON v3 contract for agentsync inspect.
+description: Stable JSON v4 contract for agentsync inspect.
 ---
 
 # `agentsync inspect --json` output
@@ -10,11 +10,12 @@ configuration and filesystem tree. It contains no timestamp.
 
 ## Envelope
 
-- `schema_version`: JSON contract version (`3`).
+- `schema_version`: JSON contract version (`4`).
 - `scope`: always `agentsync-managed`.
 - `agent`: selected configured assistant identifier (lowercase for an unconfigured identifier).
 - `items`: configured instruction, skill, command, and other targets.
 - `mcp`: AgentSync-managed MCP declarations, plugin contributions, and existing destination names. It includes `config_exists`, which is `true` when the resolved MCP destination is a regular file. Optional `mcp.profile` identifies the profile that contributed global MCP settings. For a natively supported MCP agent, `inspect` reports this state even when `[agents.<id>]` is absent; `items` is empty in that case.
+- `adapter_reports`: field-level compatibility reports for configured canonical definitions and documented provider schemas; an empty array means no reportable definitions or schema.
 - `diagnostics`: sorted typed findings.
 - `scope_notice`: explicit boundary from provider runtime-effective configuration.
 
@@ -33,10 +34,27 @@ Item states are:
 - `projected`: source exists but the destination is not materialized.
 - `observed`: the materialized destination matches the projection.
 - `conflicted`: the materialized destination differs from the projection, or a collision exists.
-- `unsupported`: reserved for a future capability-specific projection; current v3 reports do not assign this state to targets or items.
+- `unsupported`: reserved for a future capability-specific projection; current v4 reports do not assign this state to targets or items.
 
-`provider_support: "unknown"` means the report does not assert that the provider natively supports
-the semantic capability. This is deliberate; `inspect` does not implement cross-provider adapters.
+`provider_support: "unknown"` means the target projection does not assert that the provider natively
+supports the semantic capability. `adapter_reports` is separate and evaluates canonical agent fields
+against dated schema profiles; it does not detect or claim the installed provider runtime version.
+
+## Adapter reports
+
+Each adapter report contains `definition_id`, `definition_schema_version`, `provider`, `schema_id`,
+`verified_on`, `documentation_url`, `runtime_version`, `disposition`, `loss_count`, and `fields`.
+`schema_id`, `verified_on`, and `documentation_url` are `null` when no documented schema profile is
+available. `runtime_version` is always `null` for offline inspection. Each field entry contains the
+canonical `field`, nullable `target_field`, `disposition`, and nullable `reason`.
+
+Report-level dispositions are `compatible`, `review-required`, `incompatible`, and `unknown`. An
+unknown report assigns `unknown` to every configured field instead of omitting the definition.
+
+Field dispositions are `translated`, `defaulted`, `omitted`, `incompatible`, `requires-human-review`,
+and `unknown`. `loss_count` counts fields that are omitted, incompatible, require review, or have
+unknown support; exact translations and provider defaults do not count as losses. The report does not
+include instruction-file contents or write generated native files.
 
 ## Diagnostics
 

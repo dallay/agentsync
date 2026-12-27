@@ -8,6 +8,7 @@ use colored::Colorize;
 use std::env;
 use std::path::{Path, PathBuf};
 
+use agentsync::adapters::{AdapterReport, adapter_reports_for_provider};
 use agentsync::logging::LogFormat;
 use agentsync::{
     Linker, PluginApplyMode, PluginManager, SyncOptions, SyncResult, config::Config, gitignore,
@@ -35,7 +36,10 @@ use output::{
 };
 
 fn should_spawn_update_check(command: &Commands) -> bool {
-    if matches!(command, Commands::Apply { offline: true, .. }) {
+    if matches!(
+        command,
+        Commands::Apply { offline: true, .. } | Commands::Apply { dry_run: true, .. }
+    ) {
         return false;
     }
     // `skill list` and `skill test` are read-only, offline operations.
@@ -544,6 +548,32 @@ fn handle_apply(args: ApplyArgs) -> Result<()> {
         }
         Err(error) => return Err(error),
     };
+    let adapter_reports = if args.dry_run {
+        let target_agents = args.agents.clone().unwrap_or_else(|| {
+            if config.default_agents.is_empty() {
+                config
+                    .agents
+                    .iter()
+                    .filter(|(_, agent)| agent.enabled)
+                    .map(|(name, _)| name.clone())
+                    .collect()
+            } else {
+                config.default_agents.clone()
+            }
+        });
+        let target_agents = target_agents
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        let project_root = Config::project_root(&config_path);
+        target_agents
+            .iter()
+            .flat_map(|agent| {
+                adapter_reports_for_provider(&config.agent_definitions, agent, &project_root)
+            })
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     let plugin_manager = PluginManager::new(
         Config::project_root(&config_path),
         config_path.clone(),
@@ -558,6 +588,7 @@ fn handle_apply(args: ApplyArgs) -> Result<()> {
     if args.dry_run {
         print_lines(&render_dry_run_notice(use_color));
         println!();
+        print_adapter_reports(&adapter_reports);
     }
     let clean_result = if args.clean {
         print_lines(&render_clean_phase_with_color(args.dry_run, use_color));
@@ -624,6 +655,51 @@ fn handle_apply(args: ApplyArgs) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn print_adapter_reports(reports: &[AdapterReport]) {
+    if reports.is_empty() {
+        return;
+    }
+
+    println!("Adapter compatibility");
+    for report in reports {
+        println!(
+            "  {} -> {} ({})",
+            report.definition_id,
+            report.provider,
+            report.schema_id.as_deref().unwrap_or("unknown schema")
+        );
+        println!(
+            "    Verified: {}; runtime version: not detected",
+            report.verified_on.as_deref().unwrap_or("not verified")
+        );
+        println!(
+            "    Result: {} ({} field loss/review item(s))",
+            report.disposition.as_str(),
+            report.loss_count
+        );
+        for field in &report.fields {
+            if matches!(
+                field.disposition,
+                agentsync::adapters::FieldDisposition::Translated
+                    | agentsync::adapters::FieldDisposition::Defaulted
+            ) {
+                continue;
+            }
+            println!(
+                "    - {}: {}{}",
+                field.field.as_str(),
+                field.disposition.as_str(),
+                field
+                    .reason
+                    .as_ref()
+                    .map(|reason| format!(" — {reason}"))
+                    .unwrap_or_default()
+            );
+        }
+    }
+    println!();
 }
 
 fn handle_apply_gitignore(
@@ -1290,16 +1366,16 @@ mod tests {
         assert!(should_spawn_update_check(&online.command));
         let dry_run = Cli::try_parse_from(["agentsync", "apply", "--dry-run"])
             .expect("apply --dry-run should parse");
-        assert!(should_spawn_update_check(&dry_run.command));
+        assert!(!should_spawn_update_check(&dry_run.command));
     }
 
     #[test]
     fn update_check_decision_matches_command_contract() {
-        // Only offline or read-only commands must avoid the background update check.
+        // Offline, read-only, and dry-run commands must avoid the background update check.
         let cases: [(&[&str], bool); 54] = [
             (&["agentsync", "apply"], true),
             (&["agentsync", "apply", "--offline"], false),
-            (&["agentsync", "apply", "--dry-run"], true),
+            (&["agentsync", "apply", "--dry-run"], false),
             (&["agentsync", "apply", "--agents", "claude"], true),
             (&["agentsync", "apply", "--config", "agentsync.toml"], true),
             (&["agentsync", "clean"], true),
@@ -1406,6 +1482,7 @@ mod tests {
             default_agents: default_agents.into_iter().map(str::to_string).collect(),
             profiles: Default::default(),
             agents: map,
+            agent_definitions: Default::default(),
             gitignore: Default::default(),
             mcp: Default::default(),
             mcp_servers: Default::default(),

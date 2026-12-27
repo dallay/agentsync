@@ -51,6 +51,10 @@ pub struct Config {
     #[serde(default)]
     pub agents: BTreeMap<String, AgentConfig>,
 
+    /// Canonical custom-agent definitions used by versioned native adapters.
+    #[serde(default)]
+    pub agent_definitions: AgentDefinitions,
+
     /// Settings for managing the project's `.gitignore` file.
     #[serde(default)]
     pub gitignore: GitignoreConfig,
@@ -104,6 +108,7 @@ impl Default for Config {
             default_agents: Vec::new(),
             profiles: ProfileSelection::default(),
             agents: BTreeMap::new(),
+            agent_definitions: AgentDefinitions::default(),
             gitignore: GitignoreConfig::default(),
             mcp: McpGlobalConfig::default(),
             mcp_servers: BTreeMap::new(),
@@ -391,8 +396,38 @@ impl Config {
 
         let config: Config = toml::from_str(&content)
             .with_context(|| format!("Failed to parse config file: {}", path.display()))?;
+        config.validate_agent_definitions()?;
 
         Ok(config)
+    }
+
+    fn validate_agent_definitions(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.agent_definitions.schema_version == 1,
+            "Unsupported agent definitions schema version: {}",
+            self.agent_definitions.schema_version
+        );
+        for (id, definition) in &self.agent_definitions.definitions {
+            anyhow::ensure!(
+                safe_agent_definition_id(id),
+                "Invalid agent definition ID '{id}'"
+            );
+            anyhow::ensure!(
+                !definition.name.trim().is_empty()
+                    && !definition.name.chars().any(char::is_control),
+                "Invalid name for agent definition '{id}'"
+            );
+            anyhow::ensure!(
+                !definition.description.trim().is_empty()
+                    && !definition.description.chars().any(char::is_control),
+                "Invalid description for agent definition '{id}'"
+            );
+            anyhow::ensure!(
+                safe_agent_instruction_path(&definition.instructions_source),
+                "Invalid instructions source for agent definition '{id}'"
+            );
+        }
+        Ok(())
     }
 
     /// Find configuration file by searching up from current directory
@@ -503,6 +538,118 @@ impl Config {
     pub fn known_ignore_patterns(agent_name: &str) -> &'static [&'static str] {
         agent_ids::known_ignore_patterns(agent_name)
     }
+}
+
+fn safe_agent_definition_id(value: &str) -> bool {
+    !value.is_empty()
+        && !matches!(value, "." | "..")
+        && !value.ends_with('.')
+        && value
+            .chars()
+            .all(|character| character.is_alphanumeric() || matches!(character, '-' | '_' | '.'))
+}
+
+fn safe_agent_instruction_path(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('/')
+        && !value.starts_with('\\')
+        && !value.contains(['\\', ':'])
+        && value.split('/').all(|component| {
+            !component.is_empty()
+                && !matches!(component, "." | "..")
+                && !component.ends_with(' ')
+                && !component.ends_with('.')
+                && !component.chars().any(char::is_control)
+        })
+}
+
+fn default_agent_definitions_schema_version() -> u32 {
+    1
+}
+
+/// Versioned, vendor-neutral agent definitions.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct AgentDefinitions {
+    /// Schema version for the canonical definition section.
+    #[serde(default = "default_agent_definitions_schema_version")]
+    pub schema_version: u32,
+    /// Definitions keyed by a stable project-local identifier.
+    #[serde(default)]
+    pub definitions: BTreeMap<String, AgentDefinition>,
+}
+
+impl Default for AgentDefinitions {
+    fn default() -> Self {
+        Self {
+            schema_version: default_agent_definitions_schema_version(),
+            definitions: BTreeMap::new(),
+        }
+    }
+}
+
+/// A provider-neutral custom-agent definition.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct AgentDefinition {
+    /// Display name used by the target provider.
+    pub name: String,
+    /// Short description of the agent's task.
+    pub description: String,
+    /// Whether the definition runs as a primary agent, subagent, or either.
+    pub role: AgentRole,
+    /// Project-relative Markdown file containing the agent instructions.
+    pub instructions_source: String,
+    /// Additional permission policy applied to this definition.
+    #[serde(default)]
+    pub permission_policy: AgentPermissionPolicy,
+    /// Optional provider-specific metadata reported by adapters.
+    #[serde(default)]
+    pub metadata: AgentMetadata,
+}
+
+/// Portable execution role for a custom agent.
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentRole {
+    /// Runs as the primary agent for a session.
+    Primary,
+    /// Runs only as a child agent.
+    Subagent,
+    /// Can run as a primary agent or a child agent.
+    #[serde(rename = "all")]
+    Either,
+}
+
+/// Explicitly bounded permissions for a custom agent.
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentPermissionPolicy {
+    /// Use the parent session's permission policy without adding access.
+    #[default]
+    Inherit,
+    /// Allow read access only.
+    ReadOnly,
+    /// Allow writes within the workspace.
+    WorkspaceWrite,
+}
+
+/// Provider-specific metadata recognized by the adapter matrix.
+#[derive(Debug, Deserialize, Clone, Default)]
+#[serde(deny_unknown_fields)]
+pub struct AgentMetadata {
+    /// Provider-qualified model identifier.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Model reasoning level when supported by the provider.
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    /// Maximum agent turns or steps when supported by the provider.
+    #[serde(default)]
+    pub max_steps: Option<u32>,
+    /// Whether the agent is hidden from normal listings when supported.
+    #[serde(default)]
+    pub hidden: Option<bool>,
 }
 
 fn config_directory(config_path: &Path) -> &Path {

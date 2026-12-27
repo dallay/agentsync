@@ -1,6 +1,6 @@
 ---
 title: Salida de inspect
-description: Contrato estable JSON v3 para la salida de agentsync inspect.
+description: Contrato estable JSON v4 para la salida de agentsync inspect.
 ---
 
 # Salida de `agentsync inspect --json`
@@ -9,11 +9,12 @@ description: Contrato estable JSON v3 para la salida de agentsync inspect.
 
 ## Estructura principal
 
-- `schema_version`: versión del contrato JSON (`3`).
+- `schema_version`: versión del contrato JSON (`4`).
 - `scope`: siempre `agentsync-managed`.
 - `agent`: identificador del asistente configurado seleccionado (en minúsculas si no está configurado).
 - `items`: destinos configurados de instrucciones, skills, comandos y otros elementos.
 - `mcp`: declaraciones MCP administradas por AgentSync, contribuciones de plugins y nombres de destinos existentes. Incluye `config_exists`, que es `true` cuando el destino MCP resuelto es un archivo regular. El `mcp.profile` opcional identifica el perfil que aportó la configuración MCP global. Para un agente con soporte MCP nativo, `inspect` informa este estado aunque falte `[agents.<id>]`; en ese caso, `items` queda vacío.
+- `adapter_reports`: informes de compatibilidad por campo para definiciones canónicas configuradas y esquemas documentados de proveedores; un arreglo vacío indica que no hay definiciones o esquemas que informar.
 - `diagnostics`: hallazgos tipados y ordenados.
 - `scope_notice`: límite explícito frente a la configuración efectiva del proveedor en tiempo de ejecución.
 
@@ -25,9 +26,17 @@ Los estados de los elementos son:
 - `projected`: existe la fuente, pero el destino todavía no está materializado.
 - `observed`: el destino materializado coincide con la proyección.
 - `conflicted`: el destino materializado difiere de la proyección o existe una colisión.
-- `unsupported`: reservado para una futura proyección específica de capacidades; los informes v3 actuales no asignan este estado a destinos ni elementos.
+- `unsupported`: reservado para una futura proyección específica de capacidades; los informes v4 actuales no asignan este estado a destinos ni elementos.
 
-`provider_support: "unknown"` significa que el informe no afirma que el proveedor admita nativamente la capacidad semántica. Es intencional: `inspect` no implementa adaptadores entre proveedores.
+`provider_support: "unknown"` significa que la proyección del destino no afirma que el proveedor admita nativamente la capacidad semántica. `adapter_reports` es independiente y evalúa campos canónicos contra perfiles de esquema fechados; no detecta ni afirma la versión instalada del runtime del proveedor.
+
+## Informes de adaptadores
+
+Cada informe de adaptador contiene `definition_id`, `definition_schema_version`, `provider`, `schema_id`, `verified_on`, `documentation_url`, `runtime_version`, `disposition`, `loss_count` y `fields`. `schema_id`, `verified_on` y `documentation_url` son `null` si no existe un perfil de esquema documentado. `runtime_version` siempre es `null` en la inspección sin conexión. Cada elemento de campo contiene `field` canónico, `target_field` anulable, `disposition` y `reason` anulable.
+
+Las disposiciones del informe son `compatible`, `review-required`, `incompatible` y `unknown`. Un informe desconocido asigna `unknown` a cada campo configurado en lugar de omitir la definición.
+
+Las disposiciones de campos son `translated`, `defaulted`, `omitted`, `incompatible`, `requires-human-review` y `unknown`. `loss_count` cuenta los campos omitidos, incompatibles, que requieren revisión o cuyo soporte es desconocido; las traducciones exactas y los valores predeterminados del proveedor no cuentan como pérdidas. El informe no incluye el contenido de los archivos de instrucciones ni escribe archivos nativos generados.
 
 ## Diagnósticos
 

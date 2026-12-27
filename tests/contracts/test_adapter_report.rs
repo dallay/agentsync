@@ -1,0 +1,363 @@
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+use tempfile::TempDir;
+
+fn project() -> TempDir {
+    project_for("codex")
+}
+
+fn project_for(provider: &str) -> TempDir {
+    let project = TempDir::new().unwrap();
+    std::fs::create_dir_all(project.path().join(".agents/agent-definitions")).unwrap();
+    std::fs::write(
+        project.path().join(".agents/agent-definitions/reviewer.md"),
+        "Review source changes without editing files.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.path().join(".agents/agentsync.toml"),
+        format!(
+            r#"
+[agents.{provider}]
+enabled = true
+
+[agent_definitions]
+schema_version = 1
+
+[agent_definitions.definitions.reviewer]
+name = "reviewer"
+description = "Reviews source changes"
+role = "subagent"
+instructions_source = ".agents/agent-definitions/reviewer.md"
+permission_policy = "read-only"
+
+[agent_definitions.definitions.reviewer.metadata]
+model = "anthropic/claude-sonnet-5-5"
+"#
+        ),
+    )
+    .unwrap();
+    project
+}
+
+fn inspect(project: &TempDir) -> Output {
+    inspect_for(project, "codex")
+}
+
+fn inspect_for(project: &TempDir, agent: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_agentsync"))
+        .current_dir(project.path())
+        .args(["inspect", "--agent", agent, "--json", "--project-root"])
+        .arg(project.path())
+        .output()
+        .unwrap()
+}
+
+fn apply_dry_run(project: &TempDir) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_agentsync"))
+        .current_dir(project.path())
+        .args(["apply", "--dry-run", "--offline", "--project-root"])
+        .arg(project.path())
+        .output()
+        .unwrap()
+}
+
+fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    fn visit(root: &Path, directory: &Path, entries: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        for entry in fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            let relative = path.strip_prefix(root).unwrap().to_owned();
+            let metadata = fs::symlink_metadata(&path).unwrap();
+            if metadata.is_symlink() {
+                entries.insert(
+                    relative,
+                    fs::read_link(path)
+                        .unwrap()
+                        .to_string_lossy()
+                        .as_bytes()
+                        .to_vec(),
+                );
+            } else if metadata.is_dir() {
+                entries.insert(relative, b"directory".to_vec());
+                visit(root, &path, entries);
+            } else {
+                entries.insert(relative, fs::read(path).unwrap());
+            }
+        }
+    }
+
+    let mut entries = BTreeMap::new();
+    visit(root, root, &mut entries);
+    entries
+}
+
+fn field<'a>(report: &'a Value, name: &str) -> &'a Value {
+    report["adapter_reports"][0]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|field| field["field"] == name)
+        .unwrap_or_else(|| panic!("missing {name} field in {report}"))
+}
+
+#[test]
+fn inspect_reports_versioned_field_support_without_writing_generated_files() {
+    let project = project();
+    let before = std::fs::read(project.path().join(".agents/agentsync.toml")).unwrap();
+
+    let output = inspect(&project);
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["schema_version"], json!(4));
+    assert_eq!(report["adapter_reports"].as_array().unwrap().len(), 1);
+    let adapter = &report["adapter_reports"][0];
+    assert_eq!(adapter["definition_id"], "reviewer");
+    assert_eq!(adapter["provider"], "codex");
+    assert_eq!(adapter["schema_id"], "codex-custom-agent-toml-2026-12-27");
+    assert_eq!(adapter["definition_schema_version"], 1);
+    assert_eq!(adapter["verified_on"], "2026-12-27");
+    assert_eq!(adapter["runtime_version"], Value::Null);
+    assert_eq!(field(&report, "name")["disposition"], "translated");
+    assert_eq!(field(&report, "description")["disposition"], "translated");
+    assert_eq!(field(&report, "role")["disposition"], "defaulted");
+    assert_eq!(
+        field(&report, "instructions")["disposition"],
+        "requires-human-review"
+    );
+    assert_eq!(field(&report, "permissions")["disposition"], "incompatible");
+    assert_eq!(field(&report, "model")["disposition"], "incompatible");
+    assert!(
+        !String::from_utf8_lossy(&output.stdout)
+            .contains("Review source changes without editing files")
+    );
+    assert_eq!(
+        std::fs::read(project.path().join(".agents/agentsync.toml")).unwrap(),
+        before
+    );
+    assert!(!project.path().join(".agents/generated-adapters").exists());
+}
+
+#[test]
+fn inspect_reports_codex_primary_role_as_incompatible() {
+    let project = project();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    let config = std::fs::read_to_string(&config_path)
+        .unwrap()
+        .replace("role = \"subagent\"", "role = \"primary\"");
+    std::fs::write(config_path, config).unwrap();
+
+    let output = inspect(&project);
+
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(field(&report, "role")["disposition"], "incompatible");
+    assert_eq!(report["adapter_reports"][0]["disposition"], "incompatible");
+}
+
+#[test]
+fn inspect_rejects_unsupported_agent_definition_schema_versions() {
+    let project = project();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    let config = std::fs::read_to_string(&config_path)
+        .unwrap()
+        .replace("schema_version = 1", "schema_version = 99");
+    std::fs::write(config_path, config).unwrap();
+
+    let output = inspect(&project);
+
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("Unsupported agent definitions schema version")
+    );
+}
+
+#[test]
+fn inspect_rejects_instruction_sources_outside_the_project_root() {
+    let project = project();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    let config = std::fs::read_to_string(&config_path)
+        .unwrap()
+        .replace(".agents/agent-definitions/reviewer.md", "../../outside.md");
+    std::fs::write(config_path, config).unwrap();
+
+    let output = inspect(&project);
+
+    assert!(!output.status.success());
+    let output_text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output_text.contains("Invalid instructions source"),
+        "{output_text}"
+    );
+}
+
+#[test]
+fn inspect_rejects_unknown_agent_definition_fields() {
+    let project = project();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    let config = std::fs::read_to_string(&config_path).unwrap().replace(
+        "permission_policy = \"read-only\"",
+        "permisions = \"read-only\"\npermission_policy = \"read-only\"",
+    );
+    std::fs::write(config_path, config).unwrap();
+
+    let output = inspect(&project);
+
+    assert!(!output.status.success());
+    let output_text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output_text.contains("Failed to parse config file"),
+        "{output_text}"
+    );
+}
+
+#[test]
+fn inspect_reports_opencode_file_schema_without_assuming_runtime_model_availability() {
+    let project = project_for("opencode");
+
+    let output = inspect_for(&project, "opencode");
+
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let adapter = &report["adapter_reports"][0];
+    assert_eq!(adapter["schema_id"], "opencode-agent-frontmatter-v2");
+    assert_eq!(adapter["runtime_version"], Value::Null);
+    assert_eq!(
+        field(&report, "instructions")["target_field"],
+        "markdown_body"
+    );
+    assert_eq!(
+        field(&report, "model")["disposition"],
+        "requires-human-review"
+    );
+    assert_eq!(
+        field(&report, "permissions")["disposition"],
+        "requires-human-review"
+    );
+}
+
+#[test]
+fn inspect_reports_claude_permission_semantics_for_human_review() {
+    let project = project_for("claude");
+
+    let output = inspect_for(&project, "claude");
+
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let adapter = &report["adapter_reports"][0];
+    assert_eq!(
+        adapter["schema_id"],
+        "claude-code-subagent-frontmatter-2026-12-27"
+    );
+    assert_eq!(
+        field(&report, "permissions")["disposition"],
+        "requires-human-review"
+    );
+    assert_eq!(
+        field(&report, "instructions")["target_field"],
+        "markdown_body"
+    );
+}
+
+#[test]
+fn inspect_reports_unknown_fields_for_providers_without_versioned_schemas() {
+    let project = project_for("copilot");
+
+    let output = inspect_for(&project, "copilot");
+
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["adapter_reports"].as_array().unwrap().len(), 1);
+    let adapter = &report["adapter_reports"][0];
+    assert_eq!(adapter["provider"], "copilot");
+    assert_eq!(adapter["schema_id"], Value::Null);
+    assert_eq!(adapter["disposition"], "unknown");
+    assert!(
+        adapter["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|field| field["disposition"] == "unknown")
+    );
+    assert!(adapter["fields"].as_array().unwrap().len() >= 5);
+}
+
+#[cfg(unix)]
+#[test]
+fn inspect_rejects_symlinked_instruction_sources() {
+    use std::os::unix::fs::symlink;
+
+    let project = project();
+    let instructions = project.path().join(".agents/agent-definitions/reviewer.md");
+    std::fs::write(
+        project.path().join(".agents/agent-definitions/actual.md"),
+        "Do not inline this content in reports.\n",
+    )
+    .unwrap();
+    std::fs::remove_file(&instructions).unwrap();
+    symlink("actual.md", &instructions).unwrap();
+
+    let output = inspect(&project);
+
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        field(&report, "instructions")["disposition"],
+        "incompatible"
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("Do not inline this content in reports")
+    );
+}
+
+#[test]
+fn apply_dry_run_prints_field_losses_without_generating_native_files() {
+    let project = project();
+    let before = snapshot(project.path());
+
+    let output = apply_dry_run(&project);
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Adapter compatibility"), "{stdout}");
+    assert!(stdout.contains("reviewer"), "{stdout}");
+    assert!(stdout.contains("permissions"), "{stdout}");
+    assert!(stdout.contains("incompatible"), "{stdout}");
+    assert!(stdout.contains("requires-human-review"), "{stdout}");
+    assert_eq!(snapshot(project.path()), before);
+    assert!(!project.path().join(".agents/generated-adapters").exists());
+}
+
+#[test]
+fn apply_dry_run_prints_unknown_schema_without_inventing_support() {
+    let project = project_for("copilot");
+
+    let output = apply_dry_run(&project);
+
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("unknown schema"), "{stdout}");
+    assert!(stdout.contains("unknown"), "{stdout}");
+}
