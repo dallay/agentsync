@@ -148,6 +148,10 @@ fn safe_name(value: &str) -> bool {
         && !value.chars().any(char::is_control)
 }
 
+fn safe_path_component(value: &str) -> bool {
+    safe_name(value) && !value.ends_with(' ') && !value.ends_with('.')
+}
+
 fn check_directory(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -204,12 +208,14 @@ pub fn load_policy(dir: &Path, name: &str) -> Result<PolicyPack> {
             .flat_map(|targets| targets.values()),
     ) {
         ensure!(
-            path.split('/').all(safe_name),
+            path.split('/').all(safe_path_component),
             "Invalid project-relative policy path"
         );
     }
     ensure!(
-        pack.required_skills.iter().all(|id| safe_name(id)),
+        pack.required_skills
+            .iter()
+            .all(|id| safe_path_component(id)),
         "Invalid required skill name"
     );
     ensure!(
@@ -267,9 +273,12 @@ fn finding(
 }
 
 fn regular_input(root: &Path, relative: &str) -> bool {
-    let mut current = root.to_owned();
+    let Ok(canonical_root) = root.canonicalize() else {
+        return false;
+    };
+    let mut current = canonical_root.clone();
     for part in relative.split('/') {
-        if !safe_name(part) {
+        if !safe_path_component(part) {
             return false;
         }
         current.push(part);
@@ -280,7 +289,10 @@ fn regular_input(root: &Path, relative: &str) -> bool {
             return false;
         }
     }
-    current.is_file()
+    let Ok(canonical_path) = current.canonicalize() else {
+        return false;
+    };
+    canonical_path.starts_with(canonical_root) && canonical_path.is_file()
 }
 
 fn installed_skills(root: &Path) -> Result<BTreeMap<String, String>> {
@@ -298,7 +310,7 @@ fn installed_skills(root: &Path) -> Result<BTreeMap<String, String>> {
         if name == "registry.json" {
             continue;
         }
-        ensure!(safe_name(&name), "Invalid skill name");
+        ensure!(safe_path_component(&name), "Invalid skill name");
         let kind = entry.file_type()?;
         ensure!(kind.is_file() || kind.is_dir(), "Unexpected skill entry");
         let id = if kind.is_file() {
@@ -330,6 +342,27 @@ struct Evaluation<'a> {
     skills: OnceCell<Result<BTreeMap<String, String>>>,
 }
 
+fn normalize_destination(value: &str) -> Option<String> {
+    let value = value.replace('\\', "/");
+    let mut chars = value.chars();
+    if value.starts_with('/')
+        || matches!((chars.next(), chars.next()), (Some(drive), Some(':')) if drive.is_ascii_alphabetic())
+    {
+        return None;
+    }
+
+    let mut components = Vec::new();
+    for component in value.split('/') {
+        match component {
+            "" | ".." => return None,
+            "." => {}
+            component if safe_path_component(component) => components.push(component),
+            _ => return None,
+        }
+    }
+    Some(components.join("/"))
+}
+
 impl Evaluation<'_> {
     fn origin(&self, key: &str) -> String {
         self.origins
@@ -348,7 +381,9 @@ impl Evaluation<'_> {
             for (name, expected) in targets {
                 let key = format!("agents.{agent}.targets.{name}");
                 let target = enabled.and_then(|config| config.targets.get(name));
-                if !target.is_some_and(|t| t.destination.replace('\\', "/") == *expected) {
+                if !target.is_some_and(|t| {
+                    normalize_destination(&t.destination).as_deref() == Some(expected.as_str())
+                }) {
                     let source = if enabled.is_none() {
                         self.origin(&format!("agents.{agent}"))
                     } else {
@@ -470,11 +505,12 @@ impl Evaluation<'_> {
             if agent.enabled {
                 for target in &pack.required_targets {
                     if !agent.targets.contains_key(target) {
+                        let target_key = format!("{key}.targets.{target}");
                         findings.push(finding(
                             "required-targets",
                             Severity::Error,
-                            &source,
-                            &format!("{key}.targets.{target}"),
+                            &self.origin(&target_key),
+                            &target_key,
                             format!("Agent '{id}' lacks target '{target}'"),
                         ));
                     }

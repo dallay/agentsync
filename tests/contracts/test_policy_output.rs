@@ -304,6 +304,156 @@ type = "symlink"
 }
 
 #[test]
+fn policy_normalizes_current_directory_components_in_destinations() {
+    let dir = fixture();
+    fs::write(
+        dir.path().join("agentsync.toml"),
+        r#"
+[profiles]
+active = ["dev"]
+[agents.codex]
+enabled = true
+[agents.codex.targets.instructions]
+source = "AGENTS.md"
+destination = "./AGENTS.md"
+type = "symlink"
+[mcp]
+enabled = true
+"#,
+    )
+    .unwrap();
+    policy(
+        &dir,
+        "team",
+        "schema_version=2\n[expected_destinations.codex]\ninstructions='AGENTS.md'",
+    );
+
+    let out = run(&dir, &["check", "--json"]);
+
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        json(&out)["reports"][0]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn policy_attributes_removed_targets_to_the_profile() {
+    let dir = fixture();
+    fs::write(
+        dir.path().join("agentsync.toml"),
+        r#"
+[profiles]
+active = ["dev"]
+[agents.codex]
+enabled = true
+[agents.codex.targets.instructions]
+source = "AGENTS.md"
+destination = "AGENTS.md"
+type = "symlink"
+[mcp]
+enabled = true
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join(".agents/profiles/dev.toml"),
+        "schema_version=1\n[remove_targets]\ncodex=['instructions']",
+    )
+    .unwrap();
+    policy(
+        &dir,
+        "team",
+        "schema_version=2\nrequired_targets=['instructions']\n[expected_destinations.codex]\ninstructions='AGENTS.md'",
+    );
+
+    let out = run(&dir, &["check", "--json"]);
+
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let report = json(&out);
+    let diagnostics = report["reports"][0]["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 2, "{report}");
+    assert!(
+        diagnostics
+            .iter()
+            .all(|diagnostic| { diagnostic["source_path"] == ".agents/profiles/dev.toml" })
+    );
+    assert!(diagnostics.iter().any(|diagnostic| {
+        diagnostic["rule_id"] == "required-targets"
+            && diagnostic["target"] == "agents.codex.targets.instructions"
+    }));
+    assert!(diagnostics.iter().any(|diagnostic| {
+        diagnostic["rule_id"] == "expected-destinations"
+            && diagnostic["target"] == "agents.codex.targets.instructions"
+    }));
+}
+
+#[test]
+fn policy_attributes_removed_agents_to_the_profile() {
+    let dir = fixture();
+    fs::write(
+        dir.path().join("agentsync.toml"),
+        r#"
+[profiles]
+active = ["dev"]
+[agents.codex]
+enabled = true
+[agents.codex.targets.instructions]
+source = "AGENTS.md"
+destination = "AGENTS.md"
+type = "symlink"
+[mcp]
+enabled = true
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join(".agents/profiles/dev.toml"),
+        "schema_version=1\nremove_agents=['codex']",
+    )
+    .unwrap();
+    policy(
+        &dir,
+        "team",
+        "schema_version=2\n[expected_destinations.codex]\ninstructions='AGENTS.md'",
+    );
+
+    let out = run(&dir, &["check", "--json"]);
+
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let report = json(&out);
+    let diagnostics = &report["reports"][0]["diagnostics"];
+    assert_eq!(diagnostics.as_array().unwrap().len(), 1);
+    assert_eq!(diagnostics[0]["rule_id"], "expected-destinations");
+    assert_eq!(diagnostics[0]["source_path"], ".agents/profiles/dev.toml");
+}
+
+#[test]
+fn policy_rejects_windows_equivalent_parent_components() {
+    let dir = fixture();
+    policy(
+        &dir,
+        "escape",
+        "schema_version=2\nrequired_instructions=['.. /outside']",
+    );
+
+    let out = run(&dir, &["check", "--json"]);
+
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let report = json(&out);
+    assert_eq!(report["passed"], false);
+    let diagnostics = report["reports"][0]["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 1, "{report}");
+    assert_eq!(diagnostics[0]["rule_id"], "policy-parse");
+    assert_eq!(
+        diagnostics[0]["message"],
+        "Invalid project-relative policy path"
+    );
+}
+
+#[test]
 fn policy_does_not_follow_instruction_links() {
     let dir = fixture();
     policy(
