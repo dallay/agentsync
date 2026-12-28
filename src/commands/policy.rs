@@ -1,87 +1,112 @@
-//! Policy validation CLI command.
-//!
-//! Implements `agentsync policy validate` to evaluate policy packs.
-
-use anyhow::Result;
-use clap::Parser;
-use colored::Colorize;
+//! Offline policy inventory and validation.
+use agentsync::config::Config;
+use agentsync::policy::{
+    PolicyReport, evaluate_resolved_policies, list_policies, policies_dir_for_project,
+};
+use agentsync::profile::resolve_project_config_without_agent_definitions;
+use anyhow::{Result, ensure};
+use clap::{Parser, Subcommand};
+use serde_json::json;
 use std::path::PathBuf;
 
-use agentsync::config::Config;
-use agentsync::policy::{evaluate_all_policies, list_policies, policies_dir_for_project};
-
-/// Arguments for the policy command.
-#[derive(Parser, Debug)]
-pub struct PolicyArgs {
-    /// Project root (defaults to CWD).
-    #[arg(short, long)]
-    project_root: Option<PathBuf>,
+#[derive(Debug, Subcommand)]
+enum Action {
+    /// List policy files without evaluating them.
+    List,
+    /// Check every pack against the effective project configuration.
+    #[command(alias = "validate")]
+    Check,
 }
 
-/// Run the policy validate command.
-pub fn run_policy(_args: PolicyArgs, project_root: PathBuf) -> Result<()> {
-    let policies_dir = policies_dir_for_project(&project_root);
+/// Arguments shared by policy list, policy check and the original bare command.
+#[derive(Parser, Debug)]
+pub struct PolicyArgs {
+    #[command(subcommand)]
+    action: Option<Action>,
+    /// Project root (defaults to CWD).
+    #[arg(short, long, global = true)]
+    project_root: Option<PathBuf>,
+    /// Emit a versioned JSON result.
+    #[arg(long, global = true)]
+    json: bool,
+}
 
-    if !policies_dir.exists() {
+/// Evaluate local policies without writes or network access.
+pub fn run_policy(args: PolicyArgs) -> Result<()> {
+    let json_output = args.json;
+    let result = execute(args);
+    if json_output && let Err(error) = &result {
         println!(
-            "No policies directory found. Create one at: {}",
-            policies_dir.display()
+            "{}",
+            json!({"schema_version":1, "passed":false, "error":error.to_string()})
         );
-        return Ok(());
     }
+    result
+}
 
-    let policy_names = list_policies(&policies_dir)?;
-    if policy_names.is_empty() {
-        println!("No policies found in {}", policies_dir.display());
-        return Ok(());
-    }
-
-    let config_path = Config::find_config(&project_root)?;
-    let config = Config::load_without_agent_definitions(&config_path)?;
-
-    let reports = evaluate_all_policies(&project_root, &config)?;
-
-    let mut all_passed = true;
-    for report in &reports {
-        if !report.passed() {
-            all_passed = false;
-        }
-    }
-
-    // Print results
-    for report in &reports {
-        let status = if report.passed() {
-            format!("{}", "✓".green())
+fn execute(args: PolicyArgs) -> Result<()> {
+    let root = args
+        .project_root
+        .unwrap_or_else(|| PathBuf::from("."))
+        .canonicalize()
+        .map_err(|_| anyhow::anyhow!("Cannot resolve project root"))?;
+    let names = list_policies(&policies_dir_for_project(&root))?;
+    if matches!(args.action, Some(Action::List)) {
+        if args.json {
+            println!("{}", json!({"schema_version":1,"policies":names}));
         } else {
-            format!("{}", "✗".red())
-        };
-
-        println!(
-            "{} Policy '{}': {} findings",
-            status,
-            report.policy_name.bold(),
-            report.total
-        );
-
-        for diag in &report.diagnostics {
-            let icon = match diag.severity {
-                agentsync::diagnostics::Severity::Error => "✗".red(),
-                agentsync::diagnostics::Severity::Warning => "⚠".yellow(),
-                agentsync::diagnostics::Severity::Info => "ℹ".blue(),
-            };
-            println!("  {} [{}] {}", icon, diag.rule_id.bold(), diag.message);
-            if let Some(evidence) = &diag.evidence {
-                println!("     {}", evidence.dimmed());
+            for name in names {
+                println!("{name}");
             }
         }
+        return Ok(());
     }
-
-    if !all_passed {
-        println!("\n{} Policy validation failed", "✗".red().bold());
-        std::process::exit(1);
+    let reports = if names.is_empty() {
+        Vec::new()
     } else {
-        println!("\n{} All policies passed", "✓".green().bold());
+        let path = Config::find_config(&root)
+            .map_err(|_| anyhow::anyhow!("Missing project configuration"))?;
+        ensure!(
+            Config::project_root(&path) == root,
+            "No configuration in selected project"
+        );
+        let resolved = resolve_project_config_without_agent_definitions(&path).map_err(|_| {
+            anyhow::anyhow!("Cannot resolve project configuration and active profiles")
+        })?;
+        evaluate_resolved_policies(&root, &resolved.config, &resolved.origins, &names)?
+    };
+    let passed = reports.iter().all(PolicyReport::passed);
+    if args.json {
+        println!(
+            "{}",
+            json!({"schema_version":1, "passed":passed, "reports":reports})
+        );
+    } else if reports.is_empty() {
+        println!("No policies found in .agents/policies");
+    } else {
+        for report in reports {
+            println!(
+                "Policy '{}' — {} findings",
+                report.policy_name, report.total
+            );
+            for d in report.diagnostics {
+                println!(
+                    "  {} [{}] {} — {}",
+                    d.severity, d.rule_id, d.source_path, d.message
+                );
+            }
+        }
+        println!(
+            "{}",
+            if passed {
+                "All policies passed"
+            } else {
+                "Policy validation failed"
+            }
+        );
     }
-
+    if !passed {
+        std::process::exit(1);
+    }
     Ok(())
 }

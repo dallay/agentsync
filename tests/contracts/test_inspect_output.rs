@@ -2785,3 +2785,31 @@ INVALID_TOKEN = "${ADR-INVALID-CANARY}"
     assert_eq!(env["INVALID_TOKEN"].as_str(), Some("${ADR-INVALID-CANARY}"));
     assert_eq!(std::fs::read_to_string(config).unwrap(), source);
 }
+
+#[test]
+fn policy_checks_the_locked_plugin_host_when_the_marketplace_has_changed() {
+    let (project, snapshot) = inspect_git_plugin_project();
+    copy_tree(&project.path().join("marketplace"), &snapshot);
+    let policies = project.path().join(".agents/policies");
+    std::fs::create_dir(&policies).unwrap();
+    std::fs::write(
+        policies.join("team.toml"),
+        "schema_version = 2\nallowed_source_hosts = ['trusted.invalid']",
+    )
+    .unwrap();
+    let output = Command::new(binary())
+        .current_dir(project.path())
+        .args(["policy", "check", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let findings = report["reports"][0]["diagnostics"].as_array().unwrap();
+    assert!(
+        findings
+            .iter()
+            .any(|d| d["rule_id"] == "allowed-source-hosts"
+                && d["source_path"] == ".agents/plugins.lock.toml"),
+        "{findings:?}"
+    );
+}

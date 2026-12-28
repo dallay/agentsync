@@ -1597,6 +1597,9 @@ fn ensure_existing_path_is_within_project(candidate: &Path, root: &Path) -> Resu
 }
 
 fn record_profile_origins(profile: &Profile, name: &str, origins: &mut BTreeMap<String, String>) {
+    for agent_name in &profile.remove_agents {
+        origins.insert(format!("agents.{agent_name}"), name.to_string());
+    }
     for (agent_name, agent) in &profile.agents {
         origins.insert(format!("agents.{agent_name}"), name.to_string());
         for (target_name, target) in &agent.targets {
@@ -1606,6 +1609,14 @@ fn record_profile_origins(profile: &Profile, name: &str, origins: &mut BTreeMap<
                     name.to_string(),
                 );
             }
+        }
+    }
+    for (agent_name, target_names) in &profile.remove_targets {
+        for target_name in target_names {
+            origins.insert(
+                format!("agents.{agent_name}.targets.{target_name}"),
+                name.to_string(),
+            );
         }
     }
     for server_name in profile.mcp_servers.keys() {
