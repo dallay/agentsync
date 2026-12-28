@@ -26,6 +26,7 @@ use commands::adapter::{AdapterArgs, run_adapter};
 use commands::audit::{AuditArgs, AuditExitError, run_audit};
 use commands::dev_bench::{DevBenchArgs, run_dev_bench};
 use commands::doctor::run_doctor;
+use commands::import::{ImportArgs, run_import};
 use commands::inspect::{InspectArgs, run_inspect};
 use commands::lock::{LockArgs, run_lock};
 use commands::plugin::{PluginCommand, run_plugin};
@@ -71,7 +72,10 @@ fn should_spawn_update_check(command: &Commands) -> bool {
     }
     !matches!(
         command,
-        Commands::Inspect { .. } | Commands::Lock { .. } | Commands::Policy { .. }
+        Commands::Import { .. }
+            | Commands::Inspect { .. }
+            | Commands::Lock { .. }
+            | Commands::Policy { .. }
     )
 }
 
@@ -171,6 +175,14 @@ enum Commands {
         /// Limit MCP checks to these agents.
         #[arg(short, long, requires = "mcp", value_delimiter = ',')]
         agents: Vec<String>,
+        /// Project root (defaults to CWD)
+        #[arg(short, long)]
+        project_root: Option<PathBuf>,
+    },
+    /// Import native MCP configurations from AI assistants into agentsync.toml
+    Import {
+        #[command(flatten)]
+        args: ImportArgs,
         /// Project root (defaults to CWD)
         #[arg(short, long)]
         project_root: Option<PathBuf>,
@@ -392,6 +404,12 @@ fn run(cli: Cli) -> Result<()> {
                 return commands::doctor::run_mcp_doctor(project_root, &agents, fix, json);
             }
             run_doctor(project_root)?;
+            Ok(())
+        }),
+        Commands::Import { args, project_root } => run_in_root_span("import", || {
+            let project_root =
+                current_project_root(project_root, || env::current_dir().map_err(Into::into))?;
+            run_import(args, project_root)?;
             Ok(())
         }),
         Commands::Audit { args, project_root } => run_in_root_span("audit", || {
@@ -1378,6 +1396,32 @@ mod tests {
         let dry_run = Cli::try_parse_from(["agentsync", "apply", "--dry-run"])
             .expect("apply --dry-run should parse");
         assert!(!should_spawn_update_check(&dry_run.command));
+    }
+
+    #[test]
+    fn import_skips_update_checker() {
+        for argv in [
+            vec!["agentsync", "import"],
+            vec!["agentsync", "import", "--dry-run"],
+            vec!["agentsync", "import", "--apply"],
+            vec!["agentsync", "import", "--dry-run", "--json"],
+            vec![
+                "agentsync",
+                "import",
+                "--targets",
+                "claude,codex",
+                "--on-conflict",
+                "overwrite",
+            ],
+            vec!["agentsync", "import", "--apply", "--redact-secrets=false"],
+        ] {
+            let cli = Cli::try_parse_from(&argv)
+                .unwrap_or_else(|e| panic!("Failed to parse {argv:?}: {e}"));
+            assert!(
+                !should_spawn_update_check(&cli.command),
+                "import command {argv:?} must be offline"
+            );
+        }
     }
 
     #[test]
