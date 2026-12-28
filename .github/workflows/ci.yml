@@ -4,16 +4,7 @@ permissions:
 
 on:
   push:
-    branches:
-      - main
-      - 'fix/**'
-      - 'feat/**'
-      - 'docs/**'
-      - 'qa/**'
-      - 'refactor/**'
-      - 'perf/**'
-      - 'chore/**'
-      - 'ci/**'
+    branches: [main]
   pull_request:
     branches:
       - main
@@ -27,6 +18,10 @@ on:
       - 'ci/**'
   merge_group:
     branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
