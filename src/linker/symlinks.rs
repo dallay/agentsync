@@ -413,6 +413,7 @@ mod tests {
             default_agents: vec![],
             profiles: Default::default(),
             agents: BTreeMap::new(),
+            agent_definitions: Default::default(),
             gitignore: Default::default(),
             mcp: Default::default(),
             mcp_servers: Default::default(),

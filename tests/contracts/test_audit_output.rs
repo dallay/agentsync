@@ -1140,3 +1140,44 @@ fn fetch_patterns_are_checked_in_all_declared_script_and_text_formats() {
 
     assert_eq!(findings, 2);
 }
+
+#[test]
+fn audit_plugin_coverage_is_independent_of_adapter_definition_schema() {
+    let project = project_with_locked_plugin(true);
+    let args = ["--plugin", "internal/engineering", "--format", "json"];
+    let before = audit(&project, &args);
+    let before_report: Value = serde_json::from_slice(&before.stdout).unwrap();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    let mut config = std::fs::read_to_string(&config_path).unwrap();
+    config.push_str("\n[agent_definitions]\nschema_version = 99\n");
+    std::fs::write(config_path, config).unwrap();
+
+    let output = audit(&project, &args);
+
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), before.status.code());
+    assert_eq!(report, before_report);
+}
+
+#[test]
+fn plugin_removal_runs_with_unsupported_agent_definition_schema() {
+    let project = project_with_locked_plugin(true);
+    let config_path = project.path().join(".agents/agentsync.toml");
+    let mut config = std::fs::read_to_string(&config_path).unwrap();
+    config.push_str("\n[agent_definitions]\nschema_version = 99\n");
+    std::fs::write(&config_path, config).unwrap();
+
+    let output = Command::new(binary())
+        .current_dir(project.path())
+        .args(["plugin", "remove", "internal/engineering", "--json"])
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    let lock_path = project.path().join(".agents/plugins.lock.toml");
+    let lock: agentsync::plugins::PluginLock =
+        toml::from_str(&std::fs::read_to_string(lock_path).unwrap()).unwrap();
+    assert!(!lock.plugins.contains_key("internal/engineering"));
+    let config = toml::from_str::<Value>(&std::fs::read_to_string(config_path).unwrap()).unwrap();
+    assert_eq!(config["agent_definitions"]["schema_version"], 99);
+}

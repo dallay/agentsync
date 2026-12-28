@@ -1216,7 +1216,7 @@ fn inspect_plugin_inventory(
         }
         return Ok((Vec::new(), None));
     };
-    let config = Config::load(&config_path)?;
+    let config = Config::load_without_agent_definitions(&config_path)?;
     let manager = PluginManager::new(
         Config::project_root(&config_path),
         config_path,

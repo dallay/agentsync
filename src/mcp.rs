@@ -2695,6 +2695,7 @@ struct McpGenerationOptions<'a> {
     dry_run: bool,
     ownership: Option<(&'a McpOwnershipStore, &'a BTreeSet<String>)>,
     allow_rebase: bool,
+    config_path_override: Option<PathBuf>,
     diagnosis: Option<&'a mut McpCheck>,
     after_staging: Box<dyn FnOnce() -> Result<()> + 'a>,
 }
@@ -2874,6 +2875,7 @@ impl McpGenerator {
                 dry_run,
                 ownership,
                 allow_rebase,
+                config_path_override: None,
                 diagnosis: None,
                 after_staging: Box::new(|| Ok(())),
             },
@@ -2891,25 +2893,27 @@ impl McpGenerator {
             dry_run,
             ownership,
             allow_rebase,
+            config_path_override,
             mut diagnosis,
             after_staging,
         } = options;
         let mut result = McpSyncResult::default();
         let formatter = agent.formatter();
-        let config_path = match agent.resolved_config_path(project_root) {
-            Some(path) => path,
-            None => {
-                result.skipped += 1;
-                return Ok(result);
-            }
-        };
+        let config_path =
+            match config_path_override.or_else(|| agent.resolved_config_path(project_root)) {
+                Some(path) => path,
+                None => {
+                    result.skipped += 1;
+                    return Ok(result);
+                }
+            };
 
         let can_cleanup_empty_servers = ownership.is_some()
             && match self.merge_strategy {
                 McpMergeStrategy::Merge => formatter.preserve_unmanaged_on_merge(),
                 McpMergeStrategy::Overwrite => formatter.preserve_on_overwrite(),
             };
-        if enabled_servers.is_empty() && !can_cleanup_empty_servers {
+        if enabled_servers.is_empty() && !can_cleanup_empty_servers && diagnosis.is_none() {
             result.skipped += 1;
             return Ok(result);
         }
@@ -2958,7 +2962,6 @@ impl McpGenerator {
                 current_content.as_deref(),
                 &content,
                 agent,
-                pending_names_resolved,
             );
             if let Some(output) = diagnosis.as_deref_mut() {
                 output.record(state, current_content.as_deref(), &content, agent);
@@ -3121,10 +3124,6 @@ impl McpGenerator {
             current_content.as_deref(),
             &content,
             agent,
-            manifest
-                .as_ref()
-                .zip(config_id.as_ref())
-                .is_some_and(|(m, id)| m.pending_managed_server_names.contains_key(id)),
         );
         if let Some(output) = diagnosis {
             output.record(state, current_content.as_deref(), &content, agent);
@@ -4402,6 +4401,7 @@ command = "remove-cmd"
                     dry_run: false,
                     ownership: Some((&store, &owners)),
                     allow_rebase: false,
+                    config_path_override: None,
                     diagnosis: None,
                     after_staging: Box::new(|| anyhow::bail!("injected staging failure")),
                 },

@@ -195,6 +195,63 @@ fn corrupt_journal_blocks_repairs_without_exposing_its_contents() {
     assert_eq!(fs::read_to_string(journal).unwrap(), "CANARY_PRIVATE");
 }
 
+#[test]
+fn doctor_does_not_restore_changed_missing_kilo_destination() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(root.join(".agents")).unwrap();
+    fs::write(
+        root.join("agentsync.toml"),
+        r#"
+[mcp]
+enabled=true
+merge_strategy="merge"
+[mcp_servers.tool]
+command="pnpm"
+args=["dlx","test"]
+[agents.kilocode]
+enabled=true
+"#,
+    )
+    .unwrap();
+    fs::write(root.join("kilo.json"), "{}").unwrap();
+    let file = root.join("kilo.json");
+    let applied = run(&dir, &["apply", "--offline"]);
+    assert!(applied.status.success(), "{applied:?}");
+    assert!(file.exists());
+    fs::remove_file(&file).unwrap();
+
+    let out = run(
+        &dir,
+        &["doctor", "--mcp", "--agents", "kilocode", "--fix", "--json"],
+    );
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(report(&out)["checks"][0]["path"], "kilo.json");
+    assert_eq!(report(&out)["checks"][0]["status"], "missing_changed");
+    assert!(!file.exists());
+    assert!(!root.join(".kilo/kilo.json").exists());
+}
+
+#[test]
+fn doctor_checks_modified_cursor_file_when_no_servers_are_enabled() {
+    let dir = fixture();
+    let file = dir.path().join("repo/.cursor/mcp.json");
+    let edited = fs::read_to_string(&file)
+        .unwrap()
+        .replace("\"pnpm\"", "\"private-command\"");
+    fs::write(&file, edited).unwrap();
+
+    let config = dir.path().join("repo/agentsync.toml");
+    let disabled = fs::read_to_string(&config)
+        .unwrap()
+        .replace("command=\"pnpm\"", "command=\"pnpm\"\ndisabled=true");
+    fs::write(&config, disabled).unwrap();
+
+    let out = run(&dir, &["doctor", "--mcp", "--agents", "cursor", "--json"]);
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(report(&out)["checks"][0]["status"], "modified");
+}
+
 #[cfg(unix)]
 #[test]
 fn doctor_does_not_follow_symlinked_destination() {
