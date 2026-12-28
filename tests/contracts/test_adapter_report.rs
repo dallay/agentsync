@@ -727,3 +727,57 @@ schema_version = 99
         PathBuf::from(".agents/AGENTS.md")
     );
 }
+
+#[test]
+fn revert_removes_managed_gitignore_block_with_unsupported_adapter_schema() {
+    let project = TempDir::new().unwrap();
+    let agents = project.path().join(".agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    std::fs::write(agents.join("AGENTS.md"), "managed agent instructions\n").unwrap();
+    std::fs::write(project.path().join(".gitignore"), "node_modules/\n").unwrap();
+    std::fs::write(
+        agents.join("agentsync.toml"),
+        r#"
+[gitignore]
+marker = "AdapterRecovery"
+
+[agents.codex]
+enabled = true
+[agents.codex.targets.instructions]
+source = "AGENTS.md"
+destination = "AGENTS.md"
+type = "symlink"
+"#,
+    )
+    .unwrap();
+
+    let apply = Command::new(env!("CARGO_BIN_EXE_agentsync"))
+        .current_dir(project.path())
+        .args(["apply", "--offline", "--project-root"])
+        .arg(project.path())
+        .output()
+        .unwrap();
+    assert!(apply.status.success(), "{apply:?}");
+    let ignore_path = project.path().join(".gitignore");
+    let applied_ignore = std::fs::read_to_string(&ignore_path).unwrap();
+    assert!(applied_ignore.contains("# START AdapterRecovery"));
+
+    let config_path = agents.join("agentsync.toml");
+    let mut config = std::fs::read_to_string(&config_path).unwrap();
+    config.push_str("\n[agent_definitions]\nschema_version = 99\n");
+    std::fs::write(config_path, config).unwrap();
+
+    let revert = Command::new(env!("CARGO_BIN_EXE_agentsync"))
+        .current_dir(project.path())
+        .args(["revert", "--project-root"])
+        .arg(project.path())
+        .output()
+        .unwrap();
+
+    assert!(revert.status.success(), "{revert:?}");
+    assert!(!project.path().join("AGENTS.md").exists());
+    assert_eq!(
+        std::fs::read_to_string(ignore_path).unwrap(),
+        "node_modules/\n"
+    );
+}
