@@ -115,6 +115,43 @@ pub struct AgentConfig {
     /// for the target (e.g., "instructions").
     #[serde(default)]
     pub targets: BTreeMap<String, TargetConfig>,
+
+    /// Optional per-agent MCP settings (`[agents.<agent>.mcp]`).
+    #[serde(default)]
+    pub mcp: Option<AgentMcpConfig>,
+
+    /// Optional per-agent MCP server overrides or agent-only servers
+    /// (`[agents.<agent>.mcp_servers.<name>]`).
+    #[serde(default)]
+    pub mcp_servers: BTreeMap<String, AgentMcpServerOverride>,
+}
+
+impl AgentConfig {
+    /// Resolve whether MCP sync is enabled for this agent.
+    /// Per-agent `mcp.enabled` overrides the global `mcp.enabled` setting.
+    pub fn effective_mcp_enabled(&self, global_enabled: bool) -> bool {
+        self.mcp
+            .as_ref()
+            .and_then(|mcp| mcp.enabled)
+            .unwrap_or(global_enabled)
+    }
+
+    /// Resolve the effective MCP merge strategy for this agent.
+    /// CLI `--mcp-overwrite` overrides per-agent `mcp.merge_strategy`, which overrides global.
+    pub fn effective_mcp_merge_strategy(
+        &self,
+        global_strategy: McpMergeStrategy,
+        cli_overwrite: bool,
+    ) -> McpMergeStrategy {
+        if cli_overwrite {
+            McpMergeStrategy::Overwrite
+        } else {
+            self.mcp
+                .as_ref()
+                .and_then(|mcp| mcp.merge_strategy)
+                .unwrap_or(global_strategy)
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -145,6 +182,8 @@ impl Default for AgentConfig {
             enabled: true,
             description: String::new(),
             targets: BTreeMap::new(),
+            mcp: None,
+            mcp_servers: BTreeMap::new(),
         }
     }
 }
@@ -312,6 +351,18 @@ pub struct McpGlobalConfig {
     pub merge_strategy: McpMergeStrategy,
 }
 
+/// Per-agent MCP configuration overrides (`[agents.<agent>.mcp]`).
+#[derive(Debug, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct AgentMcpConfig {
+    /// Optional enablement override for this agent's MCP config.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+
+    /// Optional merge strategy override for this agent's MCP config.
+    #[serde(default)]
+    pub merge_strategy: Option<McpMergeStrategy>,
+}
+
 impl Default for McpGlobalConfig {
     fn default() -> Self {
         Self {
@@ -391,6 +442,114 @@ impl std::fmt::Debug for McpServerConfig {
 
 fn is_false(v: &bool) -> bool {
     !*v
+}
+
+/// Partial MCP server override or agent-only server definition
+/// (`[agents.<agent>.mcp_servers.<name>]`).
+#[derive(Deserialize, Serialize, Clone, Default, PartialEq, Eq)]
+pub struct AgentMcpServerOverride {
+    /// Command to execute (for stdio transport)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+
+    /// Arguments for the command (replaces inherited args when specified)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+
+    /// Environment variables (merged by key into inherited env)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<BTreeMap<String, String>>,
+
+    /// URL for HTTP/SSE transport
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+
+    /// HTTP headers (merged by key into inherited headers)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers: Option<BTreeMap<String, String>>,
+
+    /// Transport type (stdio, http, sse)
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub transport_type: Option<String>,
+
+    /// Whether the server is disabled for this agent
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<bool>,
+}
+
+impl AgentMcpServerOverride {
+    /// Merge this override onto an optional inherited server configuration.
+    ///
+    /// Scalar fields and `args` replace inherited values, while `env` and
+    /// `headers` merge by key.
+    pub fn apply_to(&self, base: Option<&McpServerConfig>) -> McpServerConfig {
+        let mut result = base.cloned().unwrap_or_else(|| McpServerConfig {
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url: None,
+            headers: BTreeMap::new(),
+            transport_type: None,
+            disabled: false,
+        });
+        if let Some(command) = &self.command {
+            result.command = Some(command.clone());
+        }
+        if let Some(args) = &self.args {
+            result.args = args.clone();
+        }
+        if let Some(env) = &self.env {
+            result.env.extend(env.clone());
+        }
+        if let Some(url) = &self.url {
+            result.url = Some(url.clone());
+        }
+        if let Some(headers) = &self.headers {
+            result.headers.extend(headers.clone());
+        }
+        if let Some(transport_type) = &self.transport_type {
+            result.transport_type = Some(transport_type.clone());
+        }
+        if let Some(disabled) = self.disabled {
+            result.disabled = disabled;
+        }
+        result
+    }
+}
+
+impl std::fmt::Debug for AgentMcpServerOverride {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let command = self.command.as_ref().map(|command| {
+            crate::secrets::redact_args(std::slice::from_ref(command))
+                .into_iter()
+                .next()
+                .unwrap_or_default()
+        });
+        let args = self
+            .args
+            .as_ref()
+            .map(|args| crate::secrets::redact_args(args));
+        let env = self
+            .env
+            .as_ref()
+            .map(|env| format!("<redacted: {} entries>", env.len()));
+        let url = self.url.as_deref().map(crate::secrets::redact_url);
+        let headers = self
+            .headers
+            .as_ref()
+            .map(|headers| format!("<redacted: {} entries>", headers.len()));
+
+        formatter
+            .debug_struct("AgentMcpServerOverride")
+            .field("command", &command)
+            .field("args", &args)
+            .field("env", &env)
+            .field("url", &url)
+            .field("headers", &headers)
+            .field("transport_type", &self.transport_type)
+            .field("disabled", &self.disabled)
+            .finish()
+    }
 }
 
 impl Config {
@@ -2257,5 +2416,113 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn test_parse_per_agent_mcp_config_and_debug_redaction() {
+        let toml = r#"
+            [mcp]
+            enabled = true
+            merge_strategy = "merge"
+
+            [mcp_servers.github]
+            command = "npx"
+            args = ["-y", "@modelcontextprotocol/server-github"]
+            env = { GITHUB_TOKEN = "ghp_global_secret", BASE = "1" }
+            headers = { Authorization = "Bearer global_secret", X-Base = "base" }
+
+            [agents.claude]
+            enabled = true
+
+            [agents.claude.mcp]
+            enabled = true
+            merge_strategy = "overwrite"
+
+            [agents.claude.mcp_servers.github]
+            command = "node"
+            args = ["--token=super_secret_arg", "server.js"]
+            env = { EXTRA = "val", GITHUB_TOKEN = "ghp_agent_secret" }
+            url = "https://user:secret_pass@mcp.example.com/sse?api_key=leakme"
+            headers = { Authorization = "Bearer agent_secret" }
+            type = "sse"
+            disabled = false
+
+            [agents.codex]
+            enabled = true
+
+            [agents.codex.mcp]
+            enabled = false
+
+            [agents.codex.mcp_servers.github]
+            disabled = true
+        "#;
+
+        let config: Config = toml::from_str(toml).unwrap();
+
+        let claude = &config.agents["claude"];
+        let claude_mcp = claude.mcp.as_ref().expect("claude.mcp should parse");
+        assert_eq!(claude_mcp.enabled, Some(true));
+        assert_eq!(claude_mcp.merge_strategy, Some(McpMergeStrategy::Overwrite));
+        assert!(claude.effective_mcp_enabled(false));
+        assert_eq!(
+            claude.effective_mcp_merge_strategy(McpMergeStrategy::Merge, false),
+            McpMergeStrategy::Overwrite
+        );
+        assert_eq!(
+            claude.effective_mcp_merge_strategy(McpMergeStrategy::Merge, true),
+            McpMergeStrategy::Overwrite
+        );
+
+        let github_override = &claude.mcp_servers["github"];
+        let debug_output = format!("{github_override:?}");
+        assert!(
+            !debug_output.contains("ghp_agent_secret"),
+            "env secret leaked in Debug: {debug_output}"
+        );
+        assert!(
+            !debug_output.contains("agent_secret"),
+            "header secret leaked in Debug: {debug_output}"
+        );
+        assert!(
+            !debug_output.contains("secret_pass"),
+            "url password leaked in Debug: {debug_output}"
+        );
+        assert!(
+            !debug_output.contains("leakme"),
+            "url query secret leaked in Debug: {debug_output}"
+        );
+        assert!(
+            !debug_output.contains("super_secret_arg"),
+            "args secret leaked in Debug: {debug_output}"
+        );
+        assert!(debug_output.contains("<redacted: 2 entries>"));
+        assert!(debug_output.contains("<redacted: 1 entries>"));
+
+        // Verify merge semantics: scalars & args replace, env & headers merge by key
+        let merged = github_override.apply_to(config.mcp_servers.get("github"));
+        assert_eq!(merged.command.as_deref(), Some("node"));
+        assert_eq!(merged.args, vec!["--token=super_secret_arg", "server.js"]);
+        assert_eq!(merged.env.get("BASE").map(String::as_str), Some("1"));
+        assert_eq!(merged.env.get("EXTRA").map(String::as_str), Some("val"));
+        assert_eq!(
+            merged.env.get("GITHUB_TOKEN").map(String::as_str),
+            Some("ghp_agent_secret")
+        );
+        assert_eq!(
+            merged.headers.get("X-Base").map(String::as_str),
+            Some("base")
+        );
+        assert_eq!(
+            merged.headers.get("Authorization").map(String::as_str),
+            Some("Bearer agent_secret")
+        );
+        assert_eq!(merged.transport_type.as_deref(), Some("sse"));
+        assert!(!merged.disabled);
+
+        let codex = &config.agents["codex"];
+        assert!(!codex.effective_mcp_enabled(true));
+        let codex_github = codex.mcp_servers["github"].apply_to(config.mcp_servers.get("github"));
+        assert!(codex_github.disabled);
+        assert_eq!(codex_github.command.as_deref(), Some("npx"));
     }
 }

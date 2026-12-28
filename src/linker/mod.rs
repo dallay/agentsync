@@ -88,6 +88,19 @@ pub struct SyncOptions {
     pub keep_backups: bool,
 }
 
+/// Options for MCP configuration synchronization
+#[derive(Debug, Default, Clone, Copy)]
+pub struct McpSyncOptions {
+    /// Show what would be done without making changes
+    pub dry_run: bool,
+    /// Skip MCP synchronization completely (`--no-mcp`)
+    pub no_mcp: bool,
+    /// Force overwrite merge strategy for all selected agents (`--mcp-overwrite`)
+    pub mcp_overwrite: bool,
+    /// Explicitly rebase MCP journal hashes after a user edit
+    pub rebase_mcp_journal: bool,
+}
+
 /// Result of a sync operation
 #[derive(Debug, Default)]
 pub struct SyncResult {
@@ -968,86 +981,134 @@ impl Linker {
         plugin_servers: &BTreeMap<String, crate::config::McpServerConfig>,
         rebase_mcp_journal: bool,
     ) -> Result<crate::mcp::McpSyncResult> {
-        use crate::mcp::McpGenerator;
+        self.sync_mcp_with_options(
+            McpSyncOptions {
+                dry_run,
+                no_mcp: false,
+                mcp_overwrite: false,
+                rebase_mcp_journal,
+            },
+            agents_filter,
+            plugin_servers,
+        )
+    }
 
-        if !self.config.mcp.enabled {
+    /// Returns true if any enabled agent could receive MCP configuration updates
+    /// (considering both global and per-agent MCP enablement and server maps).
+    pub fn has_mcp_sync_work(
+        &self,
+        plugin_servers: &BTreeMap<String, crate::config::McpServerConfig>,
+    ) -> bool {
+        let any_mcp_enabled =
+            self.config.mcp.enabled
+                || self.config.agents.values().any(|agent| {
+                    agent.enabled && agent.effective_mcp_enabled(self.config.mcp.enabled)
+                });
+        let any_servers = !self.config.mcp_servers.is_empty()
+            || !plugin_servers.is_empty()
+            || self
+                .config
+                .agents
+                .values()
+                .any(|agent| agent.enabled && !agent.mcp_servers.is_empty());
+        any_mcp_enabled && any_servers
+    }
+
+    /// Sync MCP configs using per-agent MCP overrides and CLI flag options.
+    pub fn sync_mcp_with_options(
+        &self,
+        options: McpSyncOptions,
+        agents_filter: Option<&Vec<String>>,
+        plugin_servers: &BTreeMap<String, crate::config::McpServerConfig>,
+    ) -> Result<crate::mcp::McpSyncResult> {
+        use crate::mcp::{McpAgent, McpGenerator, ResolvedAgentMcpConfig};
+
+        if options.no_mcp {
             return Ok(crate::mcp::McpSyncResult::default());
         }
 
-        // Determine which agents should receive MCP configs
-        // Only generate MCP configs for agents explicitly configured AND enabled
-        let enabled_agents = McpGenerator::get_enabled_agents_from_config(&self.config.agents);
-
-        // If no agents are explicitly configured for MCP, return early
-        if enabled_agents.is_empty() {
-            return Ok(crate::mcp::McpSyncResult::default());
-        }
-
-        // Apply agent filtering (from CLI --agents or default_agents config)
-        let filtered_agents = self.filtered_mcp_agents(enabled_agents, agents_filter);
-
-        if filtered_agents.is_empty() {
-            return Ok(crate::mcp::McpSyncResult::default());
-        }
-
-        let mut servers = self.config.mcp_servers.clone();
-        for (name, server) in plugin_servers {
-            if let Some(existing) = servers.get(name) {
-                anyhow::ensure!(
-                    existing == server,
-                    "MCP server collision between project configuration and plugin: {name}"
-                );
-            } else {
-                servers.insert(name.clone(), server.clone());
+        let mut resolved_agents = Vec::new();
+        for (agent_name, agent_config) in &self.config.agents {
+            if !agent_config.enabled {
+                continue;
             }
+            if !agent_config.effective_mcp_enabled(self.config.mcp.enabled) {
+                continue;
+            }
+            let Some(mcp_agent) = McpAgent::from_id(agent_name) else {
+                continue;
+            };
+            if !self.mcp_agent_selected(mcp_agent, agents_filter) {
+                continue;
+            }
+
+            let merge_strategy = agent_config.effective_mcp_merge_strategy(
+                self.config.mcp.merge_strategy,
+                options.mcp_overwrite,
+            );
+
+            let mut servers = self.config.mcp_servers.clone();
+            for (server_name, override_cfg) in &agent_config.mcp_servers {
+                let merged = override_cfg.apply_to(servers.get(server_name));
+                servers.insert(server_name.clone(), merged);
+            }
+            for (name, server) in plugin_servers {
+                if let Some(existing) = servers.get(name) {
+                    anyhow::ensure!(
+                        existing == server,
+                        "MCP server collision between project configuration and plugin: {name}"
+                    );
+                } else {
+                    servers.insert(name.clone(), server.clone());
+                }
+            }
+
+            resolved_agents.push(ResolvedAgentMcpConfig {
+                agent: mcp_agent,
+                config_agent_name: agent_name.clone(),
+                merge_strategy,
+                servers,
+            });
         }
 
-        let generator = McpGenerator::new(servers, self.config.mcp.merge_strategy);
+        if resolved_agents.is_empty() {
+            return Ok(crate::mcp::McpSyncResult::default());
+        }
+
         let configured_agents: Vec<_> = self
             .config
             .agents
             .keys()
-            .filter_map(|name| crate::mcp::McpAgent::from_id(name))
+            .filter_map(|name| McpAgent::from_id(name))
             .collect();
         #[cfg(test)]
         let ownership_data_root = self.mcp_ownership_data_root.as_deref();
         #[cfg(not(test))]
         let ownership_data_root: Option<&Path> = None;
-        generator.generate_all_with_ownership(
+        McpGenerator::generate_all_per_agent_with_ownership(
             &self.project_root,
-            &filtered_agents,
+            &resolved_agents,
             &configured_agents,
-            dry_run,
+            options.dry_run,
             ownership_data_root,
-            rebase_mcp_journal,
+            options.rebase_mcp_journal,
         )
     }
 
-    /// Agents selected for an MCP operation, honoring CLI --agents then
-    /// default_agents. Shared by sync and revert.
-    fn filtered_mcp_agents(
+    fn mcp_agent_selected(
         &self,
-        enabled_agents: Vec<crate::mcp::McpAgent>,
+        agent: crate::mcp::McpAgent,
         agents_filter: Option<&Vec<String>>,
-    ) -> Vec<crate::mcp::McpAgent> {
+    ) -> bool {
         if let Some(filter) = agents_filter {
-            enabled_agents
-                .into_iter()
-                .filter(|agent| filter.iter().any(|f| mcp_agent_matches_filter(*agent, f)))
-                .collect()
+            filter.iter().any(|f| mcp_agent_matches_filter(agent, f))
         } else if !self.config.default_agents.is_empty() {
-            // Apply default_agents filtering
-            enabled_agents
-                .into_iter()
-                .filter(|agent| {
-                    self.config
-                        .default_agents
-                        .iter()
-                        .any(|f| mcp_agent_matches_filter(*agent, f))
-                })
-                .collect()
+            self.config
+                .default_agents
+                .iter()
+                .any(|f| mcp_agent_matches_filter(agent, f))
         } else {
-            enabled_agents
+            true
         }
     }
 
@@ -1652,6 +1713,7 @@ pub(crate) mod test_support {
             enabled: agent_enabled,
             description: String::new(),
             targets,
+            ..Default::default()
         };
 
         let mut agents = BTreeMap::new();

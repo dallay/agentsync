@@ -2691,6 +2691,19 @@ pub struct McpGenerator {
     merge_strategy: McpMergeStrategy,
 }
 
+/// Resolved effective MCP configuration for a single enabled agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedAgentMcpConfig {
+    /// The canonical MCP agent target.
+    pub agent: McpAgent,
+    /// The configured agent key name from `agentsync.toml` (used in diagnostics).
+    pub config_agent_name: String,
+    /// Effective merge strategy for this agent.
+    pub merge_strategy: McpMergeStrategy,
+    /// Effective MCP server map for this agent.
+    pub servers: BTreeMap<String, McpServerConfig>,
+}
+
 struct McpGenerationOptions<'a> {
     dry_run: bool,
     ownership: Option<(&'a McpOwnershipStore, &'a BTreeSet<String>)>,
@@ -3209,11 +3222,11 @@ impl McpGenerator {
         )
     }
 
-    /// Apply generated MCP configs while journaling exact pre-write snapshots.
-    pub(crate) fn generate_all_with_ownership(
-        &self,
+    /// Apply per-agent generated MCP configs while validating shared output paths
+    /// before staging or writing any file, and journaling exact pre-write snapshots.
+    pub(crate) fn generate_all_per_agent_with_ownership(
         project_root: &Path,
-        enabled_agents: &[McpAgent],
+        resolved_agents: &[ResolvedAgentMcpConfig],
         configured_agents: &[McpAgent],
         dry_run: bool,
         data_root: Option<&Path>,
@@ -3232,14 +3245,131 @@ impl McpGenerator {
         } else {
             McpOwnershipStore::open(project_root)?
         };
-        self.generate_all_internal(
+        Self::generate_all_per_agent_internal(
             project_root,
-            enabled_agents,
+            resolved_agents,
             dry_run,
             Some(&store),
             configured_agents,
             allow_rebase,
         )
+    }
+
+    fn generate_all_per_agent_internal(
+        project_root: &Path,
+        resolved_agents: &[ResolvedAgentMcpConfig],
+        dry_run: bool,
+        ownership_store: Option<&McpOwnershipStore>,
+        configured_agents: &[McpAgent],
+        allow_rebase: bool,
+    ) -> Result<McpSyncResult> {
+        // Build per-agent generators (which unescape secret escapes) and validate shared paths
+        // BEFORE staging or writing any files.
+        let prepared: Vec<(&ResolvedAgentMcpConfig, McpGenerator)> = resolved_agents
+            .iter()
+            .map(|entry| {
+                let generator = McpGenerator::new(entry.servers.clone(), entry.merge_strategy);
+                (entry, generator)
+            })
+            .collect();
+
+        let mut seen_paths: BTreeMap<PathBuf, usize> = BTreeMap::new();
+        for (idx, (entry, generator)) in prepared.iter().enumerate() {
+            let Some(path) = entry.agent.resolved_config_path(project_root) else {
+                continue;
+            };
+            if let Some(&first_idx) = seen_paths.get(&path) {
+                let (first_entry, first_generator) = &prepared[first_idx];
+                if first_entry.merge_strategy != entry.merge_strategy
+                    || first_generator.get_enabled_servers() != generator.get_enabled_servers()
+                {
+                    let display_path = path.strip_prefix(project_root).unwrap_or(&path).display();
+                    return fatal_mcp(Err(anyhow::anyhow!(
+                        "Conflicting MCP configuration for shared path '{}' between agents '{}' and '{}'",
+                        display_path,
+                        first_entry.config_agent_name,
+                        entry.config_agent_name,
+                    )));
+                }
+            } else {
+                seen_paths.insert(path, idx);
+            }
+        }
+
+        let mut total_result = McpSyncResult::default();
+        let mut handled_paths: BTreeSet<PathBuf> = BTreeSet::new();
+
+        for (entry, generator) in &prepared {
+            let agent = entry.agent;
+            let span = tracing::info_span!(
+                "agentsync",
+                operation = "mcp",
+                agent_id = %agent.id(),
+                outcome = tracing::field::Empty
+            );
+            let _enter = span.enter();
+
+            let path = match agent.resolved_config_path(project_root) {
+                Some(p) => p,
+                None => continue,
+            };
+            if !handled_paths.insert(path.clone()) {
+                tracing::debug!(
+                    config_path = %path.display(),
+                    agent = %agent.id(),
+                    "Skipping already-handled MCP config path"
+                );
+                continue;
+            }
+
+            let owners: BTreeSet<String> = configured_agents
+                .iter()
+                .filter(|owner| owner.resolved_config_path(project_root).as_deref() == Some(&path))
+                .map(|owner| owner.id().to_string())
+                .chain(std::iter::once(agent.id().to_string()))
+                .collect();
+
+            let enabled_servers = generator.get_enabled_servers();
+            match generator.generate_for_agent_with_servers(
+                agent,
+                project_root,
+                &enabled_servers,
+                dry_run,
+                ownership_store.map(|store| (store, &owners)),
+                allow_rebase,
+            ) {
+                Ok(result) => {
+                    total_result.created += result.created;
+                    total_result.updated += result.updated;
+                    total_result.skipped += result.skipped;
+                    let outcome = if result.errors > 0 {
+                        "error"
+                    } else if result.created > 0 {
+                        "created"
+                    } else if result.updated > 0 {
+                        "updated"
+                    } else {
+                        "skipped"
+                    };
+                    span.record("outcome", outcome);
+                }
+                Err(e) => {
+                    tracing::error!(
+                        agent = %agent.name(),
+                        config_path = %path.display(),
+                        error = %e,
+                        "Error generating agent config"
+                    );
+                    span.record("outcome", "error");
+                    if ownership_store.is_some() && e.downcast_ref::<FatalMcpError>().is_some() {
+                        return Err(e);
+                    }
+                    total_result.errors += 1;
+                }
+            }
+        }
+
+        Ok(total_result)
     }
 
     fn generate_all_internal(
@@ -5495,6 +5625,7 @@ command = "remove-cmd"
                     enabled: true,
                     description: String::new(),
                     targets: BTreeMap::new(),
+                    ..Default::default()
                 },
             ),
             (
@@ -5503,6 +5634,7 @@ command = "remove-cmd"
                     enabled: true,
                     description: String::new(),
                     targets: BTreeMap::new(),
+                    ..Default::default()
                 },
             ),
             (
@@ -5511,6 +5643,7 @@ command = "remove-cmd"
                     enabled: true,
                     description: String::new(),
                     targets: BTreeMap::new(),
+                    ..Default::default()
                 },
             ),
             (
@@ -5519,6 +5652,7 @@ command = "remove-cmd"
                     enabled: false,
                     description: String::new(),
                     targets: BTreeMap::new(),
+                    ..Default::default()
                 },
             ),
             (
@@ -5527,6 +5661,7 @@ command = "remove-cmd"
                     enabled: true,
                     description: String::new(),
                     targets: BTreeMap::new(),
+                    ..Default::default()
                 },
             ),
         ]);

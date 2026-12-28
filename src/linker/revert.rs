@@ -3085,6 +3085,7 @@ mod tests {
             enabled: true,
             description: String::new(),
             targets: std::collections::BTreeMap::from([("target".to_string(), target)]),
+            ..Default::default()
         };
         let config = crate::config::Config {
             source_dir: ".agents".to_string(),
@@ -4327,6 +4328,7 @@ mod tests {
             enabled: true,
             description: String::new(),
             targets: std::collections::BTreeMap::from([("commands".to_string(), target)]),
+            ..Default::default()
         };
         let config = crate::config::Config {
             source_dir: ".agents".to_string(),
@@ -4468,6 +4470,7 @@ mod tests {
             enabled: true,
             description: String::new(),
             targets: std::collections::BTreeMap::from([("commands".to_string(), target)]),
+            ..Default::default()
         };
         let config = crate::config::Config {
             source_dir: ".agents".to_string(),
@@ -4523,6 +4526,7 @@ mod tests {
             enabled: true,
             description: String::new(),
             targets: std::collections::BTreeMap::from([("commands".to_string(), target)]),
+            ..Default::default()
         };
         let config = crate::config::Config {
             source_dir: ".agents".to_string(),
@@ -4581,6 +4585,7 @@ mod tests {
             enabled: true,
             description: String::new(),
             targets: std::collections::BTreeMap::from([("commands".to_string(), target)]),
+            ..Default::default()
         };
         let config = crate::config::Config {
             source_dir: ".agents".to_string(),
@@ -4651,6 +4656,7 @@ mod tests {
             enabled: true,
             description: String::new(),
             targets: std::collections::BTreeMap::from([("commands".to_string(), target)]),
+            ..Default::default()
         };
         let config = crate::config::Config {
             source_dir: ".agents".to_string(),
