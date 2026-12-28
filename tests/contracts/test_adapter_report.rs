@@ -475,6 +475,27 @@ fn apply_dry_run_uses_the_linker_agent_filter_for_aliases() {
 }
 
 #[test]
+fn apply_dry_run_resolves_default_agent_aliases() {
+    let project = project();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    let config = std::fs::read_to_string(&config_path)
+        .unwrap()
+        .replace(
+            "[agents.codex]\nenabled = true",
+            "default_agents = [\"codex-cli\"]\n[agents.codex]\nenabled = true\n[agents.opencode]\nenabled = true",
+        );
+    std::fs::write(config_path, config).unwrap();
+
+    let output = apply_dry_run(&project);
+
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("reviewer -> codex"), "{stdout}");
+    assert!(!stdout.contains("reviewer -> opencode"), "{stdout}");
+    assert!(!stdout.contains("unknown schema"), "{stdout}");
+}
+
+#[test]
 fn apply_dry_run_does_not_report_disabled_agent_matches() {
     let project = project();
     let config_path = project.path().join(".agents/agentsync.toml");
