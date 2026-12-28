@@ -18,6 +18,28 @@ pub const CONFIG_FILE_NAME: &str = "agentsync.toml";
 pub const DEFAULT_SOURCE_DIR: &str = ".agents";
 const MAX_CONFIG_FILE_SIZE: u64 = 10 * 1024 * 1024;
 
+/// Error returned when no `agentsync.toml` file can be found in the start
+/// directory or any of its ancestors.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "Could not find {CONFIG_FILE_NAME} in {} or any parent directory",
+    start_dir.display()
+)]
+pub struct ConfigNotFoundError {
+    /// Directory where the upward config search started.
+    pub start_dir: PathBuf,
+}
+
+impl ConfigNotFoundError {
+    /// Default remediation hint for missing configuration files.
+    pub const HINT: &'static str = "Run `agentsync init` to create a configuration file.";
+
+    /// Return the remediation hint for this error.
+    pub fn hint(&self) -> &'static str {
+        Self::HINT
+    }
+}
+
 /// Represents the root of the `agentsync.toml` configuration file.
 #[derive(Debug, Deserialize, Clone)]
 pub struct Config {
@@ -445,11 +467,10 @@ impl Config {
 
             // Move up to parent directory
             if !current.pop() {
-                anyhow::bail!(
-                    "Could not find {} in {} or any parent directory",
-                    CONFIG_FILE_NAME,
-                    start_dir.display()
-                );
+                return Err(ConfigNotFoundError {
+                    start_dir: start_dir.to_path_buf(),
+                }
+                .into());
             }
         }
     }
@@ -1100,6 +1121,18 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let result = Config::find_config(temp_dir.path());
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_find_config_not_found_provides_init_hint() {
+        let temp_dir = TempDir::new().unwrap();
+        let err = Config::find_config(temp_dir.path()).unwrap_err();
+        let not_found = err
+            .downcast_ref::<ConfigNotFoundError>()
+            .expect("missing config should return ConfigNotFoundError");
+        assert_eq!(not_found.start_dir, temp_dir.path());
+        assert!(err.to_string().contains(CONFIG_FILE_NAME));
+        assert!(not_found.hint().contains("agentsync init"));
     }
 
     // ==========================================================================

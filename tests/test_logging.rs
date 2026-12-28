@@ -755,3 +755,250 @@ fn rust_log_debug_emits_debug_and_log_level_warn_overrides_it() {
         "--log-level warn did not override RUST_LOG=debug: {warn_stderr}"
     );
 }
+
+#[test]
+fn malformed_config_human_stderr_shows_full_cause_chain_once() {
+    let temp_dir = TempDir::new().unwrap();
+    let root = temp_dir.path();
+    let agents_dir = root.join(".agents");
+    fs::create_dir_all(&agents_dir).unwrap();
+    fs::write(
+        agents_dir.join("agentsync.toml"),
+        "[agents.claude]\nenabled = [invalid\n",
+    )
+    .unwrap();
+
+    let output = run_agentsync(root, &["apply"]);
+    assert_eq!(output.status.code(), Some(1));
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr.matches("Command failed").count(),
+        1,
+        "top-level failure must be emitted exactly once: {stderr}"
+    );
+    assert!(
+        stderr.contains("Failed to parse config file"),
+        "outer Config::load context missing: {stderr}"
+    );
+    assert!(
+        stderr.contains("Caused by:"),
+        "cause chain header missing: {stderr}"
+    );
+    assert!(
+        stderr.contains("line 2") && stderr.contains("column"),
+        "TOML line/column details missing from stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("\u{1b}["),
+        "piped stderr must not contain ANSI escapes: {stderr:?}"
+    );
+}
+
+#[test]
+fn missing_config_human_stderr_shows_init_hint() {
+    let temp_dir = TempDir::new().unwrap();
+    let output = run_agentsync(temp_dir.path(), &["apply"]);
+    assert_eq!(output.status.code(), Some(1));
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr.matches("Command failed").count(),
+        1,
+        "top-level failure must be emitted exactly once: {stderr}"
+    );
+    assert!(
+        stderr.contains("Could not find agentsync.toml"),
+        "missing config message missing: {stderr}"
+    );
+    assert!(
+        stderr.contains("agentsync init"),
+        "remediation hint for agentsync init missing: {stderr}"
+    );
+}
+
+#[test]
+fn log_level_off_and_rust_log_off_still_render_human_error_chain() {
+    let temp_dir = TempDir::new().unwrap();
+    let root = temp_dir.path();
+    let agents_dir = root.join(".agents");
+    fs::create_dir_all(&agents_dir).unwrap();
+    fs::write(
+        agents_dir.join("agentsync.toml"),
+        "[agents.claude]\nenabled = [invalid\n",
+    )
+    .unwrap();
+
+    let flag_output = run_agentsync(root, &["apply", "--log-level", "off"]);
+    assert_eq!(flag_output.status.code(), Some(1));
+    let flag_stderr = String::from_utf8_lossy(&flag_output.stderr);
+    assert!(
+        flag_stderr.contains("Command failed"),
+        "--log-level off silenced top-level error: {flag_stderr}"
+    );
+    assert!(
+        flag_stderr.contains("Failed to parse config file"),
+        "outer context missing under --log-level off: {flag_stderr}"
+    );
+    assert!(
+        flag_stderr.contains("line 2"),
+        "TOML cause missing under --log-level off: {flag_stderr}"
+    );
+
+    let env_output = Command::new(agentsync_bin())
+        .current_dir(root)
+        .env("RUST_LOG", "off")
+        .args(["apply"])
+        .output()
+        .unwrap();
+    assert_eq!(env_output.status.code(), Some(1));
+    let env_stderr = String::from_utf8_lossy(&env_output.stderr);
+    assert!(
+        env_stderr.contains("Command failed"),
+        "RUST_LOG=off silenced top-level error: {env_stderr}"
+    );
+    assert!(
+        env_stderr.contains("Failed to parse config file"),
+        "outer context missing under RUST_LOG=off: {env_stderr}"
+    );
+    assert!(
+        env_stderr.contains("line 2"),
+        "TOML cause missing under RUST_LOG=off: {env_stderr}"
+    );
+}
+
+#[test]
+fn malformed_config_json_and_log_level_off_emit_valid_json_error_chain() {
+    let temp_dir = TempDir::new().unwrap();
+    let root = temp_dir.path();
+    let agents_dir = root.join(".agents");
+    fs::create_dir_all(&agents_dir).unwrap();
+    fs::write(
+        agents_dir.join("agentsync.toml"),
+        "[agents.claude]\nenabled = [invalid\n",
+    )
+    .unwrap();
+
+    // Default log level with --log-format json: root span + single JSON error event.
+    let output = run_agentsync(root, &["apply", "--log-format", "json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("Error: "),
+        "plaintext Error prefix leaked: {stderr}"
+    );
+    assert!(
+        stderr
+            .lines()
+            .all(|line| serde_json::from_str::<serde_json::Value>(line).is_ok()),
+        "every stderr line must be valid JSON: {stderr}"
+    );
+    let events = json_events(&stderr);
+    assert!(
+        events.iter().any(|event| {
+            has_field(event, "operation", "apply") && has_field(event, "outcome", "error")
+        }),
+        "root apply error span missing: {stderr}"
+    );
+    let error_events: Vec<_> = events
+        .iter()
+        .filter(|event| event["fields"]["message"] == "Command failed")
+        .collect();
+    assert_eq!(
+        error_events.len(),
+        1,
+        "expected exactly one Command failed JSON event: {stderr}"
+    );
+    let fields = &error_events[0]["fields"];
+    assert!(
+        fields["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("Failed to parse config file")),
+        "outer context missing in JSON error: {stderr}"
+    );
+    let causes = fields["causes"]
+        .as_array()
+        .expect("causes must be a JSON array");
+    assert!(
+        causes
+            .iter()
+            .any(|cause| cause.as_str().is_some_and(|s| s.contains("line 2"))),
+        "TOML cause missing in JSON causes array: {stderr}"
+    );
+
+    // --log-level off with --log-format json: routine logs suppressed, single JSON error emitted.
+    let off_output = run_agentsync(
+        root,
+        &["apply", "--log-format", "json", "--log-level", "off"],
+    );
+    assert_eq!(off_output.status.code(), Some(1));
+    let off_stderr = String::from_utf8_lossy(&off_output.stderr);
+    assert!(
+        !off_stderr.contains("Error: "),
+        "plaintext Error prefix leaked: {off_stderr}"
+    );
+    let off_lines: Vec<&str> = off_stderr.lines().collect();
+    assert_eq!(
+        off_lines.len(),
+        1,
+        "expected exactly one JSON error line under --log-level off: {off_stderr}"
+    );
+    let off_event: serde_json::Value =
+        serde_json::from_str(off_lines[0]).expect("line must parse as JSON");
+    assert_eq!(off_event["fields"]["message"], "Command failed");
+    assert!(
+        off_event["fields"]["causes"].as_array().is_some_and(|c| c
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.contains("line 2")))),
+        "TOML cause missing under --log-level off: {off_stderr}"
+    );
+}
+
+#[test]
+fn missing_config_json_emits_structured_hint_and_keeps_stdout_clean() {
+    let temp_dir = TempDir::new().unwrap();
+    let output = run_agentsync(
+        temp_dir.path(),
+        &[
+            "status",
+            "--json",
+            "--log-format",
+            "json",
+            "--log-level",
+            "off",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        output.stdout.is_empty(),
+        "stdout must stay free of error text: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("Error: "),
+        "plaintext Error prefix leaked: {stderr}"
+    );
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(lines.len(), 1, "expected one JSON error line: {stderr}");
+    let event: serde_json::Value =
+        serde_json::from_str(lines[0]).expect("stderr line must parse as JSON");
+    assert_eq!(event["fields"]["message"], "Command failed");
+    assert!(
+        event["fields"]["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("Could not find agentsync.toml")),
+        "missing config error text absent: {stderr}"
+    );
+    assert!(
+        event["fields"]["causes"].is_array(),
+        "causes must be a JSON array: {stderr}"
+    );
+    assert!(
+        event["fields"]["hint"]
+            .as_str()
+            .is_some_and(|s| s.contains("agentsync init")),
+        "hint must suggest agentsync init: {stderr}"
+    );
+}
