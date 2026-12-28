@@ -497,10 +497,6 @@ impl LockedOwnership {
                 (previous.original_content.clone(), owners)
             }
             Some(previous) if allow_rebase => {
-                tracing::warn!(
-                    config_path = %config_path.display(),
-                    "Explicit MCP ownership rebase accepted; the original snapshot is retained and a later revert can discard intervening edits"
-                );
                 let mut owners = previous.agent_ids.clone();
                 owners.extend(agent_ids);
                 (previous.original_content.clone(), owners)

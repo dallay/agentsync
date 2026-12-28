@@ -12,3 +12,6 @@ mod skill_list_output_contract;
 #[path = "contracts/test_skill_test_output.rs"]
 mod skill_test_output_contract;
 mod unit;
+
+#[path = "contracts/test_mcp_doctor.rs"]
+mod mcp_doctor_contract;

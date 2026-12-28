@@ -610,6 +610,34 @@ agentsync doctor [OPTIONS]
 - **Detecta skills de Claude sin administrar**: advierte si `.claude/skills/` contiene elementos que no administra ningún destino configurado en `agentsync.toml`.
 - **Detecta incompatibilidades reconocidas en el modo de skills**: advierte si un destino de skills usa `symlink-contents`, pero el destino ya es el symlink de directorio esperado, de modo que `apply` provocaría cambios innecesarios.
 
+#### Comprobar la propiedad de archivos MCP sin conexión
+
+```bash
+agentsync doctor --mcp
+agentsync doctor --mcp --json
+agentsync doctor --mcp --agents codex,cursor --fix
+```
+
+Comprueba una vez cada destino MCP habilitado, incluidos los archivos compartidos. Usa `--agents`
+para limitar el alcance. Este modo lee las copias locales de los plugins sin ejecutar servidores.
+Solo escribe con `--fix` y deja intactos los archivos sin registro de propiedad.
+
+- `apply --dry-run` detecta conflictos de propiedad. Si añades `--rebase-mcp-journal`, muestra
+  qué ocurriría si aceptaras los cambios.
+- `apply` puede normalizar el TOML de Codex o JSON estricto cuando todos los valores coinciden y
+  el archivo generado reproduce la huella de la última aplicación. Los comentarios, las claves
+  duplicadas y las comparaciones dudosas requieren revisión.
+- `doctor --mcp --fix` también restaura archivos ausentes si coinciden las huellas. Vuelve a
+  comprobar cada archivo bajo bloqueo. Puede reparar un archivo y terminar con error por otro.
+- Si cambiaron valores, guarda una copia y revisa el archivo local y la configuración del proyecto.
+  Usa `apply --agents codex --rebase-mcp-journal` solo si aceptas la combinación y el riesgo de
+  perder las ediciones posteriores con `revert`. Evita esa opción en hooks automáticos.
+
+El esquema JSON 1 devuelve `ok` y `checks`. Cada comprobación incluye `agent`, `path`, `status`
+y `advice`, sin valores de los servidores. `differing_fields` enumera los campos reconocidos que difieren del resultado generado. Los estados `missing`, `missing_changed`, `journal_error`, `modified`
+y `unverified` producen un código de salida distinto de cero. Los demás estados son `in_sync`,
+`untracked`, `format_only` y `repaired`.
+
 ### `--version`
 
 Muestra la versión actual de la CLI de AgentSync.
