@@ -6,7 +6,9 @@ const currentYear = new Date().getFullYear();
 const locale = Astro.locals.starlightRoute.locale;
 const isSpanish = locale === "es";
 const docsHref = withBase(withLocale("/guides/getting-started/", locale));
-const contributingHref = withBase(withLocale("/contributing/contributing/", locale));
+const contributingHref = withBase(
+	withLocale("/contributing/contributing/", locale),
+);
 const ariaLabel = isSpanish ? "Enlaces del pie de página" : "Footer links";
 const tagline = isSpanish
 	? "Sincroniza tus agentes de IA en todos tus asistentes, al instante."
@@ -16,7 +18,9 @@ const docsAriaLabel = isSpanish ? "Documentación" : "Docs";
 const contributingAriaLabel = isSpanish ? "Contribuir" : "Contributing";
 const contributingLabel = isSpanish ? "Contribuir" : "Contributing";
 const builtWithLabel = isSpanish ? "Creado con" : "Built with";
-const copyrightLabel = isSpanish ? "Todos los derechos reservados." : "All rights reserved.";
+const copyrightLabel = isSpanish
+	? "Todos los derechos reservados."
+	: "All rights reserved.";
 ---
 
 <footer class="as-footer" aria-label={ariaLabel}>

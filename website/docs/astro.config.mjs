@@ -102,7 +102,11 @@ export default defineConfig({
 							translations: { es: "Integración de MCP" },
 							slug: "guides/mcp",
 						},
-						{ label: "Skills", translations: { es: "Skills" }, slug: "guides/skills" },
+						{
+							label: "Skills",
+							translations: { es: "Skills" },
+							slug: "guides/skills",
+						},
 						{
 							label: "Profiles",
 							translations: { es: "Perfiles" },
@@ -129,17 +133,17 @@ export default defineConfig({
 							translations: { es: "Referencia de la línea de comandos" },
 							slug: "reference/cli",
 						},
-					{
+						{
 							label: "Configuration",
 							translations: { es: "Configuración" },
 							slug: "reference/configuration",
 						},
-					{
+						{
 							label: "Inspect Output",
 							translations: { es: "Salida de inspect" },
 							slug: "reference/inspect-output",
 						},
-					{
+						{
 							label: "Status Output",
 							translations: { es: "Salida de status" },
 							slug: "reference/status-output",

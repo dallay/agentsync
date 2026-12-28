@@ -9,14 +9,25 @@ const normalizeBase = (base: string): string =>
 const normalizeHref = (href: string): string =>
 	href.startsWith("/") ? href : `/${href}`;
 
-export const withLocale = (href: string, locale: string | undefined): string => {
-	if (!locale || href.startsWith("#") || href.startsWith("?") || isExternalLink(href)) {
+export const withLocale = (
+	href: string,
+	locale: string | undefined,
+): string => {
+	if (
+		!locale ||
+		href.startsWith("#") ||
+		href.startsWith("?") ||
+		isExternalLink(href)
+	) {
 		return href;
 	}
 
 	const normalizedHref = normalizeHref(href);
 	const localePrefix = `/${locale}`;
-	if (normalizedHref === localePrefix || normalizedHref.startsWith(`${localePrefix}/`)) {
+	if (
+		normalizedHref === localePrefix ||
+		normalizedHref.startsWith(`${localePrefix}/`)
+	) {
 		return href;
 	}
 
