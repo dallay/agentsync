@@ -776,6 +776,55 @@ The JSON contract is documented in <BaseLink href="/reference/inspect-output/">I
 
 ---
 
+### `adapter`
+
+Preview or explicitly generate native custom-agent files from the versioned `agent_definitions`
+section. The command reads the effective project configuration and instruction files. It does not
+run `apply`, contact a provider, or start MCP servers.
+
+```bash
+agentsync adapter preview --provider <id> [--json] [--project-root <path>]
+agentsync adapter generate --provider <id> [--accept-review] [--json] [--project-root <path>]
+```
+
+Generators are available for `opencode` and `codex`. Preview also reports Claude's dated field
+matrix; Claude generation is not implemented. Providers without a versioned schema return
+`unknown` fields and cannot generate files.
+
+| Provider schema (verified) | Mapping and restrictions |
+| --- | --- |
+| OpenCode agent frontmatter V2 (`2026-12-28`) | Maps name, description, role, positive `max_steps`, and `hidden`. Instructions, model availability, reasoning variant, and permission rules require review. `reasoning_effort` is incompatible without a model ID or when the model already contains `#`. |
+| Codex custom-agent TOML (`2026-12-28`) | Maps name, description, and `developer_instructions`; a file represents a subagent. Only `permission_policy = "inherit"` is compatible. Provider-qualified model IDs, `max_steps`, and `hidden` are incompatible; model catalog and reasoning effort require review. |
+| Claude Code subagent frontmatter (`2026-12-28`) | Preview-only matrix. Name, description, and Markdown body are mapped within their limits; role defaults to subagent. Permissions, model, reasoning effort, and turn limits require review; `hidden` is unsupported. Names beginning with `-`, containing `:`, or longer than 256 characters are incompatible. |
+
+`preview` is read-only. Its JSON schema version `1` includes each destination, the complete candidate
+content, destination state, and the field-level compatibility report. Candidate content includes the
+configured Markdown instructions; do not capture preview output in logs that are not approved to
+store that content.
+
+`generate` writes only `.opencode/agents/<id>.md` or `.codex/agents/<id>.toml`. It refuses unknown or
+incompatible fields, symlinked paths, and existing files without an AgentSync ownership marker. It
+updates marked files atomically and leaves unrelated files untouched. It rejects non-portable IDs,
+Windows device basenames, and IDs that collide on case-insensitive filesystems. A blocking definition
+or path conflict prevents all output files from being written. The JSON result lists `generated`,
+`unchanged`, and field-level `reports` without repeating instruction content.
+
+If the preview reports `requires-human-review`, inspect the candidate and rerun `generate` with
+`--accept-review`. That flag acknowledges reviewed mappings; it does not permit incompatible,
+unknown, or conflicting output. OpenCode permission rules use a deny-all rule followed by explicit
+allow rules: `read-only` allows only read, glob, and grep; `workspace-write` additionally allows
+edit. Both explicitly deny `external_directory` and do not allow shell execution. OpenCode `inherit`
+leaves native permission rules unset and requires review. Codex only accepts `inherit`; custom agent
+TOML never overrides parent permissions or sandbox settings.
+
+```bash
+agentsync adapter preview --provider opencode --json
+agentsync adapter generate --provider opencode --accept-review
+agentsync adapter generate --provider codex --accept-review --json
+```
+
+---
+
 ### `status`
 
 Verify the status of AgentSync-managed targets and report drift.

@@ -680,6 +680,56 @@ Ejemplos:
 
 El contrato JSON está documentado en la <BaseLink href="/reference/inspect-output/">referencia de salida de inspect</BaseLink>.
 
+### `adapter`
+
+Previsualiza o genera explícitamente archivos nativos de agentes personalizados desde la sección
+versionada `agent_definitions`. El comando lee la configuración efectiva del proyecto y los archivos
+de instrucciones. No ejecuta `apply`, no se conecta a proveedores ni inicia servidores MCP.
+
+```bash
+agentsync adapter preview --provider <id> [--json] [--project-root <path>]
+agentsync adapter generate --provider <id> [--accept-review] [--json] [--project-root <path>]
+```
+
+Hay generadores para `opencode` y `codex`. El preview también informa la matriz fechada de Claude,
+pero no genera archivos de Claude. Los proveedores sin un esquema versionado devuelven campos
+`unknown` y no pueden generar archivos.
+
+| Esquema del proveedor (verificado) | Traducciones y restricciones |
+| --- | --- |
+| OpenCode agent frontmatter V2 (`2026-12-28`) | Traduce nombre, descripción, rol, `max_steps` positivo y `hidden`. Las instrucciones, disponibilidad del modelo, variante de razonamiento y reglas de permisos requieren revisión. `reasoning_effort` es incompatible si no hay un ID de modelo o si el modelo ya contiene `#`. |
+| Codex custom-agent TOML (`2026-12-28`) | Traduce nombre, descripción y `developer_instructions`; cada archivo representa un subagente. Solo es compatible `permission_policy = "inherit"`. Los ID de modelo con proveedor, `max_steps` y `hidden` son incompatibles; el catálogo de modelos y el esfuerzo de razonamiento requieren revisión. |
+| Claude Code subagent frontmatter (`2026-12-28`) | Matriz solo para vista previa. Traduce nombre, descripción y cuerpo Markdown dentro de sus límites; el rol predeterminado es subagente. Permisos, modelo, esfuerzo de razonamiento y límites de turnos requieren revisión; `hidden` no es compatible. Son incompatibles los nombres que empiezan con `-`, contienen `:` o superan 256 caracteres. |
+
+`preview` es de solo lectura. Su esquema JSON `1` incluye cada destino, el contenido candidato
+completo, el estado del destino y el informe de compatibilidad por campo. El contenido candidato
+incluye las instrucciones Markdown configuradas; no guardes la salida en logs que no estén aprobados
+para contener ese contenido.
+
+`generate` solo escribe en `.opencode/agents/<id>.md` o `.codex/agents/<id>.toml`. Rechaza campos
+desconocidos o incompatibles, rutas con symlinks y archivos existentes sin un marcador de propiedad
+de AgentSync. Actualiza los archivos marcados de forma atómica y conserva los archivos ajenos. Rechaza
+IDs no portables, nombres reservados de dispositivos Windows e IDs que colisionan en sistemas de
+archivos que no distinguen mayúsculas. Una definición bloqueante o un conflicto de ruta impide escribir
+todos los archivos. El resultado JSON
+enumera `generated`, `unchanged` y los `reports` por campo, sin repetir el contenido de instrucciones.
+
+Si el preview indica `requires-human-review`, revisa el contenido candidato y vuelve a ejecutar
+`generate` con `--accept-review`. Esta opción confirma que revisaste las traducciones; no permite
+generar campos incompatibles, desconocidos o con conflictos. Las reglas de permisos de OpenCode usan
+una regla inicial que deniega todo y luego reglas explícitas de permiso: `read-only` solo permite
+`read`, `glob` y `grep`; `workspace-write` también permite `edit`. Ambas deniegan explícitamente
+`external_directory` y no permiten ejecutar shell. `inherit` deja sin definir las reglas nativas de
+permisos y requiere revisión.
+Codex solo admite `inherit`; los archivos TOML de agentes personalizados no pueden reemplazar los
+permisos ni el sandbox del agente padre.
+
+```bash
+agentsync adapter preview --provider opencode --json
+agentsync adapter generate --provider opencode --accept-review
+agentsync adapter generate --provider codex --accept-review --json
+```
+
 ### `status`
 
 Verifica el estado de los destinos administrados por AgentSync e informa diferencias.
