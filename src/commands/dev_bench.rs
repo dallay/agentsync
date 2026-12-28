@@ -178,6 +178,7 @@ pub(crate) mod fixtures {
             enabled: true,
             description: String::new(),
             targets,
+            ..Default::default()
         };
 
         let mut agents = BTreeMap::new();

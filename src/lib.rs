@@ -32,7 +32,7 @@ pub mod status;
 pub mod update_check;
 
 pub use config::Config;
-pub use linker::{Linker, SyncOptions, SyncResult};
+pub use linker::{Linker, McpSyncOptions, SyncOptions, SyncResult};
 pub use mcp::{McpAgent, McpAgentDocumentation, McpGenerator, McpSyncResult};
 
 /// Convert an AgentSync command filename to the Z-Code command filename.

@@ -33,6 +33,7 @@ fn make_config_with_target(target: TargetConfig) -> Config {
         enabled: true,
         description: String::new(),
         targets,
+        ..Default::default()
     };
 
     let mut agents = BTreeMap::new();

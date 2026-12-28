@@ -672,6 +672,7 @@ mod tests {
             enabled: true,
             description: String::new(),
             targets,
+            ..Default::default()
         };
         let mut agents = BTreeMap::new();
         agents.insert("test".to_string(), agent_config);

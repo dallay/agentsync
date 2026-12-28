@@ -12,7 +12,7 @@ use agentsync::adapters::{AdapterReport, adapter_reports_for_provider, render_ad
 use agentsync::linker::agent_selected;
 use agentsync::logging::LogFormat;
 use agentsync::{
-    Linker, PluginApplyMode, PluginManager, SyncOptions, SyncResult,
+    Linker, McpSyncOptions, PluginApplyMode, PluginManager, SyncOptions, SyncResult,
     config::Config,
     gitignore, init,
     plugins::PluginApplyResult,
@@ -258,6 +258,12 @@ enum Commands {
         /// Explicitly rebase MCP journal hashes after a user edit; later revert restores the original snapshot.
         #[arg(long)]
         rebase_mcp_journal: bool,
+        /// Skip MCP configuration synchronization
+        #[arg(long, conflicts_with = "mcp_overwrite")]
+        no_mcp: bool,
+        /// Force overwrite merge strategy for MCP configurations during this run
+        #[arg(long, conflicts_with = "no_mcp")]
+        mcp_overwrite: bool,
     },
     /// Remove all symlinks created by agentsync
     Clean {
@@ -393,6 +399,8 @@ fn run() -> Result<()> {
             gitignore_local,
             offline,
             rebase_mcp_journal,
+            no_mcp,
+            mcp_overwrite,
         } => run_in_root_span("apply", || {
             handle_apply(ApplyArgs {
                 path,
@@ -405,6 +413,8 @@ fn run() -> Result<()> {
                 gitignore_local,
                 offline,
                 rebase_mcp_journal,
+                no_mcp,
+                mcp_overwrite,
             })?;
             Ok(())
         }),
@@ -512,6 +522,8 @@ struct ApplyArgs {
     gitignore_local: bool,
     offline: bool,
     rebase_mcp_journal: bool,
+    no_mcp: bool,
+    mcp_overwrite: bool,
 }
 
 fn handle_apply(args: ApplyArgs) -> Result<()> {
@@ -625,16 +637,18 @@ fn handle_apply(args: ApplyArgs) -> Result<()> {
         };
         handle_apply_gitignore(&linker, args.dry_run, use_color, gitignore_local_override)?;
     }
-    if linker.config().mcp.enabled
-        && (!linker.config().mcp_servers.is_empty() || !plugin_result.mcp_servers.is_empty())
-    {
+    if !args.no_mcp && linker.has_mcp_sync_work(&plugin_result.mcp_servers) {
         handle_apply_mcp(
             &linker,
-            options.dry_run,
+            McpSyncOptions {
+                dry_run: options.dry_run,
+                no_mcp: args.no_mcp,
+                mcp_overwrite: args.mcp_overwrite,
+                rebase_mcp_journal: args.rebase_mcp_journal,
+            },
             use_color,
             options.agents.as_ref(),
             &plugin_result.mcp_servers,
-            args.rebase_mcp_journal,
             &mut result,
         )?;
     }
@@ -696,21 +710,15 @@ fn handle_apply_gitignore(
 
 fn handle_apply_mcp(
     linker: &Linker,
-    dry_run: bool,
+    mcp_options: McpSyncOptions,
     use_color: bool,
     agents: Option<&Vec<String>>,
     plugin_servers: &std::collections::BTreeMap<String, agentsync::config::McpServerConfig>,
-    rebase_mcp_journal: bool,
     result: &mut SyncResult,
 ) -> Result<()> {
     println!();
-    print_lines(&render_mcp_phase(dry_run, use_color));
-    match linker.sync_mcp_with_servers_with_rebase(
-        dry_run,
-        agents,
-        plugin_servers,
-        rebase_mcp_journal,
-    ) {
+    print_lines(&render_mcp_phase(mcp_options.dry_run, use_color));
+    match linker.sync_mcp_with_options(mcp_options, agents, plugin_servers) {
         Ok(mcp_result) => {
             if mcp_result.created > 0
                 || mcp_result.updated > 0
@@ -1443,6 +1451,7 @@ mod tests {
                     enabled,
                     description: String::new(),
                     targets: BTreeMap::new(),
+                    ..Default::default()
                 },
             );
         }
@@ -1542,5 +1551,45 @@ mod tests {
         assert!(!super::revert_should_cleanup_gitignore(
             &config, &None, &result
         ));
+    }
+
+    #[test]
+    fn apply_cli_parses_no_mcp_flag() {
+        let cli = Cli::try_parse_from(["agentsync", "apply", "--no-mcp"]).unwrap();
+        match cli.command {
+            Commands::Apply {
+                no_mcp,
+                mcp_overwrite,
+                ..
+            } => {
+                assert!(no_mcp);
+                assert!(!mcp_overwrite);
+            }
+            _ => panic!("expected Commands::Apply"),
+        }
+    }
+
+    #[test]
+    fn apply_cli_parses_mcp_overwrite_flag() {
+        let cli = Cli::try_parse_from(["agentsync", "apply", "--mcp-overwrite"]).unwrap();
+        match cli.command {
+            Commands::Apply {
+                no_mcp,
+                mcp_overwrite,
+                ..
+            } => {
+                assert!(!no_mcp);
+                assert!(mcp_overwrite);
+            }
+            _ => panic!("expected Commands::Apply"),
+        }
+    }
+
+    #[test]
+    fn apply_cli_rejects_conflicting_no_mcp_and_mcp_overwrite() {
+        let err = Cli::try_parse_from(["agentsync", "apply", "--no-mcp", "--mcp-overwrite"])
+            .err()
+            .expect("combining --no-mcp and --mcp-overwrite should fail");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 }
