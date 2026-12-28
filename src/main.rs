@@ -24,6 +24,7 @@ mod output;
 use commands::audit::{AuditArgs, AuditExitError, run_audit};
 use commands::dev_bench::{DevBenchArgs, run_dev_bench};
 use commands::doctor::run_doctor;
+use commands::import::{ImportArgs, run_import};
 use commands::inspect::{InspectArgs, run_inspect};
 use commands::lock::{LockArgs, run_lock};
 use commands::plugin::{PluginCommand, run_plugin};
@@ -62,7 +63,10 @@ fn should_spawn_update_check(command: &Commands) -> bool {
     }
     !matches!(
         command,
-        Commands::Inspect { .. } | Commands::Lock { .. } | Commands::Policy { .. }
+        Commands::Inspect { .. }
+            | Commands::Import { .. }
+            | Commands::Lock { .. }
+            | Commands::Policy { .. }
     )
 }
 
@@ -158,6 +162,14 @@ enum Commands {
     Inspect {
         #[command(flatten)]
         args: InspectArgs,
+        /// Project root (defaults to CWD)
+        #[arg(short, long)]
+        project_root: Option<PathBuf>,
+    },
+    /// Import existing native MCP server configurations into agentsync.toml
+    Import {
+        #[command(flatten)]
+        args: ImportArgs,
         /// Project root (defaults to CWD)
         #[arg(short, long)]
         project_root: Option<PathBuf>,
@@ -339,6 +351,12 @@ fn run() -> Result<()> {
             let project_root =
                 current_project_root(project_root, || env::current_dir().map_err(Into::into))?;
             run_inspect(args, project_root)?;
+            Ok(())
+        }),
+        Commands::Import { args, project_root } => run_in_root_span("import", || {
+            let project_root =
+                current_project_root(project_root, || env::current_dir().map_err(Into::into))?;
+            run_import(args, project_root)?;
             Ok(())
         }),
         Commands::Status { args, project_root } => run_in_root_span("status", || {
@@ -1341,7 +1359,7 @@ mod tests {
     #[test]
     fn update_check_decision_matches_command_contract() {
         // Offline, read-only, and dry-run commands must avoid the background update check.
-        let cases: [(&[&str], bool); 56] = [
+        let cases: [(&[&str], bool); 59] = [
             (&["agentsync", "apply"], true),
             (&["agentsync", "apply", "--offline"], false),
             (&["agentsync", "apply", "--dry-run"], false),
@@ -1416,6 +1434,18 @@ mod tests {
             (&["agentsync", "plugin", "restore", "--json"], true),
             (&["agentsync", "dev-bench", "--runs", "1"], true),
             (&["agentsync", "dev-install", "demo", "--json"], true),
+            (&["agentsync", "import"], false),
+            (&["agentsync", "import", "--dry-run", "--json"], false),
+            (
+                &[
+                    "agentsync",
+                    "import",
+                    "--apply",
+                    "--targets",
+                    "claude,codex",
+                ],
+                false,
+            ),
         ];
 
         for (args, expected) in cases {
