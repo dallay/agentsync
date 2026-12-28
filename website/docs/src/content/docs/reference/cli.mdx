@@ -136,7 +136,7 @@ agentsync apply [OPTIONS]
 - `-a, --agents <AGENTS>`: Filter by agent (comma-separated list, e.g., `claude,copilot`). **Overrides** `default_agents` in config.
 - `--no-gitignore`: Skip gitignore reconciliation for that invocation. AgentSync will not write, update, or remove managed entries in either `.gitignore` or `.git/info/exclude` (the resolved local Git exclude file), even if config would otherwise do so.
 - `--gitignore-local`: Write managed entries to `.git/info/exclude` instead of `.gitignore` (overrides config).
-- `--offline`: Zero network for the invocation, including the update checker. Missing Git plugin snapshots fail; run `agentsync plugin restore` first. `--dry-run` never restores snapshots either, but may still run the update checker.
+- `--offline`: Zero network for the invocation, including the update checker. Missing Git plugin snapshots fail; run `agentsync plugin restore` first. `--dry-run` never restores snapshots and skips the background update check even without `--offline`.
 - `--rebase-mcp-journal`: Explicitly allow an apply to continue when a project MCP config differs from its ownership journal. AgentSync keeps the original pre-first-apply snapshot and owner set, applies the configured MCP merge strategy to the current file, and refreshes the recorded hashes. A later `revert` restores the original snapshot and can discard edits made after the first apply; back up and inspect the MCP config before using this option.
 
 **Agent Selection Priority**:
@@ -697,7 +697,7 @@ agentsync inspect --agent <id> [--json] [--strict] [--project-root <path>]
 
 **Flags**:
 - `--agent <id>`: Required. Selects one configured assistant, such as `opencode` or `codex`.
-- `--json`: Emit compact, deterministic JSON v2 on stdout.
+- `--json`: Emit compact, deterministic JSON v4 on stdout.
 - `--strict`: Exit with code `1` if the report contains an error-severity diagnostic.
 - `-p, --project-root <path>`: Project root; defaults to the current directory.
 
@@ -715,6 +715,51 @@ and existing destination server names. Explicit project MCP declarations are the
 plugin contributions require approval in `plugins.allowed_mcp`. A differing explicit/plugin name
 collision is rejected by `apply`. Existing destination entries are preserved or replaced according
 to the configured merge strategy. Existing unmanaged server values are never emitted.
+
+#### Canonical adapter definitions
+
+Define provider-neutral agents in the root `.agents/agentsync.toml` file. The definitions section is
+versioned and rejects unknown fields:
+
+```toml
+[agent_definitions]
+schema_version = 1
+
+[agent_definitions.definitions.reviewer]
+name = "reviewer"
+description = "Reviews source changes"
+role = "subagent"
+instructions_source = ".agents/agent-definitions/reviewer.md"
+permission_policy = "inherit"
+
+[agent_definitions.definitions.reviewer.metadata]
+model = "anthropic/claude-sonnet-5-5"
+```
+
+`instructions_source` is a project-relative Markdown file. `inspect` checks that the path resolves to
+a regular file inside the project; it does not include instruction content in the report. Supported
+roles are `primary`, `subagent`, and `all`. Permission policies are `inherit`, `read-only`, and
+`workspace-write`. Metadata fields are `model`, `reasoning_effort`, `max_steps`, and `hidden`.
+
+`inspect` adds a versioned `adapter_reports` array. `apply --dry-run` prints field losses for the
+selected provider schemas; it does not write native agent files. Reports include the documented
+schema ID and verification date when a profile exists. An unknown provider returns `unknown` for
+each configured field instead of disappearing from the report. `schema_id`, `verified_on`, and
+`documentation_url` are `null` when the schema is unknown. `runtime_version` is always `null`
+because inspection does not invoke provider CLIs or access the network. Older AgentSync releases may
+ignore this new config section. Pin a release with adapter support in automation; do not assume an
+older CLI applied the definitions.
+
+Field dispositions are `translated`, `defaulted`, `omitted`, `incompatible`, `requires-human-review`,
+and `unknown`. A `requires-human-review` or `incompatible` field is not silently discarded. Codex
+custom agents inherit parent permissions and cannot override them; a canonical permission policy
+other than `inherit` is incompatible. Instruction fields require review because OpenCode Markdown
+bodies, Codex `developer_instructions`, and Claude subagent Markdown have different prompt context.
+OpenCode inheritance remains `requires-human-review` until it is proven equivalent to the selected
+global permission rules.
+Claude Code rejects names that start with `-`, contain `:`, or exceed 256 characters; the adapter
+reports those names as incompatible. OpenCode `max_steps` must be positive; `0` is incompatible.
+See <BaseLink href="/reference/inspect-output/">Inspect output</BaseLink> for the JSON contract.
 
 Environment and header names and values are omitted; their objects use deterministic `entry_N`
 labels and contain value classifications only. Project paths that escape the project root are shown

@@ -8,10 +8,15 @@ use colored::Colorize;
 use std::env;
 use std::path::{Path, PathBuf};
 
+use agentsync::adapters::{AdapterReport, adapter_reports_for_provider, render_adapter_reports};
+use agentsync::linker::agent_selected;
 use agentsync::logging::LogFormat;
 use agentsync::{
-    Linker, PluginApplyMode, PluginManager, SyncOptions, SyncResult, config::Config, gitignore,
-    init, plugins::PluginApplyResult, profile::resolve_project_config,
+    Linker, PluginApplyMode, PluginManager, SyncOptions, SyncResult,
+    config::Config,
+    gitignore, init,
+    plugins::PluginApplyResult,
+    profile::{resolve_project_config, resolve_project_config_without_agent_definitions},
 };
 use tracing_subscriber::filter::LevelFilter;
 mod commands;
@@ -35,7 +40,10 @@ use output::{
 };
 
 fn should_spawn_update_check(command: &Commands) -> bool {
-    if matches!(command, Commands::Apply { offline: true, .. }) {
+    if matches!(
+        command,
+        Commands::Apply { offline: true, .. } | Commands::Apply { dry_run: true, .. }
+    ) {
         return false;
     }
     // `skill list` and `skill test` are read-only, offline operations.
@@ -518,7 +526,7 @@ fn handle_apply(args: ApplyArgs) -> Result<()> {
     }
     let config = match resolve_project_config(&config_path) {
         Ok(resolved) => resolved.config,
-        Err(profile_error) if args.clean => {
+        Err(resolution_error) if args.clean => {
             let (base_config, _) = resolve_recovery_config(&config_path)?;
             let linker = Linker::new(base_config, config_path.clone());
             let use_color = human_use_color();
@@ -536,10 +544,31 @@ fn handle_apply(args: ApplyArgs) -> Result<()> {
                 use_color,
             ));
             anyhow::bail!(
-                "profile resolution failed; cleanup used the base config and ownership ledger, and apply was not run: {profile_error}"
+                "configuration resolution failed; cleanup used the recovery config and ownership ledger, and apply was not run: {resolution_error}"
             );
         }
         Err(error) => return Err(error),
+    };
+    let adapter_reports = if args.dry_run {
+        let selection = SyncOptions {
+            agents: args.agents.clone(),
+            ..Default::default()
+        };
+        let target_agents = config
+            .agents
+            .iter()
+            .filter(|(name, agent)| agent_selected(&config, name, agent.enabled, &selection))
+            .map(|(name, _)| name.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        let project_root = Config::project_root(&config_path);
+        target_agents
+            .iter()
+            .flat_map(|agent| {
+                adapter_reports_for_provider(&config.agent_definitions, agent, &project_root)
+            })
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
     };
     let plugin_manager = PluginManager::new(
         Config::project_root(&config_path),
@@ -555,6 +584,7 @@ fn handle_apply(args: ApplyArgs) -> Result<()> {
     if args.dry_run {
         print_lines(&render_dry_run_notice(use_color));
         println!();
+        print_adapter_reports(&adapter_reports);
     }
     let clean_result = if args.clean {
         print_lines(&render_clean_phase_with_color(args.dry_run, use_color));
@@ -621,6 +651,12 @@ fn handle_apply(args: ApplyArgs) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn print_adapter_reports(reports: &[AdapterReport]) {
+    for line in render_adapter_reports(reports) {
+        println!("{line}");
+    }
 }
 
 fn handle_apply_gitignore(
@@ -732,19 +768,31 @@ fn handle_clean(
 fn resolve_recovery_config(config_path: &Path) -> Result<(Config, bool)> {
     match resolve_project_config(config_path) {
         Ok(resolved) => Ok((resolved.config, false)),
-        Err(profile_error) => {
-            let config = Config::load(config_path).with_context(|| {
+        Err(resolution_error) => {
+            if let Ok(resolved) = resolve_project_config_without_agent_definitions(config_path) {
+                tracing::warn!(
+                    error = %resolution_error,
+                    config_path = %config_path.display(),
+                    "Adapter definitions failed validation; recovery keeps the resolved profile config"
+                );
+                println!(
+                    "  {} Adapter definitions failed validation; recovery keeps the resolved profile config",
+                    "!".yellow()
+                );
+                return Ok((resolved.config, false));
+            }
+            let config = Config::load_without_agent_definitions(config_path).with_context(|| {
                 format!(
-                    "profile resolution failed ({profile_error}); failed to load base config for recovery"
+                    "configuration resolution failed ({resolution_error}); failed to load base config for recovery"
                 )
             })?;
             tracing::warn!(
-                error = %profile_error,
+                error = %resolution_error,
                 config_path = %config_path.display(),
-                "Profile resolution failed; using base config and ownership ledger for recovery"
+                "Configuration resolution failed; using base config and ownership ledger for recovery"
             );
             println!(
-                "  {} Profile resolution failed; using base config and ownership ledger for recovery: {profile_error}",
+                "  {} Configuration resolution failed; using base config and ownership ledger for recovery: {resolution_error}",
                 "!".yellow()
             );
             Ok((config, true))
@@ -795,7 +843,7 @@ fn handle_revert(
         Some(p) => p,
         None => Config::find_config(&start_dir)?,
     };
-    let (config, profile_resolution_failed) = resolve_recovery_config(&config_path)?;
+    let (config, config_resolution_failed) = resolve_recovery_config(&config_path)?;
     let linker = Linker::new(config, config_path);
     let use_color = human_use_color();
     if dry_run {
@@ -811,7 +859,7 @@ fn handle_revert(
         ..Default::default()
     };
     let mut result = linker.revert(&options)?;
-    let cleanup_gitignore = !profile_resolution_failed
+    let cleanup_gitignore = !config_resolution_failed
         && revert_should_cleanup_gitignore(linker.config(), &options.agents, &result);
     println!();
     print_lines(&render_mcp_phase(dry_run, use_color));
@@ -1287,16 +1335,16 @@ mod tests {
         assert!(should_spawn_update_check(&online.command));
         let dry_run = Cli::try_parse_from(["agentsync", "apply", "--dry-run"])
             .expect("apply --dry-run should parse");
-        assert!(should_spawn_update_check(&dry_run.command));
+        assert!(!should_spawn_update_check(&dry_run.command));
     }
 
     #[test]
     fn update_check_decision_matches_command_contract() {
-        // Only offline or read-only commands must avoid the background update check.
+        // Offline, read-only, and dry-run commands must avoid the background update check.
         let cases: [(&[&str], bool); 56] = [
             (&["agentsync", "apply"], true),
             (&["agentsync", "apply", "--offline"], false),
-            (&["agentsync", "apply", "--dry-run"], true),
+            (&["agentsync", "apply", "--dry-run"], false),
             (&["agentsync", "apply", "--agents", "claude"], true),
             (&["agentsync", "apply", "--config", "agentsync.toml"], true),
             (&["agentsync", "clean"], true),
@@ -1405,6 +1453,7 @@ mod tests {
             default_agents: default_agents.into_iter().map(str::to_string).collect(),
             profiles: Default::default(),
             agents: map,
+            agent_definitions: Default::default(),
             gitignore: Default::default(),
             mcp: Default::default(),
             mcp_servers: Default::default(),

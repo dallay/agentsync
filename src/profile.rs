@@ -377,7 +377,24 @@ pub fn apply_profile(
 
 /// Resolve the base project config and its explicitly selected profiles.
 pub fn resolve_project_config(config_path: &Path) -> Result<ProfileApplyResult> {
-    let (base, project_root, _, source_root) = load_project_config(config_path)?;
+    resolve_project_config_with_loader(config_path, Config::load)
+}
+
+/// Resolve the project config and profiles while omitting adapter-only definitions.
+///
+/// This is for recovery and commands whose behavior does not consume adapter definitions.
+pub fn resolve_project_config_without_agent_definitions(
+    config_path: &Path,
+) -> Result<ProfileApplyResult> {
+    resolve_project_config_with_loader(config_path, Config::load_without_agent_definitions)
+}
+
+fn resolve_project_config_with_loader(
+    config_path: &Path,
+    load_config: fn(&Path) -> Result<Config>,
+) -> Result<ProfileApplyResult> {
+    let (base, project_root, _, source_root) =
+        load_project_config_with_loader(config_path, load_config)?;
     let profiles_dir = profiles_dir_for_project(&project_root);
     apply_profiles_with_source_root(
         &base,
@@ -522,6 +539,13 @@ pub fn set_active_profiles(config_path: &Path, selected_profiles: &[String]) -> 
 }
 
 fn load_project_config(config_path: &Path) -> Result<(Config, PathBuf, PathBuf, PathBuf)> {
+    load_project_config_with_loader(config_path, Config::load)
+}
+
+fn load_project_config_with_loader(
+    config_path: &Path,
+    load_config: fn(&Path) -> Result<Config>,
+) -> Result<(Config, PathBuf, PathBuf, PathBuf)> {
     let project_root = absolute_lexical_path(&Config::project_root(config_path))?;
     let canonical_root = project_root
         .canonicalize()
@@ -534,7 +558,7 @@ fn load_project_config(config_path: &Path) -> Result<(Config, PathBuf, PathBuf, 
         "Config file resolves outside the project root: {}",
         config_path.display()
     );
-    let config = Config::load(&canonical_config_path)?;
+    let config = load_config(&canonical_config_path)?;
     let source_root = absolute_lexical_path(&config.source_dir(config_path))?;
     Ok((config, canonical_root, canonical_config_path, source_root))
 }

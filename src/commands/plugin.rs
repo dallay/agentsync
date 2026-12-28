@@ -50,7 +50,7 @@ pub struct PluginRestoreArgs {
 
 pub async fn run_plugin(command: PluginCommand, project_root: PathBuf) -> Result<()> {
     let config_path = Config::find_config(&project_root)?;
-    let config = Config::load(&config_path)?;
+    let config = Config::load_without_agent_definitions(&config_path)?;
     let manager = PluginManager::new(
         Config::project_root(&config_path),
         config_path,

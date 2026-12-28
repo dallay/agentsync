@@ -468,7 +468,7 @@ pub fn import_native_config(project_root: &Path, agent: &str) -> Result<ImportRe
 
     // Load existing config
     let existing_config = match Config::find_config(project_root) {
-        Ok(path) => Config::load(&path).unwrap_or_default(),
+        Ok(path) => Config::load_without_agent_definitions(&path)?,
         Err(_) => Config::default(),
     };
 

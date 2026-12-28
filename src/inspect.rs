@@ -4,6 +4,7 @@
 //! account, session, and other vendor-managed overlays are outside this model.
 
 use crate::Linker;
+use crate::adapters::{AdapterReport, adapter_reports_for_provider};
 use crate::config::{Config, McpServerConfig, SyncType};
 use crate::mcp::McpAgent;
 use crate::mcp_ownership::McpOwnershipStore;
@@ -17,7 +18,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
-pub const INSPECT_SCHEMA_VERSION: u32 = 3;
+pub const INSPECT_SCHEMA_VERSION: u32 = 4;
 pub const INSPECT_SCOPE: &str = "agentsync-managed";
 pub const SCOPE_NOTICE: &str = "This report describes only AgentSync-managed configuration. It is not a claim about full native runtime-effective settings; global, user, organization, and session overlays outside AgentSync's control are unknown.";
 
@@ -144,6 +145,7 @@ pub struct ResolvedConfiguration {
     pub schema_version: u32,
     pub scope: String,
     pub agent: String,
+    pub adapter_reports: Vec<AdapterReport>,
     pub items: Vec<ManagedItem>,
     pub mcp: McpReport,
     pub diagnostics: Vec<Diagnostic>,
@@ -175,6 +177,8 @@ pub fn resolve_configuration_with_origins(
         .cloned()
         .unwrap_or_else(|| requested.clone());
     let project_root = Config::project_root(config_path);
+    let adapter_reports =
+        adapter_reports_for_provider(&config.agent_definitions, &agent_name, &project_root);
     let linker = Linker::new(config.clone(), config_path.to_path_buf());
     let mut diagnostics = Vec::new();
     let Some(agent) = config.agents.get(&agent_name) else {
@@ -192,6 +196,7 @@ pub fn resolve_configuration_with_origins(
                 schema_version: INSPECT_SCHEMA_VERSION,
                 scope: INSPECT_SCOPE.into(),
                 agent: agent_name,
+                adapter_reports,
                 items: vec![],
                 mcp,
                 diagnostics,
@@ -203,6 +208,7 @@ pub fn resolve_configuration_with_origins(
             schema_version: INSPECT_SCHEMA_VERSION,
             scope: INSPECT_SCOPE.into(),
             agent: agent_name,
+            adapter_reports,
             items: vec![],
             mcp: empty_mcp_report(),
             diagnostics,
@@ -259,6 +265,7 @@ pub fn resolve_configuration_with_origins(
         schema_version: INSPECT_SCHEMA_VERSION,
         scope: INSPECT_SCOPE.into(),
         agent: agent_name,
+        adapter_reports,
         items,
         mcp,
         diagnostics,

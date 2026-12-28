@@ -3,7 +3,7 @@ use agentsync::config::Config;
 use agentsync::policy::{
     PolicyReport, evaluate_resolved_policies, list_policies, policies_dir_for_project,
 };
-use agentsync::profile::resolve_project_config;
+use agentsync::profile::resolve_project_config_without_agent_definitions;
 use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
 use serde_json::json;
@@ -70,7 +70,7 @@ fn execute(args: PolicyArgs) -> Result<()> {
             Config::project_root(&path) == root,
             "No configuration in selected project"
         );
-        let resolved = resolve_project_config(&path).map_err(|_| {
+        let resolved = resolve_project_config_without_agent_definitions(&path).map_err(|_| {
             anyhow::anyhow!("Cannot resolve project configuration and active profiles")
         })?;
         evaluate_resolved_policies(&root, &resolved.config, &resolved.origins, &names)?

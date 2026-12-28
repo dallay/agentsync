@@ -1,3 +1,4 @@
+use agentsync::adapters::render_adapter_reports;
 use agentsync::config::Config;
 use agentsync::inspect::{
     DiagnosticSeverity, ResolvedConfiguration, resolve_configuration_with_origins,
@@ -63,6 +64,9 @@ fn print_human(report: &ResolvedConfiguration) {
                 child.state.state_name()
             );
         }
+    }
+    for line in render_adapter_reports(&report.adapter_reports) {
+        println!("{line}");
     }
     println!(
         "\nMCP: {} (enabled: {}, merge: {})",

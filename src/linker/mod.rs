@@ -1664,6 +1664,7 @@ pub(crate) mod test_support {
             default_agents: vec![],
             profiles: Default::default(),
             agents,
+            agent_definitions: Default::default(),
             gitignore: Default::default(),
             mcp: Default::default(),
             mcp_servers: Default::default(),
