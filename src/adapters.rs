@@ -473,7 +473,7 @@ pub struct ProviderSchema {
     pub fields: &'static [ProviderFieldCapability],
 }
 
-const VERIFIED_ON: &str = "2026-12-27";
+const VERIFIED_ON: &str = "2026-12-28";
 
 const OPENCODE_FIELDS: &[ProviderFieldCapability] = &[
     ProviderFieldCapability {
@@ -629,14 +629,14 @@ const PROVIDER_SCHEMAS: &[ProviderSchema] = &[
     },
     ProviderSchema {
         provider: "codex",
-        schema_id: "codex-custom-agent-toml-2026-12-27",
+        schema_id: "codex-custom-agent-toml-2026-12-28",
         verified_on: VERIFIED_ON,
         documentation_url: "https://developers.openai.com/codex/agent-configuration/subagents",
         fields: CODEX_FIELDS,
     },
     ProviderSchema {
         provider: "claude",
-        schema_id: "claude-code-subagent-frontmatter-2026-12-27",
+        schema_id: "claude-code-subagent-frontmatter-2026-12-28",
         verified_on: VERIFIED_ON,
         documentation_url: "https://docs.anthropic.com/en/docs/claude-code/sub-agents",
         fields: CLAUDE_FIELDS,
@@ -1002,6 +1002,27 @@ fn assess_field(
                 ),
             }
         }
+        AgentField::ReasoningEffort
+            if provider == "opencode" && definition.metadata.model.is_none() =>
+        {
+            (
+                FieldDisposition::Incompatible,
+                Some("OpenCode model variants require a model identifier."),
+            )
+        }
+        AgentField::ReasoningEffort
+            if provider == "opencode"
+                && definition
+                    .metadata
+                    .model
+                    .as_deref()
+                    .is_some_and(|model| model.contains('#')) =>
+        {
+            (
+                FieldDisposition::Incompatible,
+                Some("OpenCode reasoning effort cannot replace an existing model variant."),
+            )
+        }
         AgentField::ReasoningEffort => match (provider, capability.support) {
             (_, CapabilitySupport::Unsupported) => (
                 FieldDisposition::Incompatible,
@@ -1264,19 +1285,19 @@ mod tests {
             .find(|field| field.field == AgentField::Permissions)
             .unwrap();
         assert_eq!(opencode_schema.schema_id, "opencode-agent-frontmatter-v2");
-        assert_eq!(opencode_schema.verified_on, "2026-12-27");
+        assert_eq!(opencode_schema.verified_on, "2026-12-28");
         assert_eq!(opencode_permissions.native_field, Some("permissions"));
         assert!(opencode.contains("permissions:"));
         assert!(opencode.contains("steps: 8"));
 
         let codex_schema = provider_schema("codex").unwrap();
         let codex_document: toml::Value = toml::from_str(codex).unwrap();
-        assert_eq!(codex_schema.verified_on, "2026-12-27");
+        assert_eq!(codex_schema.verified_on, "2026-12-28");
         assert!(codex_document.get("developer_instructions").is_some());
         assert!(codex_document.get("permissions").is_none());
 
         let claude_schema = provider_schema("claude").unwrap();
-        assert_eq!(claude_schema.verified_on, "2026-12-27");
+        assert_eq!(claude_schema.verified_on, "2026-12-28");
         assert!(claude.contains("permissionMode: plan"));
         assert!(claude.contains("maxTurns: 8"));
     }

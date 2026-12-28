@@ -1,3 +1,4 @@
+pub mod adapter;
 pub mod audit;
 pub mod dev_bench;
 pub mod doctor;

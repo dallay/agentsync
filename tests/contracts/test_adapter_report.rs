@@ -138,9 +138,9 @@ fn inspect_reports_versioned_field_support_without_writing_generated_files() {
     let adapter = &report["adapter_reports"][0];
     assert_eq!(adapter["definition_id"], "reviewer");
     assert_eq!(adapter["provider"], "codex");
-    assert_eq!(adapter["schema_id"], "codex-custom-agent-toml-2026-12-27");
+    assert_eq!(adapter["schema_id"], "codex-custom-agent-toml-2026-12-28");
     assert_eq!(adapter["definition_schema_version"], 1);
-    assert_eq!(adapter["verified_on"], "2026-12-27");
+    assert_eq!(adapter["verified_on"], "2026-12-28");
     assert_eq!(adapter["runtime_version"], Value::Null);
     assert_eq!(field(&report, "name")["disposition"], "translated");
     assert_eq!(field(&report, "description")["disposition"], "translated");
@@ -174,7 +174,7 @@ fn inspect_normalizes_provider_aliases_before_schema_lookup() {
     assert_eq!(report["adapter_reports"][0]["provider"], "codex");
     assert_eq!(
         report["adapter_reports"][0]["schema_id"],
-        "codex-custom-agent-toml-2026-12-27"
+        "codex-custom-agent-toml-2026-12-28"
     );
 }
 
@@ -340,7 +340,7 @@ fn inspect_reports_claude_permission_semantics_for_human_review() {
     let adapter = &report["adapter_reports"][0];
     assert_eq!(
         adapter["schema_id"],
-        "claude-code-subagent-frontmatter-2026-12-27"
+        "claude-code-subagent-frontmatter-2026-12-28"
     );
     assert_eq!(
         field(&report, "permissions")["disposition"],
