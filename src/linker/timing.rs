@@ -200,6 +200,7 @@ mod tests {
             enabled: true,
             description: String::new(),
             targets,
+            ..Default::default()
         };
 
         let mut agents = BTreeMap::new();
@@ -311,6 +312,7 @@ mod tests {
             enabled: true,
             description: String::new(),
             targets,
+            ..Default::default()
         };
 
         let mut agents = BTreeMap::new();

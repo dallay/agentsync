@@ -956,66 +956,115 @@ impl Linker {
         agents_filter: Option<&Vec<String>>,
         plugin_servers: &BTreeMap<String, crate::config::McpServerConfig>,
     ) -> Result<crate::mcp::McpSyncResult> {
-        self.sync_mcp_with_servers_with_rebase(dry_run, agents_filter, plugin_servers, false)
+        self.sync_mcp_with_servers_with_rebase(
+            dry_run,
+            agents_filter,
+            plugin_servers,
+            false,
+            false,
+            false,
+        )
+    }
+
+    /// Check whether any selected enabled agent has MCP enabled and at least one
+    /// configured global, plugin, or per-agent MCP server entry.
+    pub fn has_mcp_work(
+        &self,
+        agents_filter: Option<&Vec<String>>,
+        plugin_servers: &BTreeMap<String, crate::config::McpServerConfig>,
+    ) -> bool {
+        self.config.agents.iter().any(|(agent_name, agent_config)| {
+            if !agent_config.enabled {
+                return false;
+            }
+            let Some(mcp_agent) = crate::mcp::McpAgent::from_id(agent_name) else {
+                return false;
+            };
+            if !self.mcp_agent_selected(mcp_agent, agents_filter) {
+                return false;
+            }
+            if !self.config.effective_mcp_enabled(agent_config) {
+                return false;
+            }
+            !self.config.mcp_servers.is_empty()
+                || !plugin_servers.is_empty()
+                || !agent_config.mcp_servers.is_empty()
+        })
     }
 
     /// Sync MCP configs, optionally allowing an explicit ownership-journal rebase
-    /// after the user has edited a config since the previous apply.
+    /// after the user has edited a config since the previous apply, as well as
+    /// CLI `--no-mcp` and `--mcp-overwrite` overrides.
     pub fn sync_mcp_with_servers_with_rebase(
         &self,
         dry_run: bool,
         agents_filter: Option<&Vec<String>>,
         plugin_servers: &BTreeMap<String, crate::config::McpServerConfig>,
         rebase_mcp_journal: bool,
+        no_mcp: bool,
+        mcp_overwrite: bool,
     ) -> Result<crate::mcp::McpSyncResult> {
-        use crate::mcp::McpGenerator;
+        use crate::mcp::{AgentMcpPlan, McpAgent, McpGenerator};
 
-        if !self.config.mcp.enabled {
+        if no_mcp {
             return Ok(crate::mcp::McpSyncResult::default());
         }
 
-        // Determine which agents should receive MCP configs
-        // Only generate MCP configs for agents explicitly configured AND enabled
-        let enabled_agents = McpGenerator::get_enabled_agents_from_config(&self.config.agents);
-
-        // If no agents are explicitly configured for MCP, return early
-        if enabled_agents.is_empty() {
-            return Ok(crate::mcp::McpSyncResult::default());
-        }
-
-        // Apply agent filtering (from CLI --agents or default_agents config)
-        let filtered_agents = self.filtered_mcp_agents(enabled_agents, agents_filter);
-
-        if filtered_agents.is_empty() {
-            return Ok(crate::mcp::McpSyncResult::default());
-        }
-
-        let mut servers = self.config.mcp_servers.clone();
-        for (name, server) in plugin_servers {
-            if let Some(existing) = servers.get(name) {
-                anyhow::ensure!(
-                    existing == server,
-                    "MCP server collision between project configuration and plugin: {name}"
-                );
-            } else {
-                servers.insert(name.clone(), server.clone());
+        let mut plans = Vec::new();
+        for (agent_name, agent_config) in &self.config.agents {
+            if !agent_config.enabled {
+                continue;
             }
+            let Some(mcp_agent) = McpAgent::from_id(agent_name) else {
+                continue;
+            };
+            if !self.mcp_agent_selected(mcp_agent, agents_filter) {
+                continue;
+            }
+            if !self.config.effective_mcp_enabled(agent_config) {
+                continue;
+            }
+
+            let mut servers = self.config.effective_mcp_servers(agent_config);
+            for (name, server) in plugin_servers {
+                if let Some(existing) = servers.get(name) {
+                    anyhow::ensure!(
+                        existing == server,
+                        "MCP server collision between project configuration and plugin: {name}"
+                    );
+                } else {
+                    servers.insert(name.clone(), server.clone());
+                }
+            }
+
+            let merge_strategy = self
+                .config
+                .effective_mcp_merge_strategy(agent_config, mcp_overwrite);
+            plans.push(AgentMcpPlan {
+                agent: mcp_agent,
+                agent_name: agent_name.clone(),
+                servers,
+                merge_strategy,
+            });
         }
 
-        let generator = McpGenerator::new(servers, self.config.mcp.merge_strategy);
+        if plans.is_empty() {
+            return Ok(crate::mcp::McpSyncResult::default());
+        }
+
         let configured_agents: Vec<_> = self
             .config
             .agents
             .keys()
-            .filter_map(|name| crate::mcp::McpAgent::from_id(name))
+            .filter_map(|name| McpAgent::from_id(name))
             .collect();
         #[cfg(test)]
         let ownership_data_root = self.mcp_ownership_data_root.as_deref();
         #[cfg(not(test))]
         let ownership_data_root: Option<&Path> = None;
-        generator.generate_all_with_ownership(
+        McpGenerator::generate_all_for_plans_with_ownership(
             &self.project_root,
-            &filtered_agents,
+            &plans,
             &configured_agents,
             dry_run,
             ownership_data_root,
@@ -1023,31 +1072,20 @@ impl Linker {
         )
     }
 
-    /// Agents selected for an MCP operation, honoring CLI --agents then
-    /// default_agents. Shared by sync and revert.
-    fn filtered_mcp_agents(
+    fn mcp_agent_selected(
         &self,
-        enabled_agents: Vec<crate::mcp::McpAgent>,
+        agent: crate::mcp::McpAgent,
         agents_filter: Option<&Vec<String>>,
-    ) -> Vec<crate::mcp::McpAgent> {
+    ) -> bool {
         if let Some(filter) = agents_filter {
-            enabled_agents
-                .into_iter()
-                .filter(|agent| filter.iter().any(|f| mcp_agent_matches_filter(*agent, f)))
-                .collect()
+            filter.iter().any(|f| mcp_agent_matches_filter(agent, f))
         } else if !self.config.default_agents.is_empty() {
-            // Apply default_agents filtering
-            enabled_agents
-                .into_iter()
-                .filter(|agent| {
-                    self.config
-                        .default_agents
-                        .iter()
-                        .any(|f| mcp_agent_matches_filter(*agent, f))
-                })
-                .collect()
+            self.config
+                .default_agents
+                .iter()
+                .any(|f| mcp_agent_matches_filter(agent, f))
         } else {
-            enabled_agents
+            true
         }
     }
 
@@ -1136,13 +1174,23 @@ impl Linker {
             .mcp_servers
             .values()
             .any(|server| !server.disabled)
+            || self.config.agents.values().any(|agent| {
+                agent.enabled
+                    && agent
+                        .mcp_servers
+                        .values()
+                        .any(|server| server.disabled != Some(true))
+            })
             || (self.config.plugins.enabled
                 && !self.config.plugins.selections.is_empty()
                 && !self.config.plugins.allowed_mcp.is_empty());
-        if self.config.mcp.enabled
-            && has_configured_servers
-            && has_existing_selected_mcp_destination
-        {
+        let any_mcp_enabled = self.config.mcp.enabled
+            || self
+                .config
+                .agents
+                .values()
+                .any(|agent| agent.enabled && self.config.effective_mcp_enabled(agent));
+        if any_mcp_enabled && has_configured_servers && has_existing_selected_mcp_destination {
             println!(
                 "  {} No MCP ownership journal found; leaving existing MCP configs unchanged",
                 "!".yellow()
@@ -1652,6 +1700,7 @@ pub(crate) mod test_support {
             enabled: agent_enabled,
             description: String::new(),
             targets,
+            ..Default::default()
         };
 
         let mut agents = BTreeMap::new();
@@ -5029,5 +5078,326 @@ mod tests {
         let pattern2 = ["foo", "bar"];
         assert!(!path_glob_match_iter("foo/baz".split('/'), &pattern2));
         assert!(!path_glob_match_iter("foo".split('/'), &pattern2));
+    }
+
+    #[test]
+    fn test_sync_mcp_per_agent_enable_disable_and_server_overrides() {
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("agentsync.toml");
+        fs::write(
+            &config_path,
+            r#"
+[mcp]
+enabled = true
+merge_strategy = "merge"
+
+[mcp_servers.github]
+command = "npx"
+args = ["-y", "github"]
+
+[mcp_servers.github.env]
+GLOBAL_ENV = "1"
+
+[agents.claude]
+enabled = true
+
+[agents.claude.mcp_servers.github]
+args = ["-y", "github", "--claude-flag"]
+
+[agents.claude.mcp_servers.github.env]
+CLAUDE_ENV = "2"
+
+[agents.claude.mcp_servers.claude_only]
+command = "node"
+args = ["claude-tool.js"]
+
+[agents.codex]
+enabled = true
+
+[agents.codex.mcp_servers.github]
+disabled = true
+
+[agents.codex.mcp_servers.codex_only]
+command = "python3"
+args = ["codex-tool.py"]
+
+[agents.cursor]
+enabled = true
+
+[agents.cursor.mcp]
+enabled = false
+"#,
+        )
+        .unwrap();
+
+        let config = Config::load(&config_path).unwrap();
+        let linker = Linker::new(config, config_path);
+        let result = linker.sync_mcp(false, None).unwrap();
+
+        assert_eq!(result.created, 2);
+        assert_eq!(result.errors, 0);
+
+        // Cursor skipped because agents.cursor.mcp.enabled = false
+        assert!(!temp_dir.path().join(".cursor/mcp.json").exists());
+
+        // Claude got custom args, merged env, and agent-only server
+        let claude_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(temp_dir.path().join(".mcp.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            claude_json["mcpServers"]["github"]["args"],
+            serde_json::json!(["-y", "github", "--claude-flag"])
+        );
+        assert_eq!(
+            claude_json["mcpServers"]["github"]["env"]["GLOBAL_ENV"],
+            "1"
+        );
+        assert_eq!(
+            claude_json["mcpServers"]["github"]["env"]["CLAUDE_ENV"],
+            "2"
+        );
+        assert_eq!(claude_json["mcpServers"]["claude_only"]["command"], "node");
+        assert!(claude_json["mcpServers"].get("codex_only").is_none());
+
+        // Codex has github disabled and codex_only enabled
+        let codex_toml: toml::Value = toml::from_str(
+            &fs::read_to_string(temp_dir.path().join(".codex/config.toml")).unwrap(),
+        )
+        .unwrap();
+        let codex_servers = codex_toml["mcp_servers"].as_table().unwrap();
+        assert!(!codex_servers.contains_key("github"));
+        assert!(codex_servers.contains_key("codex_only"));
+        assert!(!codex_servers.contains_key("claude_only"));
+    }
+
+    #[test]
+    fn test_sync_mcp_per_agent_enabled_overrides_global_disabled() {
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("agentsync.toml");
+        fs::write(
+            &config_path,
+            r#"
+[mcp]
+enabled = false
+
+[mcp_servers.fs]
+command = "npx"
+args = ["-y", "fs"]
+
+[agents.claude]
+enabled = true
+
+[agents.claude.mcp]
+enabled = true
+
+[agents.cursor]
+enabled = true
+"#,
+        )
+        .unwrap();
+
+        let config = Config::load(&config_path).unwrap();
+        let linker = Linker::new(config, config_path);
+        assert!(linker.has_mcp_work(None, &BTreeMap::new()));
+
+        let result = linker.sync_mcp(false, None).unwrap();
+        assert_eq!(result.created, 1);
+        assert!(temp_dir.path().join(".mcp.json").exists());
+        assert!(!temp_dir.path().join(".cursor/mcp.json").exists());
+    }
+
+    #[test]
+    fn test_sync_mcp_cli_no_mcp_and_mcp_overwrite_precedence() {
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("agentsync.toml");
+        fs::write(
+            &config_path,
+            r#"
+[mcp]
+enabled = true
+merge_strategy = "merge"
+
+[mcp_servers.managed]
+command = "npx"
+
+[agents.claude]
+enabled = true
+
+[agents.claude.mcp]
+merge_strategy = "merge"
+"#,
+        )
+        .unwrap();
+
+        // Pre-populate an unmanaged server in .mcp.json
+        fs::write(
+            temp_dir.path().join(".mcp.json"),
+            r#"{"mcpServers":{"unmanaged":{"command":"echo"}}}"#,
+        )
+        .unwrap();
+
+        let config = Config::load(&config_path).unwrap();
+        let linker = Linker::new(config, config_path);
+
+        // --no-mcp skips MCP completely
+        let skipped = linker
+            .sync_mcp_with_servers_with_rebase(false, None, &BTreeMap::new(), false, true, false)
+            .unwrap();
+        assert_eq!(skipped.created, 0);
+        assert_eq!(skipped.updated, 0);
+        let unchanged: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(temp_dir.path().join(".mcp.json")).unwrap())
+                .unwrap();
+        assert!(unchanged["mcpServers"].get("managed").is_none());
+        assert!(unchanged["mcpServers"].get("unmanaged").is_some());
+
+        // --mcp-overwrite overrides both global and per-agent merge_strategy = "merge"
+        let overwritten = linker
+            .sync_mcp_with_servers_with_rebase(false, None, &BTreeMap::new(), false, false, true)
+            .unwrap();
+        assert_eq!(overwritten.updated, 1);
+        let after: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(temp_dir.path().join(".mcp.json")).unwrap())
+                .unwrap();
+        assert!(after["mcpServers"].get("managed").is_some());
+        assert!(after["mcpServers"].get("unmanaged").is_none());
+    }
+
+    #[test]
+    fn test_sync_mcp_shared_path_conflict_fails_before_any_writes() {
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("agentsync.toml");
+        fs::write(
+            &config_path,
+            r#"
+[mcp]
+enabled = true
+
+[mcp_servers.github]
+command = "npx"
+args = ["-y", "github"]
+
+[agents.cursor]
+enabled = true
+
+[agents.claude]
+enabled = true
+
+[agents.claude.mcp_servers.github]
+args = ["-y", "github", "--claude"]
+
+[agents.commandcode]
+enabled = true
+"#,
+        )
+        .unwrap();
+
+        let config = Config::load(&config_path).unwrap();
+        let linker = Linker::new(config, config_path);
+        let err = linker.sync_mcp(false, None).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains(".mcp.json"),
+            "error should name .mcp.json: {msg}"
+        );
+        assert!(msg.contains("claude"), "error should name claude: {msg}");
+        assert!(
+            msg.contains("commandcode"),
+            "error should name commandcode: {msg}"
+        );
+        // Neither .mcp.json nor .cursor/mcp.json should have been written!
+        assert!(!temp_dir.path().join(".mcp.json").exists());
+        assert!(!temp_dir.path().join(".cursor/mcp.json").exists());
+    }
+
+    #[test]
+    fn test_sync_mcp_shared_path_copilot_vscode_strategy_conflict() {
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("agentsync.toml");
+        fs::write(
+            &config_path,
+            r#"
+[mcp]
+enabled = true
+merge_strategy = "merge"
+
+[mcp_servers.github]
+command = "npx"
+
+[agents.copilot]
+enabled = true
+
+[agents.copilot.mcp]
+merge_strategy = "overwrite"
+
+[agents.vscode]
+enabled = true
+"#,
+        )
+        .unwrap();
+
+        let config = Config::load(&config_path).unwrap();
+        let linker = Linker::new(config, config_path);
+        let err = linker.sync_mcp(false, None).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains(".vscode/mcp.json") || msg.contains(".vscode\\mcp.json"),
+            "error should name .vscode/mcp.json: {msg}"
+        );
+        assert!(msg.contains("copilot"), "error should name copilot: {msg}");
+        assert!(msg.contains("vscode"), "error should name vscode: {msg}");
+        assert!(!temp_dir.path().join(".vscode/mcp.json").exists());
+
+        // Passing --mcp-overwrite resolves both to Overwrite, so no conflict!
+        let ok = linker
+            .sync_mcp_with_servers_with_rebase(false, None, &BTreeMap::new(), false, false, true)
+            .unwrap();
+        assert_eq!(ok.created, 1);
+        assert!(temp_dir.path().join(".vscode/mcp.json").exists());
+    }
+
+    #[test]
+    fn test_sync_mcp_plugin_collision_checked_against_per_agent_servers() {
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("agentsync.toml");
+        fs::write(
+            &config_path,
+            r#"
+[mcp]
+enabled = true
+
+[agents.claude]
+enabled = true
+
+[agents.claude.mcp_servers.plugin_srv]
+command = "local-override"
+"#,
+        )
+        .unwrap();
+
+        let config = Config::load(&config_path).unwrap();
+        let linker = Linker::new(config, config_path);
+        let plugin_servers = BTreeMap::from([(
+            "plugin_srv".to_string(),
+            crate::config::McpServerConfig {
+                command: Some("plugin-cmd".to_string()),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                url: None,
+                headers: BTreeMap::new(),
+                transport_type: None,
+                disabled: false,
+            },
+        )]);
+
+        let err = linker
+            .sync_mcp_with_servers(false, None, &plugin_servers)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "MCP server collision between project configuration and plugin: plugin_srv"
+            ),
+            "unexpected error: {err}"
+        );
     }
 }

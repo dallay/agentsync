@@ -258,6 +258,12 @@ enum Commands {
         /// Explicitly rebase MCP journal hashes after a user edit; later revert restores the original snapshot.
         #[arg(long)]
         rebase_mcp_journal: bool,
+        /// Skip MCP configuration synchronization for this apply run
+        #[arg(long, conflicts_with = "mcp_overwrite")]
+        no_mcp: bool,
+        /// Force overwrite merge strategy for all MCP configurations during this apply run
+        #[arg(long, conflicts_with = "no_mcp")]
+        mcp_overwrite: bool,
     },
     /// Remove all symlinks created by agentsync
     Clean {
@@ -393,6 +399,8 @@ fn run() -> Result<()> {
             gitignore_local,
             offline,
             rebase_mcp_journal,
+            no_mcp,
+            mcp_overwrite,
         } => run_in_root_span("apply", || {
             handle_apply(ApplyArgs {
                 path,
@@ -405,6 +413,8 @@ fn run() -> Result<()> {
                 gitignore_local,
                 offline,
                 rebase_mcp_journal,
+                no_mcp,
+                mcp_overwrite,
             })?;
             Ok(())
         }),
@@ -512,6 +522,8 @@ struct ApplyArgs {
     gitignore_local: bool,
     offline: bool,
     rebase_mcp_journal: bool,
+    no_mcp: bool,
+    mcp_overwrite: bool,
 }
 
 fn handle_apply(args: ApplyArgs) -> Result<()> {
@@ -625,16 +637,18 @@ fn handle_apply(args: ApplyArgs) -> Result<()> {
         };
         handle_apply_gitignore(&linker, args.dry_run, use_color, gitignore_local_override)?;
     }
-    if linker.config().mcp.enabled
-        && (!linker.config().mcp_servers.is_empty() || !plugin_result.mcp_servers.is_empty())
-    {
+    if !args.no_mcp && linker.has_mcp_work(options.agents.as_ref(), &plugin_result.mcp_servers) {
         handle_apply_mcp(
             &linker,
-            options.dry_run,
-            use_color,
-            options.agents.as_ref(),
-            &plugin_result.mcp_servers,
-            args.rebase_mcp_journal,
+            ApplyMcpOptions {
+                dry_run: options.dry_run,
+                use_color,
+                agents: options.agents.as_ref(),
+                plugin_servers: &plugin_result.mcp_servers,
+                rebase_mcp_journal: args.rebase_mcp_journal,
+                no_mcp: args.no_mcp,
+                mcp_overwrite: args.mcp_overwrite,
+            },
             &mut result,
         )?;
     }
@@ -694,22 +708,30 @@ fn handle_apply_gitignore(
     Ok(())
 }
 
-fn handle_apply_mcp(
-    linker: &Linker,
+struct ApplyMcpOptions<'a> {
     dry_run: bool,
     use_color: bool,
-    agents: Option<&Vec<String>>,
-    plugin_servers: &std::collections::BTreeMap<String, agentsync::config::McpServerConfig>,
+    agents: Option<&'a Vec<String>>,
+    plugin_servers: &'a std::collections::BTreeMap<String, agentsync::config::McpServerConfig>,
     rebase_mcp_journal: bool,
+    no_mcp: bool,
+    mcp_overwrite: bool,
+}
+
+fn handle_apply_mcp(
+    linker: &Linker,
+    options: ApplyMcpOptions<'_>,
     result: &mut SyncResult,
 ) -> Result<()> {
     println!();
-    print_lines(&render_mcp_phase(dry_run, use_color));
+    print_lines(&render_mcp_phase(options.dry_run, options.use_color));
     match linker.sync_mcp_with_servers_with_rebase(
-        dry_run,
-        agents,
-        plugin_servers,
-        rebase_mcp_journal,
+        options.dry_run,
+        options.agents,
+        options.plugin_servers,
+        options.rebase_mcp_journal,
+        options.no_mcp,
+        options.mcp_overwrite,
     ) {
         Ok(mcp_result) => {
             if mcp_result.created > 0
@@ -717,7 +739,10 @@ fn handle_apply_mcp(
                 || mcp_result.skipped > 0
                 || mcp_result.errors > 0
             {
-                print_lines(&render_mcp_summary_with_color(&mcp_result, use_color));
+                print_lines(&render_mcp_summary_with_color(
+                    &mcp_result,
+                    options.use_color,
+                ));
             }
         }
         Err(e) => {
@@ -1443,6 +1468,7 @@ mod tests {
                     enabled,
                     description: String::new(),
                     targets: BTreeMap::new(),
+                    ..Default::default()
                 },
             );
         }

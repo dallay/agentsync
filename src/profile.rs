@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
 use crate::config::{
-    AgentConfig, Config, DEFAULT_SOURCE_DIR, McpMergeStrategy, McpServerConfig, ModuleMapping,
-    SyncType, TargetConfig,
+    AgentConfig, AgentMcpConfig, AgentMcpServerConfig, Config, DEFAULT_SOURCE_DIR,
+    McpMergeStrategy, McpServerConfig, ModuleMapping, SyncType, TargetConfig,
 };
 use crate::mcp_ownership::McpOwnershipStore;
 
@@ -92,6 +92,12 @@ pub struct ProfileAgentConfig {
     /// Targets to add or replace for this agent.
     #[serde(default)]
     pub targets: BTreeMap<String, ProfileTargetConfig>,
+    /// Optional per-agent MCP settings override.
+    #[serde(default)]
+    pub mcp: Option<ProfileMcpGlobalConfig>,
+    /// Per-agent MCP server overrides and additions.
+    #[serde(default)]
+    pub mcp_servers: BTreeMap<String, ProfileMcpServerConfig>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
@@ -714,47 +720,66 @@ fn absolute_effective_source(source: &str, source_root: &Path) -> Result<PathBuf
 
 fn normalize_profile_document_paths(document: &mut toml::Value, profile: &Profile) -> Result<()> {
     for (agent_name, agent) in &profile.agents {
-        let Some(targets) = document
+        let Some(agent_document) = document
             .get_mut("agents")
             .and_then(|agents| agents.get_mut(agent_name))
-            .and_then(|agent| agent.get_mut("targets"))
-            .and_then(toml::Value::as_table_mut)
         else {
             continue;
         };
-        for (target_name, target) in &agent.targets {
-            let Some(target_document) = targets
-                .get_mut(target_name)
-                .and_then(toml::Value::as_table_mut)
-            else {
-                continue;
-            };
-            if let Some(source) = &target.source {
-                target_document.insert("source".into(), toml::Value::String(source.clone()));
-            }
-            if let Some(destination) = &target.destination {
-                target_document.insert(
-                    "destination".into(),
-                    toml::Value::String(destination.clone()),
-                );
-            }
-            if let Some(mappings) = target.mappings.as_ref()
-                && let Some(mappings_document) = target_document
-                    .get_mut("mappings")
-                    .and_then(toml::Value::as_array_mut)
-            {
-                for (index, mapping) in mappings.iter().enumerate() {
-                    if let Some(mapping_document) = mappings_document
-                        .get_mut(index)
-                        .and_then(toml::Value::as_table_mut)
-                    {
-                        mapping_document
-                            .insert("source".into(), toml::Value::String(mapping.source.clone()));
-                        mapping_document.insert(
-                            "destination".into(),
-                            toml::Value::String(mapping.destination.clone()),
-                        );
+        if let Some(targets) = agent_document
+            .get_mut("targets")
+            .and_then(toml::Value::as_table_mut)
+        {
+            for (target_name, target) in &agent.targets {
+                let Some(target_document) = targets
+                    .get_mut(target_name)
+                    .and_then(toml::Value::as_table_mut)
+                else {
+                    continue;
+                };
+                if let Some(source) = &target.source {
+                    target_document.insert("source".into(), toml::Value::String(source.clone()));
+                }
+                if let Some(destination) = &target.destination {
+                    target_document.insert(
+                        "destination".into(),
+                        toml::Value::String(destination.clone()),
+                    );
+                }
+                if let Some(mappings) = target.mappings.as_ref()
+                    && let Some(mappings_document) = target_document
+                        .get_mut("mappings")
+                        .and_then(toml::Value::as_array_mut)
+                {
+                    for (index, mapping) in mappings.iter().enumerate() {
+                        if let Some(mapping_document) = mappings_document
+                            .get_mut(index)
+                            .and_then(toml::Value::as_table_mut)
+                        {
+                            mapping_document.insert(
+                                "source".into(),
+                                toml::Value::String(mapping.source.clone()),
+                            );
+                            mapping_document.insert(
+                                "destination".into(),
+                                toml::Value::String(mapping.destination.clone()),
+                            );
+                        }
                     }
+                }
+            }
+        }
+        if let Some(servers) = agent_document
+            .get_mut("mcp_servers")
+            .and_then(toml::Value::as_table_mut)
+        {
+            for (server_name, server) in &agent.mcp_servers {
+                if let Some(command) = &server.command
+                    && let Some(server_document) = servers
+                        .get_mut(server_name)
+                        .and_then(toml::Value::as_table_mut)
+                {
+                    server_document.insert("command".into(), toml::Value::String(command.clone()));
                 }
             }
         }
@@ -887,6 +912,14 @@ fn profile_conflict_values(document: &toml::Value) -> BTreeMap<String, toml::Val
                         }
                     }
                 }
+                if let Some(servers) = value.get("mcp_servers").and_then(toml::Value::as_table) {
+                    for server in servers.keys() {
+                        values.insert(
+                            format!("agents.{agent}.mcp_servers.{server}.__entity__"),
+                            toml::Value::Boolean(true),
+                        );
+                    }
+                }
             }
         }
         if let Some(servers) = table.get("mcp_servers").and_then(toml::Value::as_table) {
@@ -1011,6 +1044,8 @@ fn merge_profile(
                             .get(agent_name)
                             .or_else(|| security_baseline.agents.get(agent_name))
                             .map(|agent| agent.enabled),
+                        current,
+                        security_baseline,
                         profile_name,
                         agent_name,
                         project_root,
@@ -1053,6 +1088,27 @@ fn merge_profile(
                         )?;
                         base_agent.targets.insert(target_name.clone(), target);
                     }
+                    merge_profile_agent_mcp(
+                        profile_name,
+                        agent_name,
+                        current,
+                        security_baseline,
+                        &mut base_agent.mcp,
+                        profile_agent.mcp.as_ref(),
+                    )?;
+                    for (server_name, overlay) in &profile_agent.mcp_servers {
+                        let existing_override = base_agent.mcp_servers.get(server_name);
+                        let merged = merge_profile_agent_server(
+                            profile_name,
+                            agent_name,
+                            server_name,
+                            current,
+                            security_baseline,
+                            existing_override,
+                            overlay,
+                        )?;
+                        base_agent.mcp_servers.insert(server_name.clone(), merged);
+                    }
                 }
                 None => {
                     // New agent added by profile
@@ -1070,6 +1126,8 @@ fn merge_profile(
                         materialize_profile_agent(
                             profile_agent,
                             inherited_enabled,
+                            current,
+                            security_baseline,
                             profile_name,
                             agent_name,
                             project_root,
@@ -1175,6 +1233,8 @@ fn merge_profile(
 fn materialize_profile_agent(
     profile_agent: &ProfileAgentConfig,
     inherited_enabled: Option<bool>,
+    current: &Config,
+    security_baseline: &Config,
     profile_name: &str,
     agent_name: &str,
     project_root: &Path,
@@ -1193,11 +1253,215 @@ fn materialize_profile_agent(
             )?,
         );
     }
+    let mut mcp = None;
+    merge_profile_agent_mcp(
+        profile_name,
+        agent_name,
+        current,
+        security_baseline,
+        &mut mcp,
+        profile_agent.mcp.as_ref(),
+    )?;
+    let mut mcp_servers = BTreeMap::new();
+    for (server_name, overlay) in &profile_agent.mcp_servers {
+        let merged = merge_profile_agent_server(
+            profile_name,
+            agent_name,
+            server_name,
+            current,
+            security_baseline,
+            None,
+            overlay,
+        )?;
+        mcp_servers.insert(server_name.clone(), merged);
+    }
     Ok(AgentConfig {
         enabled: profile_agent.enabled.or(inherited_enabled).unwrap_or(true),
         description: profile_agent.description.clone().unwrap_or_default(),
         targets,
+        mcp,
+        mcp_servers,
     })
+}
+
+fn merge_profile_agent_mcp(
+    profile_name: &str,
+    agent_name: &str,
+    current: &Config,
+    security_baseline: &Config,
+    target_mcp: &mut Option<AgentMcpConfig>,
+    overlay: Option<&ProfileMcpGlobalConfig>,
+) -> Result<()> {
+    let current_disabled = current
+        .agents
+        .get(agent_name)
+        .map(|agent| !current.effective_mcp_enabled(agent))
+        .unwrap_or(!current.mcp.enabled);
+    let baseline_disabled = security_baseline
+        .agents
+        .get(agent_name)
+        .map(|agent| !security_baseline.effective_mcp_enabled(agent))
+        .unwrap_or(!security_baseline.mcp.enabled);
+
+    if overlay.and_then(|mcp| mcp.enabled) == Some(true) && (current_disabled || baseline_disabled)
+    {
+        anyhow::bail!(
+            "profile '{profile_name}' cannot enable MCP disabled by the base config for agent '{agent_name}'"
+        );
+    }
+
+    let baseline_explicitly_disabled = security_baseline
+        .agents
+        .get(agent_name)
+        .and_then(|agent| agent.mcp.as_ref())
+        .and_then(|mcp| mcp.enabled)
+        == Some(false);
+    if target_mcp.is_none() && baseline_explicitly_disabled {
+        *target_mcp = Some(AgentMcpConfig {
+            enabled: Some(false),
+            merge_strategy: None,
+        });
+    }
+
+    if let Some(overlay) = overlay {
+        let mcp = target_mcp.get_or_insert_with(AgentMcpConfig::default);
+        if let Some(enabled) = overlay.enabled {
+            mcp.enabled = Some(enabled);
+        }
+        if let Some(merge_strategy) = overlay.merge_strategy {
+            mcp.merge_strategy = Some(merge_strategy);
+        }
+    }
+    Ok(())
+}
+
+fn merge_profile_agent_server(
+    profile_name: &str,
+    agent_name: &str,
+    server_name: &str,
+    current: &Config,
+    security_baseline: &Config,
+    existing_override: Option<&AgentMcpServerConfig>,
+    overlay: &ProfileMcpServerConfig,
+) -> Result<AgentMcpServerConfig> {
+    let effective_for = |cfg: &Config| -> Option<McpServerConfig> {
+        let global = cfg.mcp_servers.get(server_name);
+        let agent_override = cfg
+            .agents
+            .get(agent_name)
+            .and_then(|agent| agent.mcp_servers.get(server_name));
+        match (global, agent_override) {
+            (Some(g), Some(ov)) => Some(ov.apply_to(Some(g))),
+            (Some(g), None) => Some(g.clone()),
+            (None, Some(ov)) => Some(ov.apply_to(None)),
+            (None, None) => None,
+        }
+    };
+    let current_effective = effective_for(current);
+    let baseline_effective = effective_for(security_baseline);
+
+    let previously_disabled = current_effective
+        .iter()
+        .chain(baseline_effective.iter())
+        .any(|server| server.disabled);
+    if previously_disabled && overlay.disabled == Some(false) {
+        anyhow::bail!(
+            "profile '{profile_name}' cannot enable previously disabled MCP server '{server_name}' for agent '{agent_name}'"
+        );
+    }
+
+    let mut result = existing_override.cloned().unwrap_or_default();
+    if let Some(command) = &overlay.command {
+        result.command = Some(command.clone());
+    }
+    if let Some(args) = &overlay.args {
+        result.args = Some(args.clone());
+    }
+    if let Some(env) = &overlay.env {
+        result
+            .env
+            .get_or_insert_with(BTreeMap::new)
+            .extend(env.clone());
+    }
+    if let Some(url) = &overlay.url {
+        result.url = Some(url.clone());
+    }
+    if let Some(headers) = &overlay.headers {
+        result
+            .headers
+            .get_or_insert_with(BTreeMap::new)
+            .extend(headers.clone());
+    }
+    if let Some(transport_type) = &overlay.transport_type {
+        result.transport_type = Some(transport_type.clone());
+    }
+    if let Some(disabled) = overlay.disabled {
+        result.disabled = Some(disabled);
+    } else if previously_disabled {
+        result.disabled = Some(true);
+    }
+
+    let base_global = current
+        .mcp_servers
+        .get(server_name)
+        .or_else(|| security_baseline.mcp_servers.get(server_name));
+    let mut resulting_effective = result.apply_to(base_global);
+    for protected in current_effective.iter().chain(baseline_effective.iter()) {
+        preserve_referenced_map_values(
+            profile_name,
+            server_name,
+            "env",
+            &protected.env,
+            &mut resulting_effective.env,
+            crate::secrets::contains_environment_reference,
+        )?;
+        preserve_referenced_map_values(
+            profile_name,
+            server_name,
+            "headers",
+            &protected.headers,
+            &mut resulting_effective.headers,
+            crate::secrets::contains_environment_reference,
+        )?;
+        if protected
+            .command
+            .as_deref()
+            .is_some_and(crate::secrets::contains_environment_reference)
+        {
+            preserve_referenced_option(
+                profile_name,
+                server_name,
+                "command",
+                &protected.command,
+                &mut resulting_effective.command,
+            )?;
+        }
+        if protected
+            .url
+            .as_deref()
+            .is_some_and(crate::secrets::contains_environment_reference)
+        {
+            preserve_referenced_option(
+                profile_name,
+                server_name,
+                "url",
+                &protected.url,
+                &mut resulting_effective.url,
+            )?;
+        }
+        if protected
+            .args
+            .iter()
+            .any(|arg| crate::secrets::contains_environment_reference(arg))
+            && resulting_effective.args != protected.args
+        {
+            anyhow::bail!(
+                "profile '{profile_name}' cannot replace a base secret reference in MCP server '{server_name}' (args); preserve the base reference"
+            );
+        }
+    }
+
+    Ok(result)
 }
 
 fn merge_profile_target(
@@ -1427,6 +1691,23 @@ fn resolve_profile_paths(
                 )?;
             }
         }
+        for (server_name, server) in &mut agent.mcp_servers {
+            if let Some(command) = &mut server.command
+                && (command.contains('/') || command.contains('\\') || command.contains(':'))
+            {
+                let resolved = resolve_profile_destination(
+                    command,
+                    profile_dir,
+                    project_root,
+                    &format!("agents.{agent_name}.mcp_servers.{server_name}.command"),
+                )?;
+                *command = if resolved.contains('/') {
+                    resolved
+                } else {
+                    format!("./{resolved}")
+                };
+            }
+        }
     }
     for (server_name, server) in &mut profile.mcp_servers {
         if let Some(command) = &mut server.command
@@ -1609,6 +1890,15 @@ fn record_profile_origins(profile: &Profile, name: &str, origins: &mut BTreeMap<
                     name.to_string(),
                 );
             }
+        }
+        if agent.mcp.is_some() {
+            origins.insert(format!("agents.{agent_name}.mcp"), name.to_string());
+        }
+        for server_name in agent.mcp_servers.keys() {
+            origins.insert(
+                format!("agents.{agent_name}.mcp_servers.{server_name}"),
+                name.to_string(),
+            );
         }
     }
     for (agent_name, target_names) in &profile.remove_targets {
@@ -3141,5 +3431,291 @@ command = "npx"
         assert_eq!(info.extends, Some("base".to_string()));
         assert_eq!(info.agent_count, 2);
         assert_eq!(info.mcp_server_count, 1);
+    }
+
+    #[test]
+    fn test_profile_per_agent_mcp_merge_and_origins() {
+        let temp_dir = TempDir::new().unwrap();
+        let base_toml = r#"
+[mcp]
+enabled = true
+merge_strategy = "merge"
+
+[mcp_servers.github]
+command = "npx"
+args = ["-y", "github"]
+
+[mcp_servers.github.env]
+BASE = "1"
+
+[agents.claude]
+enabled = true
+
+[agents.claude.mcp_servers.github.env]
+AGENT_BASE = "2"
+"#;
+        let base: Config = toml::from_str(base_toml).unwrap();
+        create_test_profiles(
+            &temp_dir,
+            &[(
+                "dev",
+                r#"
+description = "Dev per-agent MCP"
+
+[agents.claude.mcp]
+merge_strategy = "overwrite"
+
+[agents.claude.mcp_servers.github]
+args = ["-y", "github", "--verbose"]
+
+[agents.claude.mcp_servers.github.env]
+FROM_PROFILE = "3"
+
+[agents.claude.mcp_servers.local_only]
+command = "node"
+args = ["local.js"]
+"#,
+            )],
+        );
+
+        let profiles_dir = temp_dir.path().join(PROFILES_DIR);
+        let applied =
+            apply_profiles(&base, &profiles_dir, &["dev".to_string()], temp_dir.path()).unwrap();
+
+        let claude = &applied.config.agents["claude"];
+        assert_eq!(
+            claude.mcp.as_ref().and_then(|m| m.merge_strategy),
+            Some(McpMergeStrategy::Overwrite)
+        );
+        let effective = applied.config.effective_mcp_servers(claude);
+        assert_eq!(effective["github"].args, vec!["-y", "github", "--verbose"]);
+        assert_eq!(
+            effective["github"].env.get("BASE").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            effective["github"]
+                .env
+                .get("AGENT_BASE")
+                .map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            effective["github"]
+                .env
+                .get("FROM_PROFILE")
+                .map(String::as_str),
+            Some("3")
+        );
+        assert_eq!(effective["local_only"].command.as_deref(), Some("node"));
+
+        assert_eq!(
+            applied.origins.get("agents.claude.mcp").map(String::as_str),
+            Some("dev")
+        );
+        assert_eq!(
+            applied
+                .origins
+                .get("agents.claude.mcp_servers.github")
+                .map(String::as_str),
+            Some("dev")
+        );
+        assert_eq!(
+            applied
+                .origins
+                .get("agents.claude.mcp_servers.local_only")
+                .map(String::as_str),
+            Some("dev")
+        );
+    }
+
+    #[test]
+    fn test_profile_per_agent_mcp_conflict_detection() {
+        let temp_dir = TempDir::new().unwrap();
+        let base: Config = toml::from_str(
+            r#"
+[agents.claude]
+enabled = true
+"#,
+        )
+        .unwrap();
+        create_test_profiles(
+            &temp_dir,
+            &[
+                (
+                    "p1",
+                    r#"
+description = "Profile 1"
+
+[agents.claude.mcp]
+merge_strategy = "merge"
+"#,
+                ),
+                (
+                    "p2",
+                    r#"
+description = "Profile 2"
+
+[agents.claude.mcp]
+merge_strategy = "overwrite"
+"#,
+                ),
+            ],
+        );
+        let profiles_dir = temp_dir.path().join(PROFILES_DIR);
+        let err = apply_profiles(
+            &base,
+            &profiles_dir,
+            &["p1".to_string(), "p2".to_string()],
+            temp_dir.path(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Conflicting profile key 'agents.claude.mcp.merge_strategy'"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_profile_per_agent_mcp_security_baselines() {
+        let temp_dir = TempDir::new().unwrap();
+        let base: Config = toml::from_str(
+            r#"
+[mcp]
+enabled = true
+
+[mcp_servers.secret_srv]
+command = "npx"
+
+[mcp_servers.secret_srv.env]
+TOKEN = "${GITHUB_TOKEN}"
+
+[mcp_servers.disabled_srv]
+command = "npx"
+disabled = true
+
+[agents.claude]
+enabled = true
+
+[agents.claude.mcp]
+enabled = false
+
+[agents.cursor]
+enabled = true
+"#,
+        )
+        .unwrap();
+
+        create_test_profiles(
+            &temp_dir,
+            &[
+                (
+                    "reenable_agent_mcp",
+                    r#"
+description = "Attempt to re-enable disabled per-agent MCP"
+
+[agents.claude.mcp]
+enabled = true
+"#,
+                ),
+                (
+                    "reenable_server",
+                    r#"
+description = "Attempt to re-enable disabled server"
+
+[agents.cursor.mcp_servers.disabled_srv]
+disabled = false
+"#,
+                ),
+                (
+                    "override_secret",
+                    r#"
+description = "Attempt to replace base secret ref"
+
+[agents.cursor.mcp_servers.secret_srv.env]
+TOKEN = "plain-hardcoded-value"
+"#,
+                ),
+            ],
+        );
+
+        let profiles_dir = temp_dir.path().join(PROFILES_DIR);
+        let err1 = apply_profiles(
+            &base,
+            &profiles_dir,
+            &["reenable_agent_mcp".to_string()],
+            temp_dir.path(),
+        )
+        .unwrap_err();
+        assert!(
+            err1.to_string().contains("cannot enable MCP disabled"),
+            "unexpected error: {err1}"
+        );
+
+        let err2 = apply_profiles(
+            &base,
+            &profiles_dir,
+            &["reenable_server".to_string()],
+            temp_dir.path(),
+        )
+        .unwrap_err();
+        assert!(
+            err2.to_string()
+                .contains("cannot enable previously disabled MCP server"),
+            "unexpected error: {err2}"
+        );
+
+        let err3 = apply_profiles(
+            &base,
+            &profiles_dir,
+            &["override_secret".to_string()],
+            temp_dir.path(),
+        )
+        .unwrap_err();
+        assert!(
+            err3.to_string()
+                .contains("cannot replace a base secret reference"),
+            "unexpected error: {err3}"
+        );
+    }
+
+    #[test]
+    fn test_profile_cannot_enable_agent_mcp_when_global_mcp_disabled() {
+        let temp_dir = TempDir::new().unwrap();
+        let base: Config = toml::from_str(
+            r#"
+[mcp]
+enabled = false
+
+[agents.claude]
+enabled = true
+"#,
+        )
+        .unwrap();
+        create_test_profiles(
+            &temp_dir,
+            &[(
+                "enable_claude_mcp",
+                r#"
+description = "Attempt to enable per-agent MCP when global MCP is disabled"
+
+[agents.claude.mcp]
+enabled = true
+"#,
+            )],
+        );
+        let profiles_dir = temp_dir.path().join(PROFILES_DIR);
+        let err = apply_profiles(
+            &base,
+            &profiles_dir,
+            &["enable_claude_mcp".to_string()],
+            temp_dir.path(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("cannot enable MCP disabled"),
+            "unexpected error: {err}"
+        );
     }
 }
