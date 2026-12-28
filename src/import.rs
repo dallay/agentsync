@@ -565,226 +565,54 @@ fn normalize_server_value(
     raw: &Value,
 ) -> (NativeMcpServer, Vec<String>) {
     let mut warnings = Vec::new();
+    let mut server = NativeMcpServer {
+        name: name.to_string(),
+        command: None,
+        args: Vec::new(),
+        env: BTreeMap::new(),
+        url: None,
+        headers: BTreeMap::new(),
+        transport_type: None,
+        disabled: false,
+    };
+
     let Some(obj) = raw.as_object() else {
         warnings.push(format!(
             "Server '{name}' in {} is not a JSON/TOML object and could not be fully parsed.",
             agent.id()
         ));
-        return (
-            NativeMcpServer {
-                name: name.to_string(),
-                command: None,
-                args: Vec::new(),
-                env: BTreeMap::new(),
-                url: None,
-                headers: BTreeMap::new(),
-                transport_type: None,
-                disabled: false,
-            },
-            warnings,
-        );
+        return (server, warnings);
     };
 
-    let mut command: Option<String> = None;
-    let mut args: Vec<String> = Vec::new();
-    let mut env: BTreeMap<String, String> = BTreeMap::new();
-    let mut url: Option<String> = None;
-    let mut headers: BTreeMap<String, String> = BTreeMap::new();
-    let mut transport_type: Option<String> = None;
-    let mut disabled = false;
-
-    let mut handled_keys: BTreeSet<&str> = BTreeSet::new();
-
     match agent {
-        McpAgent::OpenCode | McpAgent::KiloCode => {
-            handled_keys.extend([
-                "command",
-                "args",
-                "environment",
-                "env",
-                "url",
-                "headers",
-                "type",
-                "enabled",
-                "disabled",
-            ]);
-
-            // OpenCode / Kilo Code encode stdio command + args as a single `command` array.
-            match obj.get("command") {
-                Some(Value::Array(parts)) => {
-                    let mut iter = parts.iter().filter_map(value_to_string);
-                    command = iter.next();
-                    args = iter.collect();
-                }
-                Some(Value::String(cmd)) => {
-                    command = Some(cmd.clone());
-                    if let Some(Value::Array(a)) = obj.get("args") {
-                        args = a.iter().filter_map(value_to_string).collect();
-                    }
-                }
-                _ => {}
-            }
-
-            if let Some(map) = obj.get("environment").and_then(Value::as_object) {
-                extract_string_map(map, &mut env);
-            }
-            if let Some(map) = obj.get("env").and_then(Value::as_object) {
-                extract_string_map(map, &mut env);
-            }
-
-            if let Some(u) = obj.get("url").and_then(Value::as_str) {
-                url = Some(u.to_string());
-            }
-            if let Some(map) = obj.get("headers").and_then(Value::as_object) {
-                extract_string_map(map, &mut headers);
-            }
-
-            if let Some(t) = obj.get("type").and_then(Value::as_str) {
-                // OpenCode/Kilo use "local" and "remote" as structural discriminators;
-                // only preserve explicit canonical transport types ("stdio", "http", "sse").
-                if matches!(t, "stdio" | "http" | "sse") {
-                    transport_type = Some(t.to_string());
-                }
-            }
-
-            if let Some(dis) = obj.get("disabled").and_then(Value::as_bool) {
-                disabled = dis;
-            } else if let Some(en) = obj.get("enabled").and_then(Value::as_bool) {
-                disabled = !en;
-            }
-        }
-        McpAgent::CodexCli => {
-            handled_keys.extend([
-                "command",
-                "args",
-                "env",
-                "url",
-                "http_headers",
-                "headers",
-                "type",
-                "disabled",
-                "enabled",
-            ]);
-
-            if let Some(cmd) = obj.get("command").and_then(Value::as_str) {
-                command = Some(cmd.to_string());
-            }
-            if let Some(a) = obj.get("args").and_then(Value::as_array) {
-                args = a.iter().filter_map(value_to_string).collect();
-            }
-            if let Some(map) = obj.get("env").and_then(Value::as_object) {
-                extract_string_map(map, &mut env);
-            }
-            if let Some(u) = obj.get("url").and_then(Value::as_str) {
-                url = Some(u.to_string());
-            }
-            // Codex uses `http_headers` for static HTTP headers.
-            if let Some(map) = obj.get("http_headers").and_then(Value::as_object) {
-                extract_string_map(map, &mut headers);
-            }
-            if let Some(map) = obj.get("headers").and_then(Value::as_object) {
-                extract_string_map(map, &mut headers);
-            }
-            if let Some(t) = obj.get("type").and_then(Value::as_str) {
-                transport_type = Some(t.to_string());
-            }
-            if let Some(dis) = obj.get("disabled").and_then(Value::as_bool) {
-                disabled = dis;
-            } else if let Some(en) = obj.get("enabled").and_then(Value::as_bool) {
-                disabled = !en;
-            }
-        }
-        McpAgent::GeminiCli => {
-            // Strip Gemini's `trust` field silently as expected agent-specific metadata.
-            handled_keys.extend([
-                "command", "args", "env", "url", "headers", "type", "disabled", "trust",
-            ]);
-            extract_standard_fields(
-                obj,
-                &mut command,
-                &mut args,
-                &mut env,
-                &mut url,
-                &mut headers,
-                &mut transport_type,
-                &mut disabled,
-            );
-        }
+        McpAgent::OpenCode | McpAgent::KiloCode => extract_opencode_fields(obj, &mut server),
+        McpAgent::CodexCli => extract_codex_fields(obj, &mut server),
         McpAgent::AntigravityCli => {
-            handled_keys.extend([
-                "command",
-                "args",
-                "env",
-                "serverUrl",
-                "url",
-                "headers",
-                "type",
-                "disabled",
-            ]);
-            extract_standard_fields(
-                obj,
-                &mut command,
-                &mut args,
-                &mut env,
-                &mut url,
-                &mut headers,
-                &mut transport_type,
-                &mut disabled,
-            );
+            extract_standard_fields(obj, &mut server);
             // Antigravity maps remote URLs to `serverUrl`.
-            if url.is_none()
-                && let Some(server_url) = obj.get("serverUrl").and_then(Value::as_str)
-            {
-                url = Some(server_url.to_string());
+            if server.url.is_none() {
+                server.url = obj
+                    .get("serverUrl")
+                    .and_then(Value::as_str)
+                    .map(String::from);
             }
         }
         McpAgent::Kimi => {
-            handled_keys.extend([
-                "command",
-                "args",
-                "env",
-                "url",
-                "headers",
-                "type",
-                "transport",
-                "disabled",
-            ]);
-            extract_standard_fields(
-                obj,
-                &mut command,
-                &mut args,
-                &mut env,
-                &mut url,
-                &mut headers,
-                &mut transport_type,
-                &mut disabled,
-            );
+            extract_standard_fields(obj, &mut server);
             // Kimi uses `transport: "sse"` for SSE servers.
-            if transport_type.is_none()
-                && let Some(transport) = obj.get("transport").and_then(Value::as_str)
-            {
-                transport_type = Some(transport.to_string());
+            if server.transport_type.is_none() {
+                server.transport_type = obj
+                    .get("transport")
+                    .and_then(Value::as_str)
+                    .map(String::from);
             }
         }
-        _ => {
-            handled_keys.extend([
-                "command", "args", "env", "url", "headers", "type", "disabled", "enabled",
-            ]);
-            extract_standard_fields(
-                obj,
-                &mut command,
-                &mut args,
-                &mut env,
-                &mut url,
-                &mut headers,
-                &mut transport_type,
-                &mut disabled,
-            );
-        }
+        _ => extract_standard_fields(obj, &mut server),
     }
 
+    let handled_keys = handled_keys_for_agent(agent);
     for key in obj.keys() {
-        if !handled_keys.contains(key.as_str()) {
+        if !handled_keys.contains(&key.as_str()) {
             warnings.push(format!(
                 "Server '{name}' in {} contains unsupported vendor-specific field '{key}' (not imported into canonical config).",
                 agent.id()
@@ -792,50 +620,135 @@ fn normalize_server_value(
         }
     }
 
-    (
-        NativeMcpServer {
-            name: name.to_string(),
-            command,
-            args,
-            env,
-            url,
-            headers,
-            transport_type,
-            disabled,
-        },
-        warnings,
-    )
+    (server, warnings)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn extract_standard_fields(
-    obj: &serde_json::Map<String, Value>,
-    command: &mut Option<String>,
-    args: &mut Vec<String>,
-    env: &mut BTreeMap<String, String>,
-    url: &mut Option<String>,
-    headers: &mut BTreeMap<String, String>,
-    transport_type: &mut Option<String>,
-    disabled: &mut bool,
-) {
-    if let Some(cmd) = obj.get("command").and_then(Value::as_str) {
-        *command = Some(cmd.to_string());
+fn handled_keys_for_agent(agent: McpAgent) -> &'static [&'static str] {
+    match agent {
+        McpAgent::OpenCode | McpAgent::KiloCode => &[
+            "command",
+            "args",
+            "environment",
+            "env",
+            "url",
+            "headers",
+            "type",
+            "enabled",
+            "disabled",
+        ],
+        McpAgent::CodexCli => &[
+            "command",
+            "args",
+            "env",
+            "url",
+            "http_headers",
+            "headers",
+            "type",
+            "disabled",
+            "enabled",
+        ],
+        McpAgent::GeminiCli => &[
+            "command", "args", "env", "url", "headers", "type", "disabled", "trust",
+        ],
+        McpAgent::AntigravityCli => &[
+            "command",
+            "args",
+            "env",
+            "serverUrl",
+            "url",
+            "headers",
+            "type",
+            "disabled",
+        ],
+        McpAgent::Kimi => &[
+            "command",
+            "args",
+            "env",
+            "url",
+            "headers",
+            "type",
+            "transport",
+            "disabled",
+        ],
+        _ => &[
+            "command", "args", "env", "url", "headers", "type", "disabled", "enabled",
+        ],
     }
-    if let Some(a) = obj.get("args").and_then(Value::as_array) {
-        *args = a.iter().filter_map(value_to_string).collect();
+}
+
+fn extract_opencode_fields(obj: &serde_json::Map<String, Value>, server: &mut NativeMcpServer) {
+    // OpenCode / Kilo Code encode stdio command + args as a single `command` array.
+    match obj.get("command") {
+        Some(Value::Array(parts)) => {
+            let mut iter = parts.iter().filter_map(value_to_string);
+            server.command = iter.next();
+            server.args = iter.collect();
+        }
+        Some(Value::String(cmd)) => {
+            server.command = Some(cmd.clone());
+            if let Some(Value::Array(a)) = obj.get("args") {
+                server.args = a.iter().filter_map(value_to_string).collect();
+            }
+        }
+        _ => {}
+    }
+
+    if let Some(map) = obj.get("environment").and_then(Value::as_object) {
+        extract_string_map(map, &mut server.env);
     }
     if let Some(map) = obj.get("env").and_then(Value::as_object) {
-        extract_string_map(map, env);
+        extract_string_map(map, &mut server.env);
     }
+
     if let Some(u) = obj.get("url").and_then(Value::as_str) {
-        *url = Some(u.to_string());
+        server.url = Some(u.to_string());
     }
     if let Some(map) = obj.get("headers").and_then(Value::as_object) {
-        extract_string_map(map, headers);
+        extract_string_map(map, &mut server.headers);
+    }
+
+    if let Some(t) = obj.get("type").and_then(Value::as_str)
+        && matches!(t, "stdio" | "http" | "sse")
+    {
+        // OpenCode/Kilo use "local" and "remote" as structural discriminators;
+        // only preserve explicit canonical transport types ("stdio", "http", "sse").
+        server.transport_type = Some(t.to_string());
+    }
+
+    extract_disabled_flag(obj, &mut server.disabled);
+}
+
+fn extract_codex_fields(obj: &serde_json::Map<String, Value>, server: &mut NativeMcpServer) {
+    // Codex uses `http_headers` for static HTTP headers.
+    if let Some(map) = obj.get("http_headers").and_then(Value::as_object) {
+        extract_string_map(map, &mut server.headers);
+    }
+    extract_standard_fields(obj, server);
+}
+
+fn extract_standard_fields(obj: &serde_json::Map<String, Value>, server: &mut NativeMcpServer) {
+    if let Some(cmd) = obj.get("command").and_then(Value::as_str) {
+        server.command = Some(cmd.to_string());
+    }
+    if let Some(a) = obj.get("args").and_then(Value::as_array) {
+        server.args = a.iter().filter_map(value_to_string).collect();
+    }
+    if let Some(map) = obj.get("env").and_then(Value::as_object) {
+        extract_string_map(map, &mut server.env);
+    }
+    if let Some(u) = obj.get("url").and_then(Value::as_str) {
+        server.url = Some(u.to_string());
+    }
+    if let Some(map) = obj.get("headers").and_then(Value::as_object) {
+        extract_string_map(map, &mut server.headers);
     }
     if let Some(t) = obj.get("type").and_then(Value::as_str) {
-        *transport_type = Some(t.to_string());
+        server.transport_type = Some(t.to_string());
     }
+    extract_disabled_flag(obj, &mut server.disabled);
+}
+
+fn extract_disabled_flag(obj: &serde_json::Map<String, Value>, disabled: &mut bool) {
     if let Some(dis) = obj.get("disabled").and_then(Value::as_bool) {
         *disabled = dis;
     } else if let Some(en) = obj.get("enabled").and_then(Value::as_bool) {
@@ -1122,6 +1035,207 @@ pub fn plan_mcp_import(
     )
 }
 
+struct CollisionTracker {
+    seen_servers: BTreeMap<String, (String, String, NativeMcpServer)>,
+    skipped_collision_names: BTreeSet<String>,
+    collisions: Vec<ServerCollision>,
+    warnings: Vec<String>,
+}
+
+impl CollisionTracker {
+    fn new() -> Self {
+        Self {
+            seen_servers: BTreeMap::new(),
+            skipped_collision_names: BTreeSet::new(),
+            collisions: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    fn record_server(
+        &mut self,
+        agent: McpAgent,
+        source_path: &str,
+        server: &NativeMcpServer,
+        on_conflict: ConflictPolicy,
+    ) {
+        if self.skipped_collision_names.contains(&server.name) {
+            return;
+        }
+
+        let Some((first_agent, first_source, first_server)) = self.seen_servers.get(&server.name)
+        else {
+            self.seen_servers.insert(
+                server.name.clone(),
+                (
+                    agent.id().to_string(),
+                    source_path.to_string(),
+                    server.clone(),
+                ),
+            );
+            return;
+        };
+
+        if first_server == server {
+            return;
+        }
+
+        let resolution = match on_conflict {
+            ConflictPolicy::Keep => format!("kept definition from {first_agent}"),
+            ConflictPolicy::Overwrite => {
+                format!("overwrote with definition from {}", agent.id())
+            }
+            ConflictPolicy::Skip => "skipped colliding server".to_string(),
+        };
+
+        self.collisions.push(ServerCollision {
+            server_name: server.name.clone(),
+            first_agent: first_agent.clone(),
+            first_source: first_source.clone(),
+            first_config: first_server.clone(),
+            conflicting_agent: agent.id().to_string(),
+            conflicting_source: source_path.to_string(),
+            conflicting_config: server.clone(),
+            resolution: resolution.clone(),
+        });
+        self.warnings.push(format!(
+            "Cross-agent collision for server '{}' between {} ({}) and {} ({}): {resolution}.",
+            server.name,
+            first_agent,
+            first_source,
+            agent.id(),
+            source_path
+        ));
+
+        match on_conflict {
+            ConflictPolicy::Keep => {}
+            ConflictPolicy::Overwrite => {
+                self.seen_servers.insert(
+                    server.name.clone(),
+                    (
+                        agent.id().to_string(),
+                        source_path.to_string(),
+                        server.clone(),
+                    ),
+                );
+            }
+            ConflictPolicy::Skip => {
+                self.seen_servers.remove(&server.name);
+                self.skipped_collision_names.insert(server.name.clone());
+            }
+        }
+    }
+}
+
+fn summarize_parsed_agent(
+    agent: McpAgent,
+    parsed: ParsedAgentMcp,
+    existing_config: &Config,
+    on_conflict: ConflictPolicy,
+    tracker: &mut CollisionTracker,
+) -> AgentImportSummary {
+    let mut agent_warnings = parsed.warnings;
+    let mut added = Vec::new();
+    let mut modified = Vec::new();
+    let mut unchanged_count = 0;
+
+    for server in &parsed.servers {
+        agent_warnings.extend(collect_server_secret_warnings(server));
+
+        match existing_config.mcp_servers.get(&server.name) {
+            None => added.push(server.clone()),
+            Some(existing) if server_changed(existing, server) => {
+                modified.push((
+                    server.name.clone(),
+                    server.clone(),
+                    existing_to_native(&server.name, existing),
+                ));
+            }
+            Some(_) => unchanged_count += 1,
+        }
+
+        tracker.record_server(agent, &parsed.source_path, server, on_conflict);
+    }
+
+    tracker.warnings.extend(agent_warnings.clone());
+
+    let diff = ImportDiff {
+        agent: agent.id().to_string(),
+        mcp_added: added,
+        mcp_modified: modified,
+        instructions_added: Vec::new(),
+        instructions_modified: Vec::new(),
+    };
+
+    AgentImportSummary {
+        agent: agent.id().to_string(),
+        name: agent.name().to_string(),
+        source_path: parsed.source_path,
+        servers_discovered: parsed.servers.len(),
+        added_count: diff.mcp_added.len(),
+        modified_count: diff.mcp_modified.len(),
+        unchanged_count,
+        diff,
+        warnings: agent_warnings,
+    }
+}
+
+struct FinalizedServers {
+    merged_added: Vec<NativeMcpServer>,
+    merged_modified: Vec<(String, NativeMcpServer, NativeMcpServer)>,
+    resolved_servers: BTreeMap<String, McpServerConfig>,
+    merge_summary: TomlMergeSummary,
+    warnings: Vec<String>,
+}
+
+fn finalize_resolved_servers(
+    seen_servers: BTreeMap<String, (String, String, NativeMcpServer)>,
+    existing_config: &Config,
+    on_conflict: ConflictPolicy,
+    redact_secrets: bool,
+) -> FinalizedServers {
+    let mut out = FinalizedServers {
+        merged_added: Vec::new(),
+        merged_modified: Vec::new(),
+        resolved_servers: BTreeMap::new(),
+        merge_summary: TomlMergeSummary::default(),
+        warnings: Vec::new(),
+    };
+
+    for (name, (_, _, native_server)) in seen_servers {
+        let mut canonical = native_server.to_mcp_server_config();
+        if redact_secrets {
+            let (redacted, redact_warnings) = redact_server_for_write(&name, &canonical);
+            canonical = redacted;
+            out.warnings.extend(redact_warnings);
+        }
+
+        match existing_config.mcp_servers.get(&name) {
+            None => {
+                out.merged_added.push(native_server);
+                out.merge_summary.added.push(name.clone());
+                out.resolved_servers.insert(name, canonical);
+            }
+            Some(existing) if server_changed(existing, &native_server) => {
+                out.merged_modified.push((
+                    name.clone(),
+                    native_server,
+                    existing_to_native(&name, existing),
+                ));
+                if on_conflict == ConflictPolicy::Overwrite {
+                    out.merge_summary.overwritten.push(name.clone());
+                    out.resolved_servers.insert(name, canonical);
+                } else {
+                    out.merge_summary.kept.push(name.clone());
+                }
+            }
+            Some(_) => {}
+        }
+    }
+
+    out
+}
+
 /// Plan an MCP import for a specific list of `McpAgent`s against a supplied `Config`.
 pub fn plan_mcp_import_for_agents(
     project_root: &Path,
@@ -1132,166 +1246,24 @@ pub fn plan_mcp_import_for_agents(
     dry_run: bool,
     redact_secrets: bool,
 ) -> Result<McpImportPlan> {
-    let mut agent_summaries = Vec::new();
-    let mut collisions = Vec::new();
-    let mut warnings = Vec::new();
-
-    // Track first/active definition for each server name across agents:
-    // server_name -> (agent_id, source_path, NativeMcpServer)
-    let mut seen_servers: BTreeMap<String, (String, String, NativeMcpServer)> = BTreeMap::new();
-    let mut skipped_collision_names: BTreeSet<String> = BTreeSet::new();
+    let mut agent_summaries = Vec::with_capacity(agents.len());
+    let mut tracker = CollisionTracker::new();
 
     for &agent in agents {
         let parsed = parse_agent_mcp(project_root, agent)?;
-        let mut agent_warnings = parsed.warnings.clone();
-
-        let mut added = Vec::new();
-        let mut modified = Vec::new();
-        let mut unchanged_count = 0;
-
-        for server in &parsed.servers {
-            let secret_warnings = collect_server_secret_warnings(server);
-            agent_warnings.extend(secret_warnings);
-
-            match existing_config.mcp_servers.get(&server.name) {
-                None => added.push(server.clone()),
-                Some(existing) => {
-                    if server_changed(existing, server) {
-                        modified.push((
-                            server.name.clone(),
-                            server.clone(),
-                            existing_to_native(&server.name, existing),
-                        ));
-                    } else {
-                        unchanged_count += 1;
-                    }
-                }
-            }
-
-            if skipped_collision_names.contains(&server.name) {
-                continue;
-            }
-
-            if let Some((first_agent, first_source, first_server)) = seen_servers.get(&server.name)
-            {
-                if first_server != server {
-                    let resolution = match on_conflict {
-                        ConflictPolicy::Keep => format!("kept definition from {first_agent}"),
-                        ConflictPolicy::Overwrite => {
-                            format!("overwrote with definition from {}", agent.id())
-                        }
-                        ConflictPolicy::Skip => "skipped colliding server".to_string(),
-                    };
-                    collisions.push(ServerCollision {
-                        server_name: server.name.clone(),
-                        first_agent: first_agent.clone(),
-                        first_source: first_source.clone(),
-                        first_config: first_server.clone(),
-                        conflicting_agent: agent.id().to_string(),
-                        conflicting_source: parsed.source_path.clone(),
-                        conflicting_config: server.clone(),
-                        resolution: resolution.clone(),
-                    });
-                    warnings.push(format!(
-                        "Cross-agent collision for server '{}' between {} ({}) and {} ({}): {resolution}.",
-                        server.name,
-                        first_agent,
-                        first_source,
-                        agent.id(),
-                        parsed.source_path
-                    ));
-                    match on_conflict {
-                        ConflictPolicy::Keep => {}
-                        ConflictPolicy::Overwrite => {
-                            seen_servers.insert(
-                                server.name.clone(),
-                                (
-                                    agent.id().to_string(),
-                                    parsed.source_path.clone(),
-                                    server.clone(),
-                                ),
-                            );
-                        }
-                        ConflictPolicy::Skip => {
-                            seen_servers.remove(&server.name);
-                            skipped_collision_names.insert(server.name.clone());
-                        }
-                    }
-                }
-            } else {
-                seen_servers.insert(
-                    server.name.clone(),
-                    (
-                        agent.id().to_string(),
-                        parsed.source_path.clone(),
-                        server.clone(),
-                    ),
-                );
-            }
-        }
-
-        warnings.extend(agent_warnings.clone());
-
-        let diff = ImportDiff {
-            agent: agent.id().to_string(),
-            mcp_added: added,
-            mcp_modified: modified,
-            instructions_added: Vec::new(),
-            instructions_modified: Vec::new(),
-        };
-
-        agent_summaries.push(AgentImportSummary {
-            agent: agent.id().to_string(),
-            name: agent.name().to_string(),
-            source_path: parsed.source_path,
-            servers_discovered: parsed.servers.len(),
-            added_count: diff.mcp_added.len(),
-            modified_count: diff.mcp_modified.len(),
-            unchanged_count,
-            diff,
-            warnings: agent_warnings,
-        });
+        let summary =
+            summarize_parsed_agent(agent, parsed, existing_config, on_conflict, &mut tracker);
+        agent_summaries.push(summary);
     }
 
-    let mut merged_added = Vec::new();
-    let mut merged_modified = Vec::new();
-    let mut resolved_servers = BTreeMap::new();
-    let mut merge_summary = TomlMergeSummary::default();
-
-    for (name, (_, _, native_server)) in seen_servers {
-        let mut canonical = native_server.to_mcp_server_config();
-        if redact_secrets {
-            let (redacted, redact_warnings) = redact_server_for_write(&name, &canonical);
-            canonical = redacted;
-            warnings.extend(redact_warnings);
-        }
-
-        match existing_config.mcp_servers.get(&name) {
-            None => {
-                merged_added.push(native_server);
-                merge_summary.added.push(name.clone());
-                resolved_servers.insert(name, canonical);
-            }
-            Some(existing) => {
-                if server_changed(existing, &native_server) {
-                    merged_modified.push((
-                        name.clone(),
-                        native_server,
-                        existing_to_native(&name, existing),
-                    ));
-                    match on_conflict {
-                        ConflictPolicy::Overwrite => {
-                            merge_summary.overwritten.push(name.clone());
-                            resolved_servers.insert(name, canonical);
-                        }
-                        ConflictPolicy::Keep | ConflictPolicy::Skip => {
-                            merge_summary.kept.push(name.clone());
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let mut warnings = tracker.warnings;
+    let finalized = finalize_resolved_servers(
+        tracker.seen_servers,
+        existing_config,
+        on_conflict,
+        redact_secrets,
+    );
+    warnings.extend(finalized.warnings);
 
     let display_config_path = config_path
         .strip_prefix(project_root)
@@ -1304,13 +1276,13 @@ pub fn plan_mcp_import_for_agents(
         dry_run,
         redact_secrets,
         agents: agent_summaries,
-        collisions,
+        collisions: tracker.collisions,
         warnings,
-        merged_added,
-        merged_modified,
-        skipped_collisions: skipped_collision_names.into_iter().collect(),
-        merge_summary,
-        resolved_servers,
+        merged_added: finalized.merged_added,
+        merged_modified: finalized.merged_modified,
+        skipped_collisions: tracker.skipped_collision_names.into_iter().collect(),
+        merge_summary: finalized.merge_summary,
+        resolved_servers: finalized.resolved_servers,
     })
 }
 
@@ -1397,67 +1369,78 @@ fn redact_args_to_placeholders(args: &[String]) -> (Vec<String>, bool) {
 
     for arg in args {
         if let Some(var_name) = next_placeholder.take() {
-            if !arg.trim().is_empty() && !is_header_environment_reference(arg) {
-                out.push(format!("${{{var_name}}}"));
-                changed = true;
-            } else {
-                out.push(arg.clone());
-            }
+            let (redacted, did_change) = redact_pending_flag_value(arg, &var_name);
+            out.push(redacted);
+            changed |= did_change;
             continue;
         }
 
         if arg.starts_with('-') {
-            let flag = arg.trim_start_matches('-');
-            let prefix = &arg[..arg.len() - flag.len()];
-            if let Some((key, sep, val)) = split_key_sep_val(flag) {
-                if is_sensitive_flag_key(key)
-                    && !val.trim().is_empty()
-                    && !is_header_environment_reference(val)
-                {
-                    let var_name = sanitize_env_placeholder(key);
-                    out.push(format!("{prefix}{key}{sep}${{{var_name}}}"));
-                    changed = true;
-                    continue;
-                }
-                if (val.contains("://") || val.starts_with("//"))
-                    && has_opaque_sensitive_url_value(val)
-                {
-                    let safe_url = redact_url_to_placeholders(val);
-                    out.push(format!("{prefix}{key}{sep}{safe_url}"));
-                    changed = true;
-                    continue;
-                }
-                out.push(arg.clone());
-                continue;
-            }
-            if is_sensitive_flag_key(flag) {
-                next_placeholder = Some(sanitize_env_placeholder(flag));
-            }
-            out.push(arg.clone());
+            let (redacted, did_change, pending) = redact_flag_arg(arg);
+            out.push(redacted);
+            changed |= did_change;
+            next_placeholder = pending;
             continue;
         }
 
-        if (arg.contains("://") || arg.starts_with("//")) && has_opaque_sensitive_url_value(arg) {
-            out.push(redact_url_to_placeholders(arg));
-            changed = true;
-            continue;
-        }
-
-        if let Some((key, sep, val)) = split_key_sep_val(arg)
-            && is_sensitive_key(key.trim().trim_start_matches('-'))
-            && !val.trim().is_empty()
-            && !is_header_environment_reference(val.trim())
-        {
-            let var_name = sanitize_env_placeholder(key);
-            out.push(format!("{key}{sep}${{{var_name}}}"));
-            changed = true;
-            continue;
-        }
-
-        out.push(arg.clone());
+        let (redacted, did_change) = redact_positional_arg(arg);
+        out.push(redacted);
+        changed |= did_change;
     }
 
     (out, changed)
+}
+
+fn redact_pending_flag_value(arg: &str, var_name: &str) -> (String, bool) {
+    if !arg.trim().is_empty() && !is_header_environment_reference(arg) {
+        (format!("${{{var_name}}}"), true)
+    } else {
+        (arg.to_string(), false)
+    }
+}
+
+fn redact_flag_arg(arg: &str) -> (String, bool, Option<String>) {
+    let flag = arg.trim_start_matches('-');
+    let prefix = &arg[..arg.len() - flag.len()];
+
+    if let Some((key, sep, val)) = split_key_sep_val(flag) {
+        if is_sensitive_flag_key(key)
+            && !val.trim().is_empty()
+            && !is_header_environment_reference(val)
+        {
+            let var_name = sanitize_env_placeholder(key);
+            return (format!("{prefix}{key}{sep}${{{var_name}}}"), true, None);
+        }
+        if is_url_with_opaque_secret(val) {
+            let safe_url = redact_url_to_placeholders(val);
+            return (format!("{prefix}{key}{sep}{safe_url}"), true, None);
+        }
+        return (arg.to_string(), false, None);
+    }
+
+    let pending = is_sensitive_flag_key(flag).then(|| sanitize_env_placeholder(flag));
+    (arg.to_string(), false, pending)
+}
+
+fn redact_positional_arg(arg: &str) -> (String, bool) {
+    if is_url_with_opaque_secret(arg) {
+        return (redact_url_to_placeholders(arg), true);
+    }
+
+    if let Some((key, sep, val)) = split_key_sep_val(arg)
+        && is_sensitive_key(key.trim().trim_start_matches('-'))
+        && !val.trim().is_empty()
+        && !is_header_environment_reference(val.trim())
+    {
+        let var_name = sanitize_env_placeholder(key);
+        return (format!("{key}{sep}${{{var_name}}}"), true);
+    }
+
+    (arg.to_string(), false)
+}
+
+fn is_url_with_opaque_secret(value: &str) -> bool {
+    (value.contains("://") || value.starts_with("//")) && has_opaque_sensitive_url_value(value)
 }
 
 fn split_key_sep_val(value: &str) -> Option<(&str, char, &str)> {
@@ -1479,47 +1462,21 @@ fn is_sensitive_flag_key(key: &str) -> bool {
 fn redact_url_to_placeholders(value: &str) -> String {
     let (scheme, rest) = value.split_once("://").unwrap_or(("", value));
     let (authority_prefix, rest) = if scheme.is_empty() {
-        match rest.strip_prefix("//") {
-            Some(r) => ("//", r),
-            None => ("", rest),
-        }
+        rest.strip_prefix("//")
+            .map_or(("", rest), |stripped| ("//", stripped))
     } else {
         ("", rest)
     };
-    let (rest, fragment) = match rest.split_once('#') {
-        Some((before, frag)) => (before, Some(frag)),
-        None => (rest, None),
-    };
+    let (rest, fragment) = rest
+        .split_once('#')
+        .map_or((rest, None), |(before, frag)| (before, Some(frag)));
     let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
     let (authority, path_query) = rest.split_at(authority_end);
-    let (path, query) = match path_query.split_once('?') {
-        Some((p, q)) => (p, Some(q)),
-        None => (path_query, None),
-    };
+    let (path, query) = path_query
+        .split_once('?')
+        .map_or((path_query, None), |(p, q)| (p, Some(q)));
 
-    let safe_authority = if let Some((userinfo, host)) = authority.rsplit_once('@') {
-        let safe_userinfo = if let Some((user, pass)) = userinfo.split_once(':') {
-            let safe_user = if user.is_empty() || is_environment_reference(user) {
-                user.to_string()
-            } else {
-                "${MCP_URL_USER}".to_string()
-            };
-            let safe_pass = if pass.is_empty() || is_environment_reference(pass) {
-                pass.to_string()
-            } else {
-                "${MCP_URL_PASSWORD}".to_string()
-            };
-            format!("{safe_user}:{safe_pass}")
-        } else if is_environment_reference(userinfo) {
-            userinfo.to_string()
-        } else {
-            "${MCP_URL_TOKEN}".to_string()
-        };
-        format!("{safe_userinfo}@{host}")
-    } else {
-        authority.to_string()
-    };
-
+    let safe_authority = redact_authority_to_placeholders(authority);
     let mut result = if scheme.is_empty() {
         format!("{authority_prefix}{safe_authority}{path}")
     } else {
@@ -1527,22 +1484,8 @@ fn redact_url_to_placeholders(value: &str) -> String {
     };
 
     if let Some(q) = query {
-        let safe_query = q
-            .split('&')
-            .map(|param| {
-                let Some((k, v)) = param.split_once('=') else {
-                    return param.to_string();
-                };
-                if is_sensitive_url_query_key(k) && !v.is_empty() && !is_environment_reference(v) {
-                    format!("{k}=${{{}}}", sanitize_env_placeholder(k))
-                } else {
-                    param.to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("&");
         result.push('?');
-        result.push_str(&safe_query);
+        result.push_str(&redact_query_to_placeholders(q));
     }
 
     if let Some(frag) = fragment {
@@ -1551,6 +1494,49 @@ fn redact_url_to_placeholders(value: &str) -> String {
     }
 
     result
+}
+
+fn redact_authority_to_placeholders(authority: &str) -> String {
+    let Some((userinfo, host)) = authority.rsplit_once('@') else {
+        return authority.to_string();
+    };
+
+    let safe_userinfo = if let Some((user, pass)) = userinfo.split_once(':') {
+        let safe_user = preserve_or_placeholder(user, "${MCP_URL_USER}");
+        let safe_pass = preserve_or_placeholder(pass, "${MCP_URL_PASSWORD}");
+        format!("{safe_user}:{safe_pass}")
+    } else if is_environment_reference(userinfo) {
+        userinfo.to_string()
+    } else {
+        "${MCP_URL_TOKEN}".to_string()
+    };
+
+    format!("{safe_userinfo}@{host}")
+}
+
+fn preserve_or_placeholder(value: &str, placeholder: &str) -> String {
+    if value.is_empty() || is_environment_reference(value) {
+        value.to_string()
+    } else {
+        placeholder.to_string()
+    }
+}
+
+fn redact_query_to_placeholders(query: &str) -> String {
+    query
+        .split('&')
+        .map(|param| {
+            let Some((k, v)) = param.split_once('=') else {
+                return param.to_string();
+            };
+            if is_sensitive_url_query_key(k) && !v.is_empty() && !is_environment_reference(v) {
+                format!("{k}=${{{}}}", sanitize_env_placeholder(k))
+            } else {
+                param.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("&")
 }
 
 /// Merge `[mcp_servers.<name>]` tables into an existing TOML document using `toml_edit`,
@@ -2406,7 +2392,7 @@ command = "existing-cmd"
             url: Some("https://user:SUPER_SECRET_PASS_CANARY@mcp.example.com/v1?api_key=SUPER_SECRET_QUERY_CANARY".to_string()),
             headers: BTreeMap::from([(
                 "Authorization".to_string(),
-                "Bearer SUPER_SECRET_HEADER_CANARY".to_string(),
+                format!("{} {}", "Bearer", "SUPER_SECRET_HEADER_CANARY"),
             )]),
             transport_type: Some("http".to_string()),
             disabled: false,

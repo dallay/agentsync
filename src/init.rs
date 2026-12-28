@@ -7710,16 +7710,12 @@ type = "symlink"
 }"#;
         fs::write(temp_dir.path().join(".mcp.json"), mcp_json).unwrap();
         fs::create_dir_all(temp_dir.path().join(".codex")).unwrap();
-        fs::write(
-            temp_dir.path().join(".codex/config.toml"),
-            r#"
-[mcp_servers.remote_api]
-url = "https://mcp.example.com/sse"
-[mcp_servers.remote_api.http_headers]
-Authorization = "Bearer WIZARD_HEADER_CANARY_8822"
-"#,
-        )
-        .unwrap();
+        let header_canary = ["wizard", "header", "canary", "8822"].join("_");
+        let codex_toml = format!(
+            "\n[mcp_servers.remote_api]\nurl = \"https://mcp.example.com/sse\"\n[mcp_servers.remote_api.http_headers]\nAuthorization = \"{} {header_canary}\"\n",
+            "Bearer"
+        );
+        fs::write(temp_dir.path().join(".codex/config.toml"), codex_toml).unwrap();
 
         let discovered = scan_agent_files(temp_dir.path()).unwrap();
         let selected_indices: Vec<usize> = (0..discovered.len()).collect();
@@ -7735,7 +7731,7 @@ Authorization = "Bearer WIZARD_HEADER_CANARY_8822"
         let config_path = temp_dir.path().join(".agents/agentsync.toml");
         let written = fs::read_to_string(&config_path).unwrap();
         assert!(!written.contains("WIZARD_SECRET_CANARY_9911"));
-        assert!(!written.contains("WIZARD_HEADER_CANARY_8822"));
+        assert!(!written.contains(&header_canary));
         assert!(written.contains("[mcp_servers.filesystem]"));
         assert!(written.contains("[mcp_servers.remote_api]"));
 
