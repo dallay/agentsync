@@ -49,7 +49,7 @@ links. Root `AGENTS.md` symlinks here.
 ## Environment
 
 - Rust: `1.89+`, edition `2024`
-- Node: `24.14.0` (per `.nvmrc`)
+- Node: `26.15.1` (per `.nvmrc`)
 - Package manager: `pnpm` only
 
 ## Setup
@@ -65,7 +65,7 @@ cargo build
 cargo build
 cargo build --release
 cargo check --all-targets --all-features
-pnpm --filter agentsync run build   # npm wrapper
+pnpm --filter @dallay/agentsync run build   # npm wrapper
 pnpm run docs:build
 make js-build
 make rust-build
@@ -92,8 +92,8 @@ make fmt
 ```bash
 cargo test --all-features
 make rust-test
-pnpm --filter agentsync run test      # TypeScript typecheck only
-pnpm --filter agentsync run typecheck
+pnpm --filter @dallay/agentsync run test      # TypeScript typecheck only
+pnpm --filter @dallay/agentsync run typecheck
 make js-test
 make verify-all                       # Full check: fmt, JS build/test, docs, clippy, Rust tests
 RUN_E2E=1 make verify-all
@@ -130,7 +130,11 @@ cargo test test_name_substring -- --nocapture
 - Pre-commit: `cargo fmt --all -- --check`,
   `cargo clippy --all-targets --all-features -- -D warnings`
 - Pre-push: `cargo test --all-features`
-- CI: `cargo check --all-targets --all-features`, `cargo build --release`, security audit
+- CI: Rust (`cargo check --all-targets --all-features`, `cargo fmt --all -- --check`,
+  `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --all-features`,
+  `cargo build --release`, security audit, E2E), JS/TS (`js-check`: `pnpm run biome:check`,
+  `pnpm --filter @dallay/agentsync run test`, `pnpm --filter @dallay/agentsync run build`), and
+  docs (`docs-build`: `pnpm run docs:build`)
 - PR titles: semantic (enforced by workflow)
 
 ## Code Style: Rust
@@ -195,6 +199,6 @@ cargo test test_name_substring -- --nocapture
 
 - Smallest relevant change + narrowest validating command
 - Rust changes: `cargo test <name>` or `cargo test --all-features`
-- npm wrapper: `pnpm --filter agentsync run build` + `pnpm --filter agentsync run test`
+- npm wrapper: `pnpm --filter @dallay/agentsync run build` + `pnpm --filter @dallay/agentsync run test`
 - Docs: `pnpm run docs:build`
 - Broad changes: `make verify-all` before finishing

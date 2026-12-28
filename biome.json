@@ -6,7 +6,18 @@
 		"useIgnoreFile": true
 	},
 	"files": {
-		"ignoreUnknown": false
+		"ignoreUnknown": false,
+		"includes": [
+			"**",
+			"!tests/fixtures",
+			"!tests/e2e/fixtures",
+			"!.agents/skills/registry.json",
+			"!website/docs/.impeccable",
+			"!**/*.md",
+			"!**/*.yml",
+			"!**/*.yaml",
+			"!**/*.svg"
+		]
 	},
 	"formatter": {
 		"enabled": true,

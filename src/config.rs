@@ -18,6 +18,28 @@ pub const CONFIG_FILE_NAME: &str = "agentsync.toml";
 pub const DEFAULT_SOURCE_DIR: &str = ".agents";
 const MAX_CONFIG_FILE_SIZE: u64 = 10 * 1024 * 1024;
 
+/// Error returned when no `agentsync.toml` file can be found in the start
+/// directory or any of its ancestors.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "Could not find {CONFIG_FILE_NAME} in {} or any parent directory",
+    start_dir.display()
+)]
+pub struct ConfigNotFoundError {
+    /// Directory where the upward config search started.
+    pub start_dir: PathBuf,
+}
+
+impl ConfigNotFoundError {
+    /// Default remediation hint for missing configuration files.
+    pub const HINT: &'static str = "Run `agentsync init` to create a configuration file.";
+
+    /// Return the remediation hint for this error.
+    pub fn hint(&self) -> &'static str {
+        Self::HINT
+    }
+}
+
 /// Represents the root of the `agentsync.toml` configuration file.
 #[derive(Debug, Deserialize, Clone)]
 pub struct Config {
@@ -94,14 +116,42 @@ pub struct AgentConfig {
     #[serde(default)]
     pub targets: BTreeMap<String, TargetConfig>,
 
-    /// Optional per-agent MCP settings override (`[agents.<agent>.mcp]`).
+    /// Optional per-agent MCP settings (`[agents.<agent>.mcp]`).
     #[serde(default)]
     pub mcp: Option<AgentMcpConfig>,
 
-    /// Optional per-agent MCP server overrides and agent-only server definitions
+    /// Optional per-agent MCP server overrides or agent-only servers
     /// (`[agents.<agent>.mcp_servers.<name>]`).
     #[serde(default)]
-    pub mcp_servers: BTreeMap<String, AgentMcpServerConfig>,
+    pub mcp_servers: BTreeMap<String, AgentMcpServerOverride>,
+}
+
+impl AgentConfig {
+    /// Resolve whether MCP sync is enabled for this agent.
+    /// Per-agent `mcp.enabled` overrides the global `mcp.enabled` setting.
+    pub fn effective_mcp_enabled(&self, global_enabled: bool) -> bool {
+        self.mcp
+            .as_ref()
+            .and_then(|mcp| mcp.enabled)
+            .unwrap_or(global_enabled)
+    }
+
+    /// Resolve the effective MCP merge strategy for this agent.
+    /// CLI `--mcp-overwrite` overrides per-agent `mcp.merge_strategy`, which overrides global.
+    pub fn effective_mcp_merge_strategy(
+        &self,
+        global_strategy: McpMergeStrategy,
+        cli_overwrite: bool,
+    ) -> McpMergeStrategy {
+        if cli_overwrite {
+            McpMergeStrategy::Overwrite
+        } else {
+            self.mcp
+                .as_ref()
+                .and_then(|mcp| mcp.merge_strategy)
+                .unwrap_or(global_strategy)
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -301,6 +351,18 @@ pub struct McpGlobalConfig {
     pub merge_strategy: McpMergeStrategy,
 }
 
+/// Per-agent MCP configuration overrides (`[agents.<agent>.mcp]`).
+#[derive(Debug, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct AgentMcpConfig {
+    /// Optional enablement override for this agent's MCP config.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+
+    /// Optional merge strategy override for this agent's MCP config.
+    #[serde(default)]
+    pub merge_strategy: Option<McpMergeStrategy>,
+}
+
 impl Default for McpGlobalConfig {
     fn default() -> Self {
         Self {
@@ -378,34 +440,23 @@ impl std::fmt::Debug for McpServerConfig {
     }
 }
 
-/// Per-agent MCP configuration overrides.
-/// Corresponds to a `[agents.<agent>.mcp]` section in `agentsync.toml`.
-#[derive(Debug, Deserialize, Clone, Default, PartialEq, Eq)]
-pub struct AgentMcpConfig {
-    /// Optional per-agent MCP enablement override.
-    /// Overrides global `mcp.enabled` when set.
-    #[serde(default)]
-    pub enabled: Option<bool>,
-
-    /// Optional per-agent merge strategy override.
-    /// Overrides global `mcp.merge_strategy` when set.
-    #[serde(default)]
-    pub merge_strategy: Option<McpMergeStrategy>,
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
-/// Partial MCP server configuration override or agent-only server definition.
-/// Corresponds to a `[agents.<agent>.mcp_servers.<name>]` section in `agentsync.toml`.
+/// Partial MCP server override or agent-only server definition
+/// (`[agents.<agent>.mcp_servers.<name>]`).
 #[derive(Deserialize, Serialize, Clone, Default, PartialEq, Eq)]
-pub struct AgentMcpServerConfig {
+pub struct AgentMcpServerOverride {
     /// Command to execute (for stdio transport)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
 
-    /// Replacement arguments for the command
+    /// Arguments for the command (replaces inherited args when specified)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub args: Option<Vec<String>>,
 
-    /// Environment variables to merge by key
+    /// Environment variables (merged by key into inherited env)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env: Option<BTreeMap<String, String>>,
 
@@ -413,7 +464,7 @@ pub struct AgentMcpServerConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
 
-    /// HTTP headers to merge by key (for remote servers)
+    /// HTTP headers (merged by key into inherited headers)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headers: Option<BTreeMap<String, String>>,
 
@@ -426,11 +477,11 @@ pub struct AgentMcpServerConfig {
     pub disabled: Option<bool>,
 }
 
-impl AgentMcpServerConfig {
-    /// Merge this per-agent override onto an optional inherited global server definition.
+impl AgentMcpServerOverride {
+    /// Merge this override onto an optional inherited server configuration.
     ///
-    /// Scalar fields and `args` replace inherited values when present, while `env` and
-    /// `headers` merge by key (matching profile server merge semantics).
+    /// Scalar fields and `args` replace inherited values, while `env` and
+    /// `headers` merge by key.
     pub fn apply_to(&self, base: Option<&McpServerConfig>) -> McpServerConfig {
         let mut result = base.cloned().unwrap_or_else(|| McpServerConfig {
             command: None,
@@ -466,7 +517,7 @@ impl AgentMcpServerConfig {
     }
 }
 
-impl std::fmt::Debug for AgentMcpServerConfig {
+impl std::fmt::Debug for AgentMcpServerOverride {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let command = self.command.as_ref().map(|command| {
             crate::secrets::redact_args(std::slice::from_ref(command))
@@ -489,7 +540,7 @@ impl std::fmt::Debug for AgentMcpServerConfig {
             .map(|headers| format!("<redacted: {} entries>", headers.len()));
 
         formatter
-            .debug_struct("AgentMcpServerConfig")
+            .debug_struct("AgentMcpServerOverride")
             .field("command", &command)
             .field("args", &args)
             .field("env", &env)
@@ -499,10 +550,6 @@ impl std::fmt::Debug for AgentMcpServerConfig {
             .field("disabled", &self.disabled)
             .finish()
     }
-}
-
-fn is_false(v: &bool) -> bool {
-    !*v
 }
 
 impl Config {
@@ -579,11 +626,10 @@ impl Config {
 
             // Move up to parent directory
             if !current.pop() {
-                anyhow::bail!(
-                    "Could not find {} in {} or any parent directory",
-                    CONFIG_FILE_NAME,
-                    start_dir.display()
-                );
+                return Err(ConfigNotFoundError {
+                    start_dir: start_dir.to_path_buf(),
+                }
+                .into());
             }
         }
     }
@@ -661,47 +707,6 @@ impl Config {
             "{}.bak",
             target.destination
         )));
-    }
-
-    /// Resolve whether MCP sync is enabled for a given agent.
-    ///
-    /// Precedence: per-agent `mcp.enabled` > global `mcp.enabled`.
-    pub fn effective_mcp_enabled(&self, agent: &AgentConfig) -> bool {
-        agent
-            .mcp
-            .as_ref()
-            .and_then(|mcp| mcp.enabled)
-            .unwrap_or(self.mcp.enabled)
-    }
-
-    /// Resolve the effective MCP merge strategy for a given agent.
-    ///
-    /// Precedence: CLI `--mcp-overwrite` > per-agent `mcp.merge_strategy` > global `mcp.merge_strategy`.
-    pub fn effective_mcp_merge_strategy(
-        &self,
-        agent: &AgentConfig,
-        cli_overwrite: bool,
-    ) -> McpMergeStrategy {
-        if cli_overwrite {
-            McpMergeStrategy::Overwrite
-        } else {
-            agent
-                .mcp
-                .as_ref()
-                .and_then(|mcp| mcp.merge_strategy)
-                .unwrap_or(self.mcp.merge_strategy)
-        }
-    }
-
-    /// Resolve the effective MCP server map for a given agent by merging its
-    /// per-agent overrides and additions onto global `[mcp_servers]`.
-    pub fn effective_mcp_servers(&self, agent: &AgentConfig) -> BTreeMap<String, McpServerConfig> {
-        let mut servers = self.mcp_servers.clone();
-        for (name, override_config) in &agent.mcp_servers {
-            let merged = override_config.apply_to(servers.get(name));
-            servers.insert(name.clone(), merged);
-        }
-        servers
     }
 
     /// Get known gitignore patterns for a specific agent.
@@ -1275,6 +1280,18 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let result = Config::find_config(temp_dir.path());
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_find_config_not_found_provides_init_hint() {
+        let temp_dir = TempDir::new().unwrap();
+        let err = Config::find_config(temp_dir.path()).unwrap_err();
+        let not_found = err
+            .downcast_ref::<ConfigNotFoundError>()
+            .expect("missing config should return ConfigNotFoundError");
+        assert_eq!(not_found.start_dir, temp_dir.path());
+        assert!(err.to_string().contains(CONFIG_FILE_NAME));
+        assert!(not_found.hint().contains("agentsync init"));
     }
 
     // ==========================================================================
@@ -2402,7 +2419,7 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_per_agent_mcp_overrides_and_debug_redaction() {
+    fn test_parse_per_agent_mcp_config_and_debug_redaction() {
         let toml = r#"
             [mcp]
             enabled = true
@@ -2411,18 +2428,8 @@ mod tests {
             [mcp_servers.github]
             command = "npx"
             args = ["-y", "@modelcontextprotocol/server-github"]
-
-            [mcp_servers.github.env]
-            BASE_KEY = "base"
-            SHARED_KEY = "from-global"
-
-            [mcp_servers.remote]
-            url = "https://global.example.com/mcp"
-            type = "http"
-
-            [mcp_servers.remote.headers]
-            X-Global = "1"
-            X-Shared = "global"
+            env = { GITHUB_TOKEN = "ghp_global_secret", BASE = "1" }
+            headers = { Authorization = "Bearer global_secret", X-Base = "base" }
 
             [agents.claude]
             enabled = true
@@ -2432,107 +2439,90 @@ mod tests {
             merge_strategy = "overwrite"
 
             [agents.claude.mcp_servers.github]
-            args = ["-y", "@modelcontextprotocol/server-github", "--token=ghp_supersecret123456"]
-
-            [agents.claude.mcp_servers.github.env]
-            SHARED_KEY = "from-claude"
-            CLAUDE_SECRET = "sk-live-secret-token"
-
-            [agents.claude.mcp_servers.remote]
-            url = "https://user:pass@claude.example.com/mcp?api_key=secret-query-val"
-
-            [agents.claude.mcp_servers.remote.headers]
-            X-Shared = "claude"
-            Authorization = "Bearer secret-header-token"
-
-            [agents.claude.mcp_servers.claude_only]
             command = "node"
-            args = ["local-server.js"]
+            args = ["--token=super_secret_arg", "server.js"]
+            env = { EXTRA = "val", GITHUB_TOKEN = "ghp_agent_secret" }
+            url = "https://user:secret_pass@mcp.example.com/sse?api_key=leakme"
+            headers = { Authorization = "Bearer agent_secret" }
+            type = "sse"
+            disabled = false
 
-            [agents.cursor]
+            [agents.codex]
             enabled = true
 
-            [agents.cursor.mcp]
+            [agents.codex.mcp]
             enabled = false
+
+            [agents.codex.mcp_servers.github]
+            disabled = true
         "#;
 
         let config: Config = toml::from_str(toml).unwrap();
+
         let claude = &config.agents["claude"];
-        let cursor = &config.agents["cursor"];
-
+        let claude_mcp = claude.mcp.as_ref().expect("claude.mcp should parse");
+        assert_eq!(claude_mcp.enabled, Some(true));
+        assert_eq!(claude_mcp.merge_strategy, Some(McpMergeStrategy::Overwrite));
+        assert!(claude.effective_mcp_enabled(false));
         assert_eq!(
-            claude.mcp,
-            Some(AgentMcpConfig {
-                enabled: Some(true),
-                merge_strategy: Some(McpMergeStrategy::Overwrite),
-            })
-        );
-        assert!(config.effective_mcp_enabled(claude));
-        assert!(!config.effective_mcp_enabled(cursor));
-        assert_eq!(
-            config.effective_mcp_merge_strategy(claude, false),
+            claude.effective_mcp_merge_strategy(McpMergeStrategy::Merge, false),
             McpMergeStrategy::Overwrite
         );
         assert_eq!(
-            config.effective_mcp_merge_strategy(cursor, false),
-            McpMergeStrategy::Merge
-        );
-        assert_eq!(
-            config.effective_mcp_merge_strategy(cursor, true),
+            claude.effective_mcp_merge_strategy(McpMergeStrategy::Merge, true),
             McpMergeStrategy::Overwrite
         );
 
-        let effective = config.effective_mcp_servers(claude);
-        assert_eq!(effective.len(), 3);
-        let github = &effective["github"];
-        assert_eq!(github.command.as_deref(), Some("npx"));
-        assert_eq!(
-            github.args,
-            vec![
-                "-y",
-                "@modelcontextprotocol/server-github",
-                "--token=ghp_supersecret123456"
-            ]
+        let github_override = &claude.mcp_servers["github"];
+        let debug_output = format!("{github_override:?}");
+        assert!(
+            !debug_output.contains("ghp_agent_secret"),
+            "env secret leaked in Debug: {debug_output}"
         );
-        assert_eq!(github.env.get("BASE_KEY").map(String::as_str), Some("base"));
-        assert_eq!(
-            github.env.get("SHARED_KEY").map(String::as_str),
-            Some("from-claude")
+        assert!(
+            !debug_output.contains("agent_secret"),
+            "header secret leaked in Debug: {debug_output}"
         );
-        assert_eq!(
-            github.env.get("CLAUDE_SECRET").map(String::as_str),
-            Some("sk-live-secret-token")
+        assert!(
+            !debug_output.contains("secret_pass"),
+            "url password leaked in Debug: {debug_output}"
         );
+        assert!(
+            !debug_output.contains("leakme"),
+            "url query secret leaked in Debug: {debug_output}"
+        );
+        assert!(
+            !debug_output.contains("super_secret_arg"),
+            "args secret leaked in Debug: {debug_output}"
+        );
+        assert!(debug_output.contains("<redacted: 2 entries>"));
+        assert!(debug_output.contains("<redacted: 1 entries>"));
 
-        let remote = &effective["remote"];
+        // Verify merge semantics: scalars & args replace, env & headers merge by key
+        let merged = github_override.apply_to(config.mcp_servers.get("github"));
+        assert_eq!(merged.command.as_deref(), Some("node"));
+        assert_eq!(merged.args, vec!["--token=super_secret_arg", "server.js"]);
+        assert_eq!(merged.env.get("BASE").map(String::as_str), Some("1"));
+        assert_eq!(merged.env.get("EXTRA").map(String::as_str), Some("val"));
         assert_eq!(
-            remote.headers.get("X-Global").map(String::as_str),
-            Some("1")
+            merged.env.get("GITHUB_TOKEN").map(String::as_str),
+            Some("ghp_agent_secret")
         );
         assert_eq!(
-            remote.headers.get("X-Shared").map(String::as_str),
-            Some("claude")
+            merged.headers.get("X-Base").map(String::as_str),
+            Some("base")
         );
         assert_eq!(
-            remote.headers.get("Authorization").map(String::as_str),
-            Some("Bearer secret-header-token")
+            merged.headers.get("Authorization").map(String::as_str),
+            Some("Bearer agent_secret")
         );
+        assert_eq!(merged.transport_type.as_deref(), Some("sse"));
+        assert!(!merged.disabled);
 
-        let claude_only = &effective["claude_only"];
-        assert_eq!(claude_only.command.as_deref(), Some("node"));
-        assert_eq!(claude_only.args, vec!["local-server.js"]);
-        assert!(!claude_only.disabled);
-
-        // Verify Debug redacts all secret fields
-        let github_debug = format!("{:?}", claude.mcp_servers["github"]);
-        assert!(!github_debug.contains("ghp_supersecret123456"));
-        assert!(!github_debug.contains("sk-live-secret-token"));
-        assert!(github_debug.contains("<redacted: 2 entries>"));
-
-        let remote_debug = format!("{:?}", claude.mcp_servers["remote"]);
-        assert!(!remote_debug.contains("pass"));
-        assert!(!remote_debug.contains("secret-query-val"));
-        assert!(!remote_debug.contains("secret-header-token"));
-        assert!(remote_debug.contains("<redacted: 2 entries>"));
+        let codex = &config.agents["codex"];
+        assert!(!codex.effective_mcp_enabled(true));
+        let codex_github = codex.mcp_servers["github"].apply_to(config.mcp_servers.get("github"));
+        assert!(codex_github.disabled);
+        assert_eq!(codex_github.command.as_deref(), Some("npx"));
     }
 }

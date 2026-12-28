@@ -6,13 +6,14 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use colored::Colorize;
 use std::env;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use agentsync::adapters::{AdapterReport, adapter_reports_for_provider, render_adapter_reports};
 use agentsync::linker::agent_selected;
 use agentsync::logging::LogFormat;
 use agentsync::{
-    Linker, PluginApplyMode, PluginManager, SyncOptions, SyncResult,
+    Linker, McpSyncOptions, PluginApplyMode, PluginManager, SyncOptions, SyncResult,
     config::Config,
     gitignore, init,
     plugins::PluginApplyResult,
@@ -21,9 +22,11 @@ use agentsync::{
 use tracing_subscriber::filter::LevelFilter;
 mod commands;
 mod output;
+use commands::adapter::{AdapterArgs, run_adapter};
 use commands::audit::{AuditArgs, AuditExitError, run_audit};
 use commands::dev_bench::{DevBenchArgs, run_dev_bench};
 use commands::doctor::run_doctor;
+use commands::import::{ImportArgs, run_import};
 use commands::inspect::{InspectArgs, run_inspect};
 use commands::lock::{LockArgs, run_lock};
 use commands::plugin::{PluginCommand, run_plugin};
@@ -34,15 +37,18 @@ use commands::status::{StatusArgs, run_status};
 use output::{
     human_use_color, init_next_steps_lines, print_header, print_lines,
     render_apply_summary_with_color, render_clean_phase_with_color,
-    render_clean_summary_with_color, render_dry_run_notice, render_gitignore_phase_with_color,
-    render_mcp_phase, render_mcp_summary_with_color, render_revert_phase_with_color,
-    render_revert_summary_with_color, render_sync_phase_with_color,
+    render_clean_summary_with_color, render_cli_error, render_dry_run_notice,
+    render_gitignore_phase_with_color, render_mcp_phase, render_mcp_summary_with_color,
+    render_revert_phase_with_color, render_revert_summary_with_color, render_sync_phase_with_color,
+    stderr_use_color,
 };
 
 fn should_spawn_update_check(command: &Commands) -> bool {
     if matches!(
         command,
-        Commands::Apply { offline: true, .. } | Commands::Apply { dry_run: true, .. }
+        Commands::Apply { offline: true, .. }
+            | Commands::Apply { dry_run: true, .. }
+            | Commands::Doctor { mcp: true, .. }
     ) {
         return false;
     }
@@ -60,9 +66,16 @@ fn should_spawn_update_check(command: &Commands) -> bool {
     if matches!(command, Commands::Profile { .. }) {
         return false;
     }
+    // Adapter preview and generation use local definitions and must not run a background update check.
+    if matches!(command, Commands::Adapter { .. }) {
+        return false;
+    }
     !matches!(
         command,
-        Commands::Inspect { .. } | Commands::Lock { .. } | Commands::Policy { .. }
+        Commands::Import { .. }
+            | Commands::Inspect { .. }
+            | Commands::Lock { .. }
+            | Commands::Policy { .. }
     )
 }
 
@@ -150,6 +163,26 @@ enum Commands {
     },
     /// Run diagnostic and health check
     Doctor {
+        /// Check MCP ownership offline without running servers.
+        #[arg(long)]
+        mcp: bool,
+        /// Restore only verified missing or reformatted MCP files.
+        #[arg(long, requires = "mcp")]
+        fix: bool,
+        /// Emit a versioned MCP report.
+        #[arg(long, requires = "mcp")]
+        json: bool,
+        /// Limit MCP checks to these agents.
+        #[arg(short, long, requires = "mcp", value_delimiter = ',')]
+        agents: Vec<String>,
+        /// Project root (defaults to CWD)
+        #[arg(short, long)]
+        project_root: Option<PathBuf>,
+    },
+    /// Import native MCP configurations from AI assistants into agentsync.toml
+    Import {
+        #[command(flatten)]
+        args: ImportArgs,
         /// Project root (defaults to CWD)
         #[arg(short, long)]
         project_root: Option<PathBuf>,
@@ -198,6 +231,14 @@ enum Commands {
     Policy {
         #[command(flatten)]
         args: PolicyArgs,
+    },
+    /// Preview or generate native agent definitions from the canonical adapter model.
+    Adapter {
+        #[command(flatten)]
+        args: AdapterArgs,
+        /// Project root directory (defaults to the current directory).
+        #[arg(short, long, global = true)]
+        project_root: Option<PathBuf>,
     },
     /// Initialize a new agentsync configuration in the current or specified directory.
     Init {
@@ -258,10 +299,10 @@ enum Commands {
         /// Explicitly rebase MCP journal hashes after a user edit; later revert restores the original snapshot.
         #[arg(long)]
         rebase_mcp_journal: bool,
-        /// Skip MCP configuration synchronization for this apply run
+        /// Skip MCP configuration synchronization
         #[arg(long, conflicts_with = "mcp_overwrite")]
         no_mcp: bool,
-        /// Force overwrite merge strategy for all MCP configurations during this apply run
+        /// Force overwrite merge strategy for MCP configurations during this run
         #[arg(long, conflicts_with = "no_mcp")]
         mcp_overwrite: bool,
     },
@@ -305,7 +346,11 @@ enum Commands {
 }
 
 fn main() {
-    if let Err(error) = run() {
+    let cli = Cli::parse();
+    let log_format = cli.log_format;
+    if let Err(error) = run(cli) {
+        let rendered = render_cli_error(&error, log_format, stderr_use_color());
+        let _ = writeln!(std::io::stderr(), "{rendered}");
         let exit_code = error
             .downcast_ref::<AuditExitError>()
             .map(AuditExitError::exit_code)
@@ -319,15 +364,14 @@ fn main() {
     }
 }
 
-fn run() -> Result<()> {
+fn run(cli: Cli) -> Result<()> {
     // Initialize tracing subscriber for structured logging. Respects RUST_LOG env var.
-    let cli = Cli::parse();
     agentsync::logging::init_logging(cli.log_format, cli.log_level);
     if should_spawn_update_check(&cli.command) {
         agentsync::update_check::spawn();
     }
 
-    let result = match cli.command {
+    match cli.command {
         Commands::Skill { cmd, project_root } => run_in_root_span("skill", || {
             let root =
                 current_project_root(project_root, || env::current_dir().map_err(Into::into))?;
@@ -353,10 +397,25 @@ fn run() -> Result<()> {
             run_status(args.json, project_root)?;
             Ok(())
         }),
-        Commands::Doctor { project_root } => run_in_root_span("doctor", || {
+        Commands::Doctor {
+            project_root,
+            mcp,
+            fix,
+            json,
+            agents,
+        } => run_in_root_span("doctor", || {
             let project_root =
                 current_project_root(project_root, || env::current_dir().map_err(Into::into))?;
+            if mcp {
+                return commands::doctor::run_mcp_doctor(project_root, &agents, fix, json);
+            }
             run_doctor(project_root)?;
+            Ok(())
+        }),
+        Commands::Import { args, project_root } => run_in_root_span("import", || {
+            let project_root =
+                current_project_root(project_root, || env::current_dir().map_err(Into::into))?;
+            run_import(args, project_root)?;
             Ok(())
         }),
         Commands::Audit { args, project_root } => run_in_root_span("audit", || {
@@ -378,6 +437,11 @@ fn run() -> Result<()> {
             Ok(())
         }),
         Commands::Policy { args } => run_in_root_span("policy", || run_policy(args)),
+        Commands::Adapter { args, project_root } => run_in_root_span("adapter", || {
+            let project_root =
+                current_project_root(project_root, || env::current_dir().map_err(Into::into))?;
+            run_adapter(args, project_root)
+        }),
         Commands::Init {
             path,
             force,
@@ -455,11 +519,7 @@ fn run() -> Result<()> {
             run_dev_bench(args)?;
             Ok(())
         }),
-    };
-    if let Err(error) = &result {
-        tracing::error!(error = %error, "Command failed");
     }
-    result
 }
 
 /// Run `f` inside a root span named `agentsync` that records `outcome`
@@ -637,18 +697,18 @@ fn handle_apply(args: ApplyArgs) -> Result<()> {
         };
         handle_apply_gitignore(&linker, args.dry_run, use_color, gitignore_local_override)?;
     }
-    if !args.no_mcp && linker.has_mcp_work(options.agents.as_ref(), &plugin_result.mcp_servers) {
+    if !args.no_mcp && linker.has_mcp_sync_work(&plugin_result.mcp_servers) {
         handle_apply_mcp(
             &linker,
-            ApplyMcpOptions {
+            McpSyncOptions {
                 dry_run: options.dry_run,
-                use_color,
-                agents: options.agents.as_ref(),
-                plugin_servers: &plugin_result.mcp_servers,
-                rebase_mcp_journal: args.rebase_mcp_journal,
                 no_mcp: args.no_mcp,
                 mcp_overwrite: args.mcp_overwrite,
+                rebase_mcp_journal: args.rebase_mcp_journal,
             },
+            use_color,
+            options.agents.as_ref(),
+            &plugin_result.mcp_servers,
             &mut result,
         )?;
     }
@@ -708,41 +768,24 @@ fn handle_apply_gitignore(
     Ok(())
 }
 
-struct ApplyMcpOptions<'a> {
-    dry_run: bool,
-    use_color: bool,
-    agents: Option<&'a Vec<String>>,
-    plugin_servers: &'a std::collections::BTreeMap<String, agentsync::config::McpServerConfig>,
-    rebase_mcp_journal: bool,
-    no_mcp: bool,
-    mcp_overwrite: bool,
-}
-
 fn handle_apply_mcp(
     linker: &Linker,
-    options: ApplyMcpOptions<'_>,
+    mcp_options: McpSyncOptions,
+    use_color: bool,
+    agents: Option<&Vec<String>>,
+    plugin_servers: &std::collections::BTreeMap<String, agentsync::config::McpServerConfig>,
     result: &mut SyncResult,
 ) -> Result<()> {
     println!();
-    print_lines(&render_mcp_phase(options.dry_run, options.use_color));
-    match linker.sync_mcp_with_servers_with_rebase(
-        options.dry_run,
-        options.agents,
-        options.plugin_servers,
-        options.rebase_mcp_journal,
-        options.no_mcp,
-        options.mcp_overwrite,
-    ) {
+    print_lines(&render_mcp_phase(mcp_options.dry_run, use_color));
+    match linker.sync_mcp_with_options(mcp_options, agents, plugin_servers) {
         Ok(mcp_result) => {
             if mcp_result.created > 0
                 || mcp_result.updated > 0
                 || mcp_result.skipped > 0
                 || mcp_result.errors > 0
             {
-                print_lines(&render_mcp_summary_with_color(
-                    &mcp_result,
-                    options.use_color,
-                ));
+                print_lines(&render_mcp_summary_with_color(&mcp_result, use_color));
             }
         }
         Err(e) => {
@@ -1364,9 +1407,35 @@ mod tests {
     }
 
     #[test]
+    fn import_skips_update_checker() {
+        for argv in [
+            vec!["agentsync", "import"],
+            vec!["agentsync", "import", "--dry-run"],
+            vec!["agentsync", "import", "--apply"],
+            vec!["agentsync", "import", "--dry-run", "--json"],
+            vec![
+                "agentsync",
+                "import",
+                "--targets",
+                "claude,codex",
+                "--on-conflict",
+                "overwrite",
+            ],
+            vec!["agentsync", "import", "--apply", "--redact-secrets=false"],
+        ] {
+            let cli = Cli::try_parse_from(&argv)
+                .unwrap_or_else(|e| panic!("Failed to parse {argv:?}: {e}"));
+            assert!(
+                !should_spawn_update_check(&cli.command),
+                "import command {argv:?} must be offline"
+            );
+        }
+    }
+
+    #[test]
     fn update_check_decision_matches_command_contract() {
         // Offline, read-only, and dry-run commands must avoid the background update check.
-        let cases: [(&[&str], bool); 56] = [
+        let cases: [(&[&str], bool); 59] = [
             (&["agentsync", "apply"], true),
             (&["agentsync", "apply", "--offline"], false),
             (&["agentsync", "apply", "--dry-run"], false),
@@ -1378,11 +1447,20 @@ mod tests {
             (&["agentsync", "revert", "--dry-run"], true),
             (&["agentsync", "status"], true),
             (&["agentsync", "doctor"], true),
+            (&["agentsync", "doctor", "--mcp", "--json"], false),
             (&["agentsync", "inspect", "--agent", "claude"], false),
             (&["agentsync", "lock", "generate"], false),
             (&["agentsync", "lock", "verify"], false),
             (&["agentsync", "policy", "list"], false),
             (&["agentsync", "policy", "check"], false),
+            (
+                &["agentsync", "adapter", "preview", "--provider", "opencode"],
+                false,
+            ),
+            (
+                &["agentsync", "adapter", "generate", "--provider", "codex"],
+                false,
+            ),
             (&["agentsync", "init"], true),
             (&["agentsync", "init", "--force"], true),
             (&["agentsync", "skill", "list"], false),
@@ -1568,5 +1646,45 @@ mod tests {
         assert!(!super::revert_should_cleanup_gitignore(
             &config, &None, &result
         ));
+    }
+
+    #[test]
+    fn apply_cli_parses_no_mcp_flag() {
+        let cli = Cli::try_parse_from(["agentsync", "apply", "--no-mcp"]).unwrap();
+        match cli.command {
+            Commands::Apply {
+                no_mcp,
+                mcp_overwrite,
+                ..
+            } => {
+                assert!(no_mcp);
+                assert!(!mcp_overwrite);
+            }
+            _ => panic!("expected Commands::Apply"),
+        }
+    }
+
+    #[test]
+    fn apply_cli_parses_mcp_overwrite_flag() {
+        let cli = Cli::try_parse_from(["agentsync", "apply", "--mcp-overwrite"]).unwrap();
+        match cli.command {
+            Commands::Apply {
+                no_mcp,
+                mcp_overwrite,
+                ..
+            } => {
+                assert!(!no_mcp);
+                assert!(mcp_overwrite);
+            }
+            _ => panic!("expected Commands::Apply"),
+        }
+    }
+
+    #[test]
+    fn apply_cli_rejects_conflicting_no_mcp_and_mcp_overwrite() {
+        let err = Cli::try_parse_from(["agentsync", "apply", "--no-mcp", "--mcp-overwrite"])
+            .err()
+            .expect("combining --no-mcp and --mcp-overwrite should fail");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 }

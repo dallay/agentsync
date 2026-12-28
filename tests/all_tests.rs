@@ -1,3 +1,5 @@
+#[path = "contracts/test_adapter_generation.rs"]
+mod adapter_generation_contract;
 #[path = "contracts/test_adapter_report.rs"]
 mod adapter_report_contract;
 #[path = "contracts/test_audit_output.rs"]
@@ -14,3 +16,6 @@ mod skill_list_output_contract;
 #[path = "contracts/test_skill_test_output.rs"]
 mod skill_test_output_contract;
 mod unit;
+
+#[path = "contracts/test_mcp_doctor.rs"]
+mod mcp_doctor_contract;

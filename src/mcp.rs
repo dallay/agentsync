@@ -14,9 +14,12 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use toml::{Table as TomlTable, Value as TomlValue};
 
+mod recovery;
 use crate::agent_ids;
 use crate::config::{McpMergeStrategy, McpServerConfig};
 use crate::mcp_ownership::McpOwnershipStore;
+pub use recovery::McpCheck;
+use recovery::State;
 
 // =============================================================================
 // MCP Output Format
@@ -2682,29 +2685,31 @@ fn fatal_mcp<T>(result: Result<T>) -> Result<T> {
     result.map_err(|error| FatalMcpError(error).into())
 }
 
-/// Resolved MCP generation plan for a single enabled agent.
-#[derive(Debug, Clone)]
-pub struct AgentMcpPlan {
-    /// Target MCP agent.
-    pub agent: McpAgent,
-    /// Configured agent key name (used in diagnostics and conflict errors).
-    pub agent_name: String,
-    /// Effective MCP server map for this agent.
-    pub servers: BTreeMap<String, McpServerConfig>,
-    /// Effective merge strategy for this agent.
-    pub merge_strategy: McpMergeStrategy,
-}
-
 /// Generator for MCP configuration files
 pub struct McpGenerator {
     servers: BTreeMap<String, McpServerConfig>,
     merge_strategy: McpMergeStrategy,
 }
 
+/// Resolved effective MCP configuration for a single enabled agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedAgentMcpConfig {
+    /// The canonical MCP agent target.
+    pub agent: McpAgent,
+    /// The configured agent key name from `agentsync.toml` (used in diagnostics).
+    pub config_agent_name: String,
+    /// Effective merge strategy for this agent.
+    pub merge_strategy: McpMergeStrategy,
+    /// Effective MCP server map for this agent.
+    pub servers: BTreeMap<String, McpServerConfig>,
+}
+
 struct McpGenerationOptions<'a> {
     dry_run: bool,
     ownership: Option<(&'a McpOwnershipStore, &'a BTreeSet<String>)>,
     allow_rebase: bool,
+    config_path_override: Option<PathBuf>,
+    diagnosis: Option<&'a mut McpCheck>,
     after_staging: Box<dyn FnOnce() -> Result<()> + 'a>,
 }
 
@@ -2746,6 +2751,34 @@ impl McpGenerator {
     }
 
     /// Resolve the content to write from the exact previously-read file snapshot.
+    fn prepare_mcp_content(
+        &self,
+        agent: McpAgent,
+        formatter: &dyn McpFormatter,
+        current: Option<&str>,
+        servers: &BTreeMap<&str, &McpServerConfig>,
+        managed: Option<&BTreeSet<String>>,
+        tracked: bool,
+    ) -> Result<String> {
+        let render = || {
+            let unmanaged = if self.merge_strategy == McpMergeStrategy::Merge
+                && formatter.preserve_unmanaged_on_merge()
+            {
+                unmanaged_server_names_from_current(formatter, current, managed)?
+            } else {
+                None
+            };
+            self.resolve_config_content(formatter, current, servers, unmanaged.as_ref())
+        };
+        let result=render().map_err(|_| {
+            anyhow::anyhow!(
+                "Cannot render MCP configuration for {}. Check syntax and run agentsync doctor --mcp --agents {}.",
+                agent.id(),agent.id()
+            )
+        });
+        if tracked { fatal_mcp(result) } else { result }
+    }
+
     fn resolve_config_content(
         &self,
         formatter: &dyn McpFormatter,
@@ -2855,6 +2888,8 @@ impl McpGenerator {
                 dry_run,
                 ownership,
                 allow_rebase,
+                config_path_override: None,
+                diagnosis: None,
                 after_staging: Box::new(|| Ok(())),
             },
         )
@@ -2871,24 +2906,27 @@ impl McpGenerator {
             dry_run,
             ownership,
             allow_rebase,
+            config_path_override,
+            mut diagnosis,
             after_staging,
         } = options;
         let mut result = McpSyncResult::default();
         let formatter = agent.formatter();
-        let config_path = match agent.resolved_config_path(project_root) {
-            Some(path) => path,
-            None => {
-                result.skipped += 1;
-                return Ok(result);
-            }
-        };
+        let config_path =
+            match config_path_override.or_else(|| agent.resolved_config_path(project_root)) {
+                Some(path) => path,
+                None => {
+                    result.skipped += 1;
+                    return Ok(result);
+                }
+            };
 
         let can_cleanup_empty_servers = ownership.is_some()
             && match self.merge_strategy {
                 McpMergeStrategy::Merge => formatter.preserve_unmanaged_on_merge(),
                 McpMergeStrategy::Overwrite => formatter.preserve_on_overwrite(),
             };
-        if enabled_servers.is_empty() && !can_cleanup_empty_servers {
+        if enabled_servers.is_empty() && !can_cleanup_empty_servers && diagnosis.is_none() {
             result.skipped += 1;
             return Ok(result);
         }
@@ -2924,23 +2962,47 @@ impl McpGenerator {
                 .managed_server_names
                 .get(&config_id)
                 .cloned();
-            let unmanaged_server_names = if self.merge_strategy == McpMergeStrategy::Merge
-                && formatter.preserve_unmanaged_on_merge()
-            {
-                unmanaged_server_names_from_current(
-                    formatter.as_ref(),
-                    current_content.as_deref(),
-                    previously_managed_server_names.as_ref(),
-                )?
-            } else {
-                None
-            };
-            let content = self.resolve_config_content(
+            let content = self.prepare_mcp_content(
+                agent,
                 formatter.as_ref(),
                 current_content.as_deref(),
                 enabled_servers,
-                unmanaged_server_names.as_ref(),
+                previously_managed_server_names.as_ref(),
+                locked.manifest().configs.contains_key(&config_id),
             )?;
+            let state = State::classify(
+                locked.manifest().configs.get(&config_id),
+                current_content.as_deref(),
+                &content,
+                agent,
+            );
+            if let Some(output) = diagnosis.as_deref_mut() {
+                output.record(state, current_content.as_deref(), &content, agent);
+                if !state.repairable() {
+                    return Ok(result);
+                }
+            }
+            if allow_rebase && state.blocked() {
+                tracing::warn!(
+                    config_path = %config_path.display(),
+                    "Explicit MCP ownership rebase accepted; the original snapshot is retained and a later revert can discard intervening edits"
+                );
+            }
+            let allow_rebase = allow_rebase
+                || state == State::FormatOnly
+                || (diagnosis.is_some() && state == State::Missing);
+            let retry_pending_initial_creation = diagnosis.is_none()
+                && current_content.is_none()
+                && state == State::Missing
+                && pending_names_resolved
+                && locked
+                    .manifest()
+                    .configs
+                    .get(&config_id)
+                    .is_some_and(|record| record.pre_write_sha256.is_none());
+            if !retry_pending_initial_creation {
+                fatal_mcp(state.validate(agent, &config_path, allow_rebase))?;
+            }
             let was_existing = current_content.is_some();
             if current_content.as_deref() == Some(content.as_str()) {
                 let owners_changed = locked.add_owners_if_recorded(
@@ -3023,6 +3085,10 @@ impl McpGenerator {
             ))?;
             locked.promote_pending_managed_server_names(project_root, &config_path);
             fatal_mcp(locked.persist())?;
+            if let Some(output) = diagnosis {
+                output.status = State::Repaired;
+                return Ok(result);
+            }
             if was_existing {
                 println!(
                     "  {} Updated MCP config: {}",
@@ -3069,24 +3135,25 @@ impl McpGenerator {
                 .as_ref()?
                 .managed_server_names_for_content(config_id, current_content.as_deref())
         });
-        let unmanaged_server_names = if self.merge_strategy == McpMergeStrategy::Merge
-            && formatter.preserve_unmanaged_on_merge()
-        {
-            unmanaged_server_names_from_current(
-                formatter.as_ref(),
-                current_content.as_deref(),
-                previously_managed_server_names,
-            )?
-        } else {
-            None
-        };
-        let content = self.resolve_config_content(
+        let content = self.prepare_mcp_content(
+            agent,
             formatter.as_ref(),
             current_content.as_deref(),
             enabled_servers,
-            unmanaged_server_names.as_ref(),
+            previously_managed_server_names,
+            ownership_record.is_some(),
         )?;
-
+        let state = State::classify(
+            ownership_record,
+            current_content.as_deref(),
+            &content,
+            agent,
+        );
+        if let Some(output) = diagnosis {
+            output.record(state, current_content.as_deref(), &content, agent);
+            return Ok(result);
+        }
+        fatal_mcp(state.validate(agent, &config_path, allow_rebase))?;
         // Check if content has changed before writing to avoid redundant I/O
         let was_existing = current_content.is_some();
         if current_content.as_deref() == Some(content.as_str()) && (dry_run || ownership.is_none())
@@ -3138,99 +3205,33 @@ impl McpGenerator {
         Ok(result)
     }
 
-    /// Validate that no two enabled agents resolve to the same MCP output path with
-    /// conflicting effective `merge_strategy` or enabled server maps.
-    ///
-    /// Called before staging or writing any MCP config file so conflicts fail cleanly.
-    pub fn validate_shared_paths(project_root: &Path, plans: &[AgentMcpPlan]) -> Result<()> {
-        let mut by_path: BTreeMap<
-            PathBuf,
-            (&str, McpMergeStrategy, BTreeMap<String, McpServerConfig>),
-        > = BTreeMap::new();
-
-        for plan in plans {
-            let Some(path) = plan.agent.resolved_config_path(project_root) else {
-                continue;
-            };
-            let normalized_enabled: BTreeMap<String, McpServerConfig> = plan
-                .servers
-                .iter()
-                .filter(|(_, server)| !server.disabled)
-                .map(|(name, server)| {
-                    let mut server = server.clone();
-                    crate::secrets::unescape_mcp_server_escapes(&mut server);
-                    (name.clone(), server)
-                })
-                .collect();
-
-            if let Some((first_agent, first_strategy, first_servers)) = by_path.get(&path) {
-                let strategy_differs = *first_strategy != plan.merge_strategy;
-                let servers_differ = *first_servers != normalized_enabled;
-                if strategy_differs || servers_differ {
-                    let mut reasons = Vec::new();
-                    if strategy_differs {
-                        reasons.push(format!(
-                            "different merge_strategy ({:?} vs {:?})",
-                            first_strategy, plan.merge_strategy
-                        ));
-                    }
-                    if servers_differ {
-                        reasons.push("different effective mcp_servers".to_string());
-                    }
-                    let display_path = path.strip_prefix(project_root).unwrap_or(&path).display();
-                    return Err(FatalMcpError(anyhow::anyhow!(
-                        "Conflicting MCP configuration for shared output path '{}' between agents '{}' and '{}': {}",
-                        display_path,
-                        first_agent,
-                        plan.agent_name,
-                        reasons.join(" and ")
-                    ))
-                    .into());
-                }
-            } else {
-                by_path.insert(
-                    path,
-                    (
-                        plan.agent_name.as_str(),
-                        plan.merge_strategy,
-                        normalized_enabled,
-                    ),
-                );
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Generate MCP configs for per-agent resolved plans without ownership journaling.
-    pub fn generate_all_for_plans(
+    /// Generate MCP configs for all enabled agents
+    pub fn generate_all(
+        &self,
         project_root: &Path,
-        plans: &[AgentMcpPlan],
+        enabled_agents: &[McpAgent],
         dry_run: bool,
     ) -> Result<McpSyncResult> {
-        let configured_agents: Vec<McpAgent> = plans.iter().map(|plan| plan.agent).collect();
-        Self::generate_all_for_plans_internal(
+        self.generate_all_internal(
             project_root,
-            plans,
+            enabled_agents,
             dry_run,
             None,
-            &configured_agents,
+            enabled_agents,
             false,
         )
     }
 
-    /// Apply per-agent resolved MCP configs while journaling exact pre-write snapshots.
-    pub(crate) fn generate_all_for_plans_with_ownership(
+    /// Apply per-agent generated MCP configs while validating shared output paths
+    /// before staging or writing any file, and journaling exact pre-write snapshots.
+    pub(crate) fn generate_all_per_agent_with_ownership(
         project_root: &Path,
-        plans: &[AgentMcpPlan],
+        resolved_agents: &[ResolvedAgentMcpConfig],
         configured_agents: &[McpAgent],
         dry_run: bool,
         data_root: Option<&Path>,
         allow_rebase: bool,
     ) -> Result<McpSyncResult> {
-        // Validate shared paths before opening or writing anything.
-        Self::validate_shared_paths(project_root, plans)?;
-
         let store = if let Some(data_root) = data_root {
             #[cfg(test)]
             {
@@ -3244,9 +3245,9 @@ impl McpGenerator {
         } else {
             McpOwnershipStore::open(project_root)?
         };
-        Self::generate_all_for_plans_internal(
+        Self::generate_all_per_agent_internal(
             project_root,
-            plans,
+            resolved_agents,
             dry_run,
             Some(&store),
             configured_agents,
@@ -3254,21 +3255,52 @@ impl McpGenerator {
         )
     }
 
-    fn generate_all_for_plans_internal(
+    fn generate_all_per_agent_internal(
         project_root: &Path,
-        plans: &[AgentMcpPlan],
+        resolved_agents: &[ResolvedAgentMcpConfig],
         dry_run: bool,
         ownership_store: Option<&McpOwnershipStore>,
         configured_agents: &[McpAgent],
         allow_rebase: bool,
     ) -> Result<McpSyncResult> {
-        Self::validate_shared_paths(project_root, plans)?;
+        // Build per-agent generators (which unescape secret escapes) and validate shared paths
+        // BEFORE staging or writing any files.
+        let prepared: Vec<(&ResolvedAgentMcpConfig, McpGenerator)> = resolved_agents
+            .iter()
+            .map(|entry| {
+                let generator = McpGenerator::new(entry.servers.clone(), entry.merge_strategy);
+                (entry, generator)
+            })
+            .collect();
+
+        let mut seen_paths: BTreeMap<PathBuf, usize> = BTreeMap::new();
+        for (idx, (entry, generator)) in prepared.iter().enumerate() {
+            let Some(path) = entry.agent.resolved_config_path(project_root) else {
+                continue;
+            };
+            if let Some(&first_idx) = seen_paths.get(&path) {
+                let (first_entry, first_generator) = &prepared[first_idx];
+                if first_entry.merge_strategy != entry.merge_strategy
+                    || first_generator.get_enabled_servers() != generator.get_enabled_servers()
+                {
+                    let display_path = path.strip_prefix(project_root).unwrap_or(&path).display();
+                    return fatal_mcp(Err(anyhow::anyhow!(
+                        "Conflicting MCP configuration for shared path '{}' between agents '{}' and '{}'",
+                        display_path,
+                        first_entry.config_agent_name,
+                        entry.config_agent_name,
+                    )));
+                }
+            } else {
+                seen_paths.insert(path, idx);
+            }
+        }
 
         let mut total_result = McpSyncResult::default();
         let mut handled_paths: BTreeSet<PathBuf> = BTreeSet::new();
 
-        for plan in plans {
-            let agent = plan.agent;
+        for (entry, generator) in &prepared {
+            let agent = entry.agent;
             let span = tracing::info_span!(
                 "agentsync",
                 operation = "mcp",
@@ -3297,9 +3329,7 @@ impl McpGenerator {
                 .chain(std::iter::once(agent.id().to_string()))
                 .collect();
 
-            let generator = McpGenerator::new(plan.servers.clone(), plan.merge_strategy);
             let enabled_servers = generator.get_enabled_servers();
-
             match generator.generate_for_agent_with_servers(
                 agent,
                 project_root,
@@ -3342,23 +3372,6 @@ impl McpGenerator {
         Ok(total_result)
     }
 
-    /// Generate MCP configs for all enabled agents
-    pub fn generate_all(
-        &self,
-        project_root: &Path,
-        enabled_agents: &[McpAgent],
-        dry_run: bool,
-    ) -> Result<McpSyncResult> {
-        self.generate_all_internal(
-            project_root,
-            enabled_agents,
-            dry_run,
-            None,
-            enabled_agents,
-            false,
-        )
-    }
-
     fn generate_all_internal(
         &self,
         project_root: &Path,
@@ -3371,6 +3384,7 @@ impl McpGenerator {
         let mut total_result = McpSyncResult::default();
         let enabled_servers = self.get_enabled_servers();
         let mut handled_paths: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut preview_errors = Vec::new();
 
         for agent in enabled_agents {
             let span = tracing::info_span!(
@@ -3433,13 +3447,19 @@ impl McpGenerator {
                     );
                     span.record("outcome", "error");
                     if ownership_store.is_some() && e.downcast_ref::<FatalMcpError>().is_some() {
-                        return Err(e);
+                        if !dry_run {
+                            return Err(e);
+                        }
+                        preview_errors.push(e.to_string());
                     }
                     total_result.errors += 1;
                 }
             }
         }
 
+        if !preview_errors.is_empty() {
+            return Err(FatalMcpError(anyhow::anyhow!("{}", preview_errors.join("\n"))).into());
+        }
         Ok(total_result)
     }
 
@@ -4481,6 +4501,118 @@ command = "remove-cmd"
     }
 
     #[test]
+    fn interrupted_initial_creation_retries_when_pending_intent_exists() {
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = temp_dir.path().join("project");
+        fs::create_dir_all(&project_root).unwrap();
+        let config_path = project_root.join(".mcp.json");
+        let generator = McpGenerator::new(
+            BTreeMap::from([("filesystem".to_string(), create_test_server())]),
+            McpMergeStrategy::Overwrite,
+        );
+        let enabled_servers = generator.get_enabled_servers();
+        let owners = BTreeSet::from(["claude".to_string()]);
+        let store =
+            McpOwnershipStore::open_at(&project_root, &temp_dir.path().join("local-data")).unwrap();
+
+        let error = generator
+            .generate_for_agent_with_servers_and_hook(
+                McpAgent::ClaudeCode,
+                &project_root,
+                &enabled_servers,
+                McpGenerationOptions {
+                    dry_run: false,
+                    ownership: Some((&store, &owners)),
+                    allow_rebase: false,
+                    config_path_override: None,
+                    diagnosis: None,
+                    after_staging: Box::new(|| anyhow::bail!("injected publication failure")),
+                },
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("injected publication failure"));
+        assert!(!config_path.exists());
+
+        let manifest = store.read_existing().unwrap().unwrap();
+        let config_id = store.config_path_id(&project_root, &config_path);
+        assert!(
+            manifest
+                .pending_managed_server_names
+                .contains_key(&config_id)
+        );
+
+        let retry = generator
+            .generate_for_agent_with_servers(
+                McpAgent::ClaudeCode,
+                &project_root,
+                &enabled_servers,
+                false,
+                Some((&store, &owners)),
+                false,
+            )
+            .unwrap_or_else(|error| panic!("retry should publish the pending creation: {error:#}"));
+
+        assert_eq!(retry.created, 1);
+        assert!(config_path.exists());
+        let manifest = store.read_existing().unwrap().unwrap();
+        assert!(
+            !manifest
+                .pending_managed_server_names
+                .contains_key(&config_id)
+        );
+    }
+
+    #[test]
+    fn missing_creation_without_pending_intent_stays_blocked() {
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = temp_dir.path().join("project");
+        fs::create_dir_all(&project_root).unwrap();
+        let config_path = project_root.join(".mcp.json");
+        let generator = McpGenerator::new(
+            BTreeMap::from([("filesystem".to_string(), create_test_server())]),
+            McpMergeStrategy::Overwrite,
+        );
+        let enabled_servers = generator.get_enabled_servers();
+        let generated = generator
+            .resolve_config_content(
+                McpAgent::ClaudeCode.formatter().as_ref(),
+                None,
+                &enabled_servers,
+                None,
+            )
+            .unwrap();
+        let owners = BTreeSet::from(["claude".to_string()]);
+        let store =
+            McpOwnershipStore::open_at(&project_root, &temp_dir.path().join("local-data")).unwrap();
+        let mut locked = store.lock().unwrap();
+        locked
+            .record_before_write(
+                &project_root,
+                &config_path,
+                owners.clone(),
+                None,
+                &generated,
+            )
+            .unwrap();
+        locked.persist().unwrap();
+        drop(locked);
+
+        let error = generator
+            .generate_for_agent_with_servers(
+                McpAgent::ClaudeCode,
+                &project_root,
+                &enabled_servers,
+                false,
+                Some((&store, &owners)),
+                false,
+            )
+            .unwrap_err();
+
+        assert!(error.to_string().contains("ownership journal"));
+        assert!(!config_path.exists());
+    }
+
+    #[test]
     fn failed_junie_publication_keeps_previous_managed_names_for_retry() {
         let temp_dir = TempDir::new().unwrap();
         let project_root = temp_dir.path().join("project");
@@ -4522,6 +4654,8 @@ command = "remove-cmd"
                     dry_run: false,
                     ownership: Some((&store, &owners)),
                     allow_rebase: false,
+                    config_path_override: None,
+                    diagnosis: None,
                     after_staging: Box::new(|| anyhow::bail!("injected staging failure")),
                 },
             )

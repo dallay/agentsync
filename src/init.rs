@@ -1142,6 +1142,13 @@ fn scan_native_mcp_agents(project_root: &Path, discovered: &mut Vec<DiscoveredFi
         "Gemini subagents (.gemini/agents/)",
         discovered,
     )?;
+    discover_file(
+        project_root,
+        ".gemini/settings.json",
+        AgentFileType::McpConfig,
+        ".gemini/settings.json (Gemini CLI settings and MCP configuration)",
+        discovered,
+    );
 
     // Qwen Code
     discover_file(
@@ -1277,6 +1284,27 @@ fn scan_native_mcp_agents(project_root: &Path, discovered: &mut Vec<DiscoveredFi
         ".codex/config.toml",
         AgentFileType::CodexConfig,
         ".codex/config.toml (Codex configuration)",
+        discovered,
+    );
+    discover_file(
+        project_root,
+        ".kimi-code/mcp.json",
+        AgentFileType::McpConfig,
+        ".kimi-code/mcp.json (Kimi Code CLI MCP configuration)",
+        discovered,
+    );
+    discover_file(
+        project_root,
+        ".zcode/config.json",
+        AgentFileType::McpConfig,
+        ".zcode/config.json (Z-Code MCP configuration)",
+        discovered,
+    );
+    discover_file(
+        project_root,
+        ".junie/mcp/mcp.json",
+        AgentFileType::McpConfig,
+        ".junie/mcp/mcp.json (Junie MCP configuration)",
         discovered,
     );
 
@@ -1763,7 +1791,36 @@ trait InitWizardRenderer {
         discovered_files: &[DiscoveredFile],
     ) -> Result<Vec<usize>>;
     fn select_skills_mode(&mut self, choice: &SkillsWizardChoice) -> Result<usize>;
+    fn confirm_mcp_import(&mut self, _server_count: usize) -> Result<bool> {
+        Ok(true)
+    }
     fn confirm_backup_originals(&mut self) -> Result<bool>;
+}
+
+/// Map a discovered native MCP file to its corresponding project-level `McpAgent`,
+/// if supported by `agentsync import`.
+fn mcp_agent_for_discovered_file(file: &DiscoveredFile) -> Option<crate::mcp::McpAgent> {
+    use crate::mcp::McpAgent;
+    let normalized = file.path.to_string_lossy().replace('\\', "/");
+    match normalized.as_str() {
+        ".mcp.json" => Some(McpAgent::ClaudeCode),
+        ".vscode/mcp.json" => Some(McpAgent::GithubCopilot),
+        ".cursor/mcp.json" => Some(McpAgent::Cursor),
+        ".codex/config.toml" => Some(McpAgent::CodexCli),
+        ".gemini/settings.json" => Some(McpAgent::GeminiCli),
+        ".qwen/settings.json" => Some(McpAgent::QwenCode),
+        ".kiro/settings/mcp.json" => Some(McpAgent::Kiro),
+        ".kimi-code/mcp.json" => Some(McpAgent::Kimi),
+        ".kilo/kilo.json" | ".kilo/kilo.jsonc" | "kilo.json" | "kilo.jsonc" => {
+            Some(McpAgent::KiloCode)
+        }
+        ".agents/mcp_config.json" => Some(McpAgent::AntigravityCli),
+        "opencode.json" => Some(McpAgent::OpenCode),
+        ".pi/mcp.json" => Some(McpAgent::Pi),
+        ".zcode/config.json" => Some(McpAgent::ZCode),
+        ".junie/mcp/mcp.json" => Some(McpAgent::Junie),
+        _ => None,
+    }
 }
 
 fn select_wizard_files<R: InitWizardRenderer>(
@@ -2830,7 +2887,7 @@ fn migrate_file(
             }
         }
 
-        // MCP / tooling configs — just note them
+        // MCP / tooling configs — import supported native MCP configs, note unsupported ones
         AgentFileType::McpConfig
         | AgentFileType::ZedSettings
         | AgentFileType::CursorMcpConfig
@@ -2845,6 +2902,36 @@ fn migrate_file(
         | AgentFileType::FactoryMcpConfig
         | AgentFileType::OpenCodeConfig
         | AgentFileType::PiMcpConfig => {
+            if let Some(agent) = mcp_agent_for_discovered_file(file) {
+                match crate::import::parse_agent_mcp(project_root, agent) {
+                    Ok(parsed) if !parsed.servers.is_empty() => {
+                        println!(
+                            "  {} Queued {} MCP server(s) from {} for import into .agents/agentsync.toml",
+                            "✔".green(),
+                            parsed.servers.len(),
+                            file.path.display()
+                        );
+                        return Ok((1, 0));
+                    }
+                    Ok(_) => {
+                        println!(
+                            "  {} Note: {} contains no MCP servers to import",
+                            "ℹ".blue(),
+                            file.path.display()
+                        );
+                        return Ok((0, 1));
+                    }
+                    Err(err) => {
+                        println!(
+                            "  {} Warning: could not parse MCP servers from {}: {}",
+                            "⚠".yellow(),
+                            file.path.display(),
+                            err
+                        );
+                        return Ok((0, 1));
+                    }
+                }
+            }
             println!(
                 "  {} Note: {} detected. You can configure MCP servers in agentsync.toml",
                 "ℹ".blue(),
@@ -3238,6 +3325,15 @@ pub fn init_wizard(project_root: &Path, force: bool, template_path: Option<&Path
                 .interact()?)
         }
 
+        fn confirm_mcp_import(&mut self, server_count: usize) -> Result<bool> {
+            Ok(Confirm::with_theme(&ColorfulTheme::default())
+                .with_prompt(format!(
+                    "Import {server_count} discovered MCP server(s) into .agents/agentsync.toml?"
+                ))
+                .default(true)
+                .interact()?)
+        }
+
         fn confirm_backup_originals(&mut self) -> Result<bool> {
             Ok(Confirm::with_theme(&ColorfulTheme::default())
                 .with_prompt(
@@ -3328,9 +3424,21 @@ fn init_wizard_with_renderer(
     let skills_choices = build_skills_wizard_choices(project_root, &skills_dir, &files_to_migrate);
     let skills_modes = select_wizard_skills_modes(renderer, &skills_choices, can_write_config)?;
 
-    let rendered_config = build_default_config_with_skills_modes(&resolved_content, &skills_modes);
+    let mut rendered_config =
+        build_default_config_with_skills_modes(&resolved_content, &skills_modes);
     let layout_facts = build_wizard_layout_facts(&rendered_config)?;
     let layout_block = render_agent_config_layout_section(&layout_facts);
+
+    // Collect supported native MCP agents selected for migration
+    let mut selected_mcp_agents = Vec::new();
+    let mut seen_mcp_ids = std::collections::BTreeSet::new();
+    for file in &files_to_migrate {
+        if let Some(agent) = mcp_agent_for_discovered_file(file)
+            && seen_mcp_ids.insert(agent.id())
+        {
+            selected_mcp_agents.push(agent);
+        }
+    }
 
     // Migrate selected files
     println!("\n{}", "🔄 Migrating files...".cyan());
@@ -3346,6 +3454,49 @@ fn init_wizard_with_renderer(
         let (m, s) = migrate_file(file, project_root, &agents_dir, &skills_dir, &commands_dir)?;
         files_actually_migrated += m;
         files_skipped += s;
+    }
+
+    // Preview and merge selected native MCP servers into rendered_config before writing
+    if !selected_mcp_agents.is_empty() && can_write_config {
+        let base_config: Config = toml::from_str(&rendered_config).unwrap_or_default();
+        match crate::import::plan_mcp_import_for_agents(
+            project_root,
+            &selected_mcp_agents,
+            &config_path,
+            &base_config,
+            crate::import::ConflictPolicy::Keep,
+            true,
+            true,
+        ) {
+            Ok(plan) if plan.total_discovered() > 0 => {
+                println!("\n{}", "🔌 Native MCP servers discovered:".cyan());
+                for line in crate::import::format_plan_preview_lines(&plan) {
+                    println!("{line}");
+                }
+                if !plan.resolved_servers.is_empty()
+                    && renderer.confirm_mcp_import(plan.resolved_servers.len())?
+                {
+                    let (merged_toml, merge_summary) = crate::import::merge_mcp_servers_into_toml(
+                        &rendered_config,
+                        &plan.resolved_servers,
+                        crate::import::ConflictPolicy::Keep,
+                    )?;
+                    rendered_config = merged_toml;
+                    println!(
+                        "  {} Merged {} MCP server(s) into generated .agents/agentsync.toml",
+                        "✔".green(),
+                        merge_summary.added.len() + merge_summary.overwritten.len()
+                    );
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                println!(
+                    "  {} Warning: skipping native MCP import ({err})",
+                    "⚠".yellow()
+                );
+            }
+        }
     }
 
     // Create AGENTS.md with migrated content
@@ -7541,5 +7692,79 @@ type = "symlink"
         assert_eq!(written, custom_content);
         // Should NOT contain default agents like copilot
         assert!(!written.contains("[agents.copilot]"));
+    }
+
+    #[test]
+    fn test_wizard_imports_native_mcp_configs_with_redaction() {
+        let temp_dir = TempDir::new().unwrap();
+        let mcp_json = r#"{
+  "mcpServers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem"],
+      "env": {
+        "API_TOKEN": "WIZARD_SECRET_CANARY_9911"
+      }
+    }
+  }
+}"#;
+        fs::write(temp_dir.path().join(".mcp.json"), mcp_json).unwrap();
+        fs::create_dir_all(temp_dir.path().join(".codex")).unwrap();
+        let header_canary = ["wizard", "header", "canary", "8822"].join("_");
+        let codex_toml = format!(
+            "\n[mcp_servers.remote_api]\nurl = \"https://mcp.example.com/sse\"\n[mcp_servers.remote_api.http_headers]\nAuthorization = \"{} {header_canary}\"\n",
+            "Bearer"
+        );
+        fs::write(temp_dir.path().join(".codex/config.toml"), codex_toml).unwrap();
+
+        let discovered = scan_agent_files(temp_dir.path()).unwrap();
+        let selected_indices: Vec<usize> = (0..discovered.len()).collect();
+        let mut renderer = ScriptedWizardRenderer {
+            migrate: true,
+            selected_files: selected_indices,
+            skills_modes: vec![],
+            backup: true,
+        };
+
+        init_wizard_with_renderer(temp_dir.path(), false, None, &mut renderer).unwrap();
+
+        let config_path = temp_dir.path().join(".agents/agentsync.toml");
+        let written = fs::read_to_string(&config_path).unwrap();
+        assert!(!written.contains("WIZARD_SECRET_CANARY_9911"));
+        assert!(!written.contains(&header_canary));
+        assert!(written.contains("[mcp_servers.filesystem]"));
+        assert!(written.contains("[mcp_servers.remote_api]"));
+
+        // Ensure written config loads cleanly via Config::load
+        let loaded = Config::load(&config_path).unwrap();
+        assert_eq!(
+            loaded.mcp_servers["filesystem"].command.as_deref(),
+            Some("npx")
+        );
+        assert_eq!(
+            loaded.mcp_servers["filesystem"]
+                .env
+                .get("API_TOKEN")
+                .map(String::as_str),
+            Some("${API_TOKEN}")
+        );
+        assert_eq!(
+            loaded.mcp_servers["remote_api"].url.as_deref(),
+            Some("https://mcp.example.com/sse")
+        );
+        assert_eq!(
+            loaded.mcp_servers["remote_api"]
+                .headers
+                .get("Authorization")
+                .map(String::as_str),
+            Some("Bearer ${AUTHORIZATION}")
+        );
+
+        // Source native MCP files must remain untouched even when backup is enabled
+        assert_eq!(
+            fs::read_to_string(temp_dir.path().join(".mcp.json")).unwrap(),
+            mcp_json
+        );
+        assert!(temp_dir.path().join(".codex/config.toml").exists());
     }
 }

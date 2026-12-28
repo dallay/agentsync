@@ -610,6 +610,39 @@ agentsync doctor [OPTIONS]
 - **Detecta skills de Claude sin administrar**: advierte si `.claude/skills/` contiene elementos que no administra ningún destino configurado en `agentsync.toml`.
 - **Detecta incompatibilidades reconocidas en el modo de skills**: advierte si un destino de skills usa `symlink-contents`, pero el destino ya es el symlink de directorio esperado, de modo que `apply` provocaría cambios innecesarios.
 
+#### Comprobar la propiedad de archivos MCP sin conexión
+
+```bash
+agentsync doctor --mcp
+agentsync doctor --mcp --json
+agentsync doctor --mcp --agents codex,cursor --fix
+```
+
+Comprueba una vez cada destino MCP habilitado, incluidos los archivos compartidos. Usa `--agents`
+para limitar el alcance. Este modo lee las copias locales de los plugins sin ejecutar servidores.
+Solo escribe con `--fix` y deja intactos los archivos sin registro de propiedad.
+
+- `apply --dry-run` detecta conflictos de propiedad cuando se ejecuta la fase MCP. Si las listas de
+  servidores MCP del proyecto y de los plugins están vacías, se omite la fase; una vista previa
+  exitosa no demuestra que los destinos MCP administrados estén libres de conflictos. Si añades
+  `--rebase-mcp-journal`, muestra qué ocurriría si aceptaras los cambios.
+- `apply` puede normalizar el TOML de Codex o JSON estricto cuando todos los valores coinciden y
+  el archivo generado reproduce la huella de la última aplicación. Los comentarios, las claves
+  duplicadas y las comparaciones dudosas requieren revisión.
+- `doctor --mcp --fix` también restaura archivos ausentes si coinciden las huellas. Vuelve a
+  comprobar cada archivo bajo bloqueo. Puede reparar un archivo y terminar con error por otro.
+- Si no se puede resolver el destino de un agente global habilitado, su check informa
+  `status: "unverified"` y `path: null`; el comando termina con error.
+- Si cambiaron valores, guarda una copia y revisa el archivo local y la configuración del proyecto.
+  Usa `apply --agents codex --rebase-mcp-journal` solo si aceptas la combinación y el riesgo de
+  perder las ediciones posteriores con `revert`. Evita esa opción en hooks automáticos.
+
+El esquema JSON 1 devuelve `ok` y `checks`. Cada comprobación incluye `agent`, `path`, `status`
+y `advice`, sin valores de los servidores. `path` es `null` solo cuando no se puede resolver el destino global de un agente habilitado.
+`differing_fields` enumera los campos reconocidos que difieren del resultado generado. Los estados `missing`, `missing_changed`, `journal_error`, `modified`
+y `unverified` producen un código de salida distinto de cero. Los demás estados son `in_sync`,
+`untracked`, `format_only` y `repaired`.
+
 ### `--version`
 
 Muestra la versión actual de la CLI de AgentSync.
@@ -679,6 +712,56 @@ Ejemplos:
 - `agentsync inspect --agent codex --json --strict`
 
 El contrato JSON está documentado en la <BaseLink href="/reference/inspect-output/">referencia de salida de inspect</BaseLink>.
+
+### `adapter`
+
+Previsualiza o genera explícitamente archivos nativos de agentes personalizados desde la sección
+versionada `agent_definitions`. El comando lee la configuración efectiva del proyecto y los archivos
+de instrucciones. No ejecuta `apply`, no se conecta a proveedores ni inicia servidores MCP.
+
+```bash
+agentsync adapter preview --provider <id> [--json] [--project-root <path>]
+agentsync adapter generate --provider <id> [--accept-review] [--json] [--project-root <path>]
+```
+
+Hay generadores para `opencode` y `codex`. El preview también informa la matriz fechada de Claude,
+pero no genera archivos de Claude. Los proveedores sin un esquema versionado devuelven campos
+`unknown` y no pueden generar archivos.
+
+| Esquema del proveedor (verificado) | Traducciones y restricciones |
+| --- | --- |
+| OpenCode agent frontmatter V2 (`2026-12-28`) | Traduce nombre, descripción, rol, `max_steps` positivo y `hidden`. Las instrucciones, disponibilidad del modelo, variante de razonamiento y reglas de permisos requieren revisión. `reasoning_effort` es incompatible si no hay un ID de modelo o si el modelo ya contiene `#`. |
+| Codex custom-agent TOML (`2026-12-28`) | Traduce nombre, descripción y `developer_instructions`; cada archivo representa un subagente. Solo es compatible `permission_policy = "inherit"`. Los ID de modelo con proveedor, `max_steps` y `hidden` son incompatibles; el catálogo de modelos y el esfuerzo de razonamiento requieren revisión. |
+| Claude Code subagent frontmatter (`2026-12-28`) | Matriz solo para vista previa. Traduce nombre, descripción y cuerpo Markdown dentro de sus límites; el rol predeterminado es subagente. Permisos, modelo, esfuerzo de razonamiento y límites de turnos requieren revisión; `hidden` no es compatible. Son incompatibles los nombres que empiezan con `-`, contienen `:` o superan 256 caracteres. |
+
+`preview` es de solo lectura. Su esquema JSON `1` incluye cada destino, el contenido candidato
+completo, el estado del destino y el informe de compatibilidad por campo. El contenido candidato
+incluye las instrucciones Markdown configuradas; no guardes la salida en logs que no estén aprobados
+para contener ese contenido.
+
+`generate` solo escribe en `.opencode/agents/<id>.md` o `.codex/agents/<id>.toml`. Rechaza campos
+desconocidos o incompatibles, rutas con symlinks y archivos existentes sin un marcador de propiedad
+de AgentSync. Actualiza los archivos marcados de forma atómica y conserva los archivos ajenos. Rechaza
+IDs no portables, nombres reservados de dispositivos Windows e IDs que colisionan en sistemas de
+archivos que no distinguen mayúsculas. Una definición bloqueante o un conflicto de ruta impide escribir
+todos los archivos. El resultado JSON
+enumera `generated`, `unchanged` y los `reports` por campo, sin repetir el contenido de instrucciones.
+
+Si el preview indica `requires-human-review`, revisa el contenido candidato y vuelve a ejecutar
+`generate` con `--accept-review`. Esta opción confirma que revisaste las traducciones; no permite
+generar campos incompatibles, desconocidos o con conflictos. Las reglas de permisos de OpenCode usan
+una regla inicial que deniega todo y luego reglas explícitas de permiso: `read-only` solo permite
+`read`, `glob` y `grep`; `workspace-write` también permite `edit`. Ambas deniegan explícitamente
+`external_directory` y no permiten ejecutar shell. `inherit` deja sin definir las reglas nativas de
+permisos y requiere revisión.
+Codex solo admite `inherit`; los archivos TOML de agentes personalizados no pueden reemplazar los
+permisos ni el sandbox del agente padre.
+
+```bash
+agentsync adapter preview --provider opencode --json
+agentsync adapter generate --provider opencode --accept-review
+agentsync adapter generate --provider codex --accept-review --json
+```
 
 ### `status`
 

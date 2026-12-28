@@ -28,18 +28,20 @@ jobs:
     name: Release Please
     runs-on: ubuntu-latest
     outputs:
-      new_release_created: ${{ steps.release.outputs.release_created }}
-      release_version: ${{ steps.release.outputs.version }}
-      release_git_tag: ${{ steps.release.outputs.tag_name }}
+      new_release_created: ${{ steps.release.outputs.release_created || 'false' }}
+      release_version: ${{ steps.release.outputs.version || steps.dry-run.outputs.version }}
+      release_git_tag: ${{ steps.release.outputs.tag_name || steps.dry-run.outputs.tag_name }}
     steps:
       - name: Generate GitHub App Token
         id: app-token
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
         with:
           client-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
 
       - name: Checkout repository
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
@@ -48,6 +50,7 @@ jobs:
 
       - name: Release Please
         id: release
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
         uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
         with:
           token: ${{ steps.app-token.outputs.token }}
@@ -55,13 +58,22 @@ jobs:
           target-branch: main
           fork: false
 
+      - name: Set dry-run outputs
+        id: dry-run
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        env:
+          DRY_RUN_TAG: ${{ github.sha }}
+        run: |
+          echo "version=dry-run" >> "$GITHUB_OUTPUT"
+          echo "tag_name=${DRY_RUN_TAG}" >> "$GITHUB_OUTPUT"
+
   # ==========================================================================
   # Build Release Binaries - Cross-platform
   # ==========================================================================
   build-binaries:
     name: Build (${{ matrix.target }})
     needs: release-please
-    if: needs.release-please.outputs.new_release_created == 'true'
+    if: needs.release-please.outputs.new_release_created == 'true' || (github.event_name == 'workflow_dispatch' && inputs.dry_run)
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -219,6 +231,7 @@ jobs:
   upload-assets:
     name: Upload Release Assets
     needs: [release-please, build-binaries]
+    if: needs.release-please.outputs.new_release_created == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.dry_run)
     runs-on: ubuntu-latest
     steps:
       - name: Generate GitHub App Token
@@ -251,7 +264,7 @@ jobs:
   publish-npm-binaries:
     name: Publish NPM (${{ matrix.config.name }})
     needs: [release-please, build-binaries]
-    if: needs.release-please.outputs.new_release_created == 'true'
+    if: needs.release-please.outputs.new_release_created == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.dry_run)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -458,7 +471,7 @@ jobs:
   publish-npm-base:
     name: Publish NPM Base Package
     needs: [release-please, publish-npm-binaries]
-    if: needs.publish-npm-binaries.result == 'success'
+    if: needs.publish-npm-binaries.result == 'success' && !(github.event_name == 'workflow_dispatch' && inputs.dry_run)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -541,6 +554,7 @@ jobs:
   publish-crates:
     name: Publish to crates.io
     needs: [release-please, build-binaries]
+    if: needs.release-please.outputs.new_release_created == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.dry_run)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -565,6 +579,7 @@ jobs:
   publish-docker:
     name: Publish Docker Image
     needs: [release-please, build-binaries]
+    if: needs.release-please.outputs.new_release_created == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.dry_run)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -626,48 +641,71 @@ jobs:
     name: Release Summary
     needs: [release-please, build-binaries, upload-assets, publish-crates, publish-docker, publish-npm-base]
     runs-on: ubuntu-latest
-    if: always() && needs.release-please.outputs.new_release_created == 'true'
+    if: always() && (needs.release-please.outputs.new_release_created == 'true' || (github.event_name == 'workflow_dispatch' && inputs.dry_run))
     steps:
       - name: Generate Summary
+        env:
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
         run: |
-          {
-            echo "# 🎉 AgentSync Release Summary"
-            echo ""
-            echo "## Version: ${{ needs.release-please.outputs.release_version }}"
-            echo ""
-            echo "### Build Status"
-            echo ""
-            echo "| Component | Status |"
-            echo "|-----------|--------|"
-            echo "| Release Please | ✅ ${{ needs.release-please.result }} |"
-            echo "| Build Binaries | ${{ needs.build-binaries.result == 'success' && '✅' || '❌' }} ${{ needs.build-binaries.result }} |"
-            echo "| Upload Assets | ${{ needs.upload-assets.result == 'success' && '✅' || '❌' }} ${{ needs.upload-assets.result }} |"
-            echo "| Publish to crates.io | ${{ needs.publish-crates.result == 'success' && '✅' || '❌' }} ${{ needs.publish-crates.result }} |"
-            echo "| Publish to NPM | ${{ needs.publish-npm-base.result == 'success' && '✅' || '❌' }} ${{ needs.publish-npm-base.result }} |"
-            echo "| Docker Image | ${{ needs.publish-docker.result == 'success' && '✅' || '❌' }} ${{ needs.publish-docker.result }} |"
-            echo ""
-            echo "### Installation"
-            echo ""
-            echo '```bash'
-            echo "# NPM / npx (easiest!)"
-            echo "npx agentsync@${{ needs.release-please.outputs.release_version }} --help"
-            echo ""
-            echo "# Or install globally"
-            echo "npm install -g agentsync@${{ needs.release-please.outputs.release_version }}"
-            echo ""
-            echo "# Cargo"
-            echo "cargo install agentsync"
-            echo ""
-            echo "# macOS (Apple Silicon)"
-            echo "curl -LO https://github.com/dallay/agentsync/releases/download/${{ needs.release-please.outputs.release_git_tag }}/agentsync-${{ needs.release-please.outputs.release_version }}-aarch64-apple-darwin.tar.gz"
-            echo ""
-            echo "# Linux (x86_64)"
-            echo "curl -LO https://github.com/dallay/agentsync/releases/download/${{ needs.release-please.outputs.release_git_tag }}/agentsync-${{ needs.release-please.outputs.release_version }}-x86_64-unknown-linux-gnu.tar.gz"
-            echo ""
-            echo "# Docker Hub"
-            echo "docker pull yacosta738/agentsync:${{ needs.release-please.outputs.release_version }}"
-            echo ""
-            echo "# GitHub Container Registry"
-            echo "docker pull ghcr.io/${{ github.repository }}:${{ needs.release-please.outputs.release_version }}"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$DRY_RUN" = "true" ]; then
+            {
+              echo "# 🧪 AgentSync Release Dry Run Summary"
+              echo ""
+              echo "Dry run enabled — release creation and external publishing were skipped."
+              echo ""
+              echo "## Ref: ${{ needs.release-please.outputs.release_git_tag }}"
+              echo ""
+              echo "### Build Status"
+              echo ""
+              echo "| Component | Status |"
+              echo "|-----------|--------|"
+              echo "| Release Please | ⏭️ skipped (dry run) |"
+              echo "| Build Binaries | ${{ needs.build-binaries.result == 'success' && '✅' || '❌' }} ${{ needs.build-binaries.result }} |"
+              echo "| Upload Assets | ${{ needs.upload-assets.result == 'skipped' && '⏭️' || '❌' }} ${{ needs.upload-assets.result }} |"
+              echo "| Publish to crates.io | ${{ needs.publish-crates.result == 'skipped' && '⏭️' || '❌' }} ${{ needs.publish-crates.result }} |"
+              echo "| Publish to NPM | ${{ needs.publish-npm-base.result == 'skipped' && '⏭️' || '❌' }} ${{ needs.publish-npm-base.result }} |"
+              echo "| Docker Image | ${{ needs.publish-docker.result == 'skipped' && '⏭️' || '❌' }} ${{ needs.publish-docker.result }} |"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "# 🎉 AgentSync Release Summary"
+              echo ""
+              echo "## Version: ${{ needs.release-please.outputs.release_version }}"
+              echo ""
+              echo "### Build Status"
+              echo ""
+              echo "| Component | Status |"
+              echo "|-----------|--------|"
+              echo "| Release Please | ✅ ${{ needs.release-please.result }} |"
+              echo "| Build Binaries | ${{ needs.build-binaries.result == 'success' && '✅' || '❌' }} ${{ needs.build-binaries.result }} |"
+              echo "| Upload Assets | ${{ needs.upload-assets.result == 'success' && '✅' || '❌' }} ${{ needs.upload-assets.result }} |"
+              echo "| Publish to crates.io | ${{ needs.publish-crates.result == 'success' && '✅' || '❌' }} ${{ needs.publish-crates.result }} |"
+              echo "| Publish to NPM | ${{ needs.publish-npm-base.result == 'success' && '✅' || '❌' }} ${{ needs.publish-npm-base.result }} |"
+              echo "| Docker Image | ${{ needs.publish-docker.result == 'success' && '✅' || '❌' }} ${{ needs.publish-docker.result }} |"
+              echo ""
+              echo "### Installation"
+              echo ""
+              echo '```bash'
+              echo "# NPM / npx (easiest!)"
+              echo "npx agentsync@${{ needs.release-please.outputs.release_version }} --help"
+              echo ""
+              echo "# Or install globally"
+              echo "npm install -g agentsync@${{ needs.release-please.outputs.release_version }}"
+              echo ""
+              echo "# Cargo"
+              echo "cargo install agentsync"
+              echo ""
+              echo "# macOS (Apple Silicon)"
+              echo "curl -LO https://github.com/dallay/agentsync/releases/download/${{ needs.release-please.outputs.release_git_tag }}/agentsync-${{ needs.release-please.outputs.release_version }}-aarch64-apple-darwin.tar.gz"
+              echo ""
+              echo "# Linux (x86_64)"
+              echo "curl -LO https://github.com/dallay/agentsync/releases/download/${{ needs.release-please.outputs.release_git_tag }}/agentsync-${{ needs.release-please.outputs.release_version }}-x86_64-unknown-linux-gnu.tar.gz"
+              echo ""
+              echo "# Docker Hub"
+              echo "docker pull yacosta738/agentsync:${{ needs.release-please.outputs.release_version }}"
+              echo ""
+              echo "# GitHub Container Registry"
+              echo "docker pull ghcr.io/${{ github.repository }}:${{ needs.release-please.outputs.release_version }}"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi

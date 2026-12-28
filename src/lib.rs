@@ -4,6 +4,7 @@
 //! Unlike tools that copy files, AgentSync creates symlinks to maintain a single
 //! source of truth for your AI agent instructions.
 
+pub mod adapter_generation;
 pub mod adapters;
 pub(crate) mod agent_ids;
 pub mod audit;
@@ -32,7 +33,7 @@ pub mod status;
 pub mod update_check;
 
 pub use config::Config;
-pub use linker::{Linker, SyncOptions, SyncResult};
+pub use linker::{Linker, McpSyncOptions, SyncOptions, SyncResult};
 pub use mcp::{McpAgent, McpAgentDocumentation, McpGenerator, McpSyncResult};
 
 /// Convert an AgentSync command filename to the Z-Code command filename.
