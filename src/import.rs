@@ -1236,6 +1236,7 @@ pub fn write_mcp_import_to_config(
     }
 
     let existing_content = if config_path.exists() {
+        // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- config_path is the discovered project config
         fs::read_to_string(config_path)
             .with_context(|| format!("Failed to read {}", config_path.display()))?
     } else {
