@@ -662,6 +662,27 @@ pub fn extract_managed_entries(content: &str, start_marker: &str, end_marker: &s
     entries
 }
 
+pub fn run_mcp_doctor(root: PathBuf, agents: &[String], fix: bool, json: bool) -> Result<()> {
+    let path = agentsync::config::Config::find_config(&root)?;
+    let config = resolve_project_config(&path)?.config;
+    let checks = Linker::new(config, path).doctor_mcp(agents, fix)?;
+    let ok = !checks.iter().any(|check| check.blocked());
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(
+                &serde_json::json!({"schema_version":1,"ok":ok,"checks":checks})
+            )?
+        );
+    } else {
+        for check in checks {
+            println!("{}", check.message());
+        }
+    }
+    anyhow::ensure!(ok, "Unresolved MCP ownership conflicts");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
