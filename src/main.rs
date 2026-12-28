@@ -42,7 +42,9 @@ use output::{
 fn should_spawn_update_check(command: &Commands) -> bool {
     if matches!(
         command,
-        Commands::Apply { offline: true, .. } | Commands::Apply { dry_run: true, .. }
+        Commands::Apply { offline: true, .. }
+            | Commands::Apply { dry_run: true, .. }
+            | Commands::Doctor { mcp: true, .. }
     ) {
         return false;
     }
@@ -150,6 +152,18 @@ enum Commands {
     },
     /// Run diagnostic and health check
     Doctor {
+        /// Check MCP ownership offline without running servers.
+        #[arg(long)]
+        mcp: bool,
+        /// Restore only verified missing or reformatted MCP files.
+        #[arg(long, requires = "mcp")]
+        fix: bool,
+        /// Emit a versioned MCP report.
+        #[arg(long, requires = "mcp")]
+        json: bool,
+        /// Limit MCP checks to these agents.
+        #[arg(short, long, requires = "mcp", value_delimiter = ',')]
+        agents: Vec<String>,
         /// Project root (defaults to CWD)
         #[arg(short, long)]
         project_root: Option<PathBuf>,
@@ -347,9 +361,18 @@ fn run() -> Result<()> {
             run_status(args.json, project_root)?;
             Ok(())
         }),
-        Commands::Doctor { project_root } => run_in_root_span("doctor", || {
+        Commands::Doctor {
+            project_root,
+            mcp,
+            fix,
+            json,
+            agents,
+        } => run_in_root_span("doctor", || {
             let project_root =
                 current_project_root(project_root, || env::current_dir().map_err(Into::into))?;
+            if mcp {
+                return commands::doctor::run_mcp_doctor(project_root, &agents, fix, json);
+            }
             run_doctor(project_root)?;
             Ok(())
         }),
@@ -1341,7 +1364,7 @@ mod tests {
     #[test]
     fn update_check_decision_matches_command_contract() {
         // Offline, read-only, and dry-run commands must avoid the background update check.
-        let cases: [(&[&str], bool); 56] = [
+        let cases: [(&[&str], bool); 57] = [
             (&["agentsync", "apply"], true),
             (&["agentsync", "apply", "--offline"], false),
             (&["agentsync", "apply", "--dry-run"], false),
@@ -1353,6 +1376,7 @@ mod tests {
             (&["agentsync", "revert", "--dry-run"], true),
             (&["agentsync", "status"], true),
             (&["agentsync", "doctor"], true),
+            (&["agentsync", "doctor", "--mcp", "--json"], false),
             (&["agentsync", "inspect", "--agent", "claude"], false),
             (&["agentsync", "lock", "generate"], false),
             (&["agentsync", "lock", "verify"], false),
