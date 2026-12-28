@@ -564,6 +564,53 @@ fn audit_remains_available_with_unsupported_agent_definition_schema() {
 }
 
 #[test]
+fn policy_validation_ignores_unsupported_agent_definition_schema() {
+    let project = project();
+    std::fs::create_dir_all(project.path().join(".agents/policies")).unwrap();
+    std::fs::write(
+        project.path().join(".agents/policies/team.toml"),
+        "schema_version = 1\n",
+    )
+    .unwrap();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    let config = std::fs::read_to_string(&config_path)
+        .unwrap()
+        .replace("schema_version = 1", "schema_version = 99");
+    std::fs::write(config_path, config).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_agentsync"))
+        .current_dir(project.path())
+        .args(["policy", "--project-root"])
+        .arg(project.path())
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("All policies passed"));
+}
+
+#[test]
+fn native_import_preserves_existing_config_with_unsupported_adapter_schema() {
+    let project = project();
+    std::fs::write(
+        project.path().join(".mcp.json"),
+        r#"{"mcpServers":{"shared":{"command":"node","args":["server.js"]}}}"#,
+    )
+    .unwrap();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    let mut config = std::fs::read_to_string(&config_path).unwrap();
+    config.push_str("\n[mcp_servers.shared]\ncommand = \"node\"\nargs = [\"server.js\"]\n");
+    config = config.replace("schema_version = 1", "schema_version = 99");
+    std::fs::write(config_path, config).unwrap();
+
+    let result = agentsync::import::import_native_config(project.path(), "claude").unwrap();
+
+    assert!(result.diff.mcp_added.is_empty());
+    assert!(result.diff.mcp_modified.is_empty());
+    assert!(result.diff.instructions_added.is_empty());
+}
+
+#[test]
 fn clean_and_revert_recover_with_unsupported_agent_definition_schema() {
     for operation in ["clean", "revert"] {
         let project = TempDir::new().unwrap();
@@ -623,4 +670,60 @@ type = "symlink"
             "managed agent instructions\n"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn clean_preserves_unmanaged_links_excluded_by_active_profile_during_adapter_recovery() {
+    use std::os::unix::fs::symlink;
+
+    let project = TempDir::new().unwrap();
+    let agents = project.path().join(".agents");
+    let profiles = agents.join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::write(agents.join("AGENTS.md"), "managed source\n").unwrap();
+    std::fs::write(
+        agents.join("agentsync.toml"),
+        r#"
+[profiles]
+active = ["exclude-instructions"]
+
+[agents.codex]
+enabled = true
+
+[agents.codex.targets.instructions]
+source = "AGENTS.md"
+destination = "AGENTS.md"
+type = "symlink"
+
+[agent_definitions]
+schema_version = 99
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        profiles.join("exclude-instructions.toml"),
+        "schema_version = 1\n[remove_targets]\ncodex = ['instructions']\n",
+    )
+    .unwrap();
+    let destination = project.path().join("AGENTS.md");
+    symlink(".agents/AGENTS.md", &destination).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_agentsync"))
+        .current_dir(project.path())
+        .args(["clean", "--log-level", "off", "--project-root"])
+        .arg(project.path())
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        std::fs::symlink_metadata(&destination)
+            .unwrap()
+            .is_symlink()
+    );
+    assert_eq!(
+        std::fs::read_link(destination).unwrap(),
+        PathBuf::from(".agents/AGENTS.md")
+    );
 }
