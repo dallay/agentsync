@@ -21,6 +21,7 @@ use agentsync::{
 use tracing_subscriber::filter::LevelFilter;
 mod commands;
 mod output;
+use commands::adapter::{AdapterArgs, run_adapter};
 use commands::audit::{AuditArgs, AuditExitError, run_audit};
 use commands::dev_bench::{DevBenchArgs, run_dev_bench};
 use commands::doctor::run_doctor;
@@ -61,6 +62,10 @@ fn should_spawn_update_check(command: &Commands) -> bool {
     }
     // Profile management reads local config/profile files or writes only the selected-profile list.
     if matches!(command, Commands::Profile { .. }) {
+        return false;
+    }
+    // Adapter preview and generation use local definitions and must not run a background update check.
+    if matches!(command, Commands::Adapter { .. }) {
         return false;
     }
     !matches!(
@@ -224,6 +229,14 @@ enum Commands {
     Policy {
         #[command(flatten)]
         args: PolicyArgs,
+    },
+    /// Preview or generate native agent definitions from the canonical adapter model.
+    Adapter {
+        #[command(flatten)]
+        args: AdapterArgs,
+        /// Project root directory (defaults to the current directory).
+        #[arg(short, long, global = true)]
+        project_root: Option<PathBuf>,
     },
     /// Initialize a new agentsync configuration in the current or specified directory.
     Init {
@@ -413,6 +426,11 @@ fn run() -> Result<()> {
             Ok(())
         }),
         Commands::Policy { args } => run_in_root_span("policy", || run_policy(args)),
+        Commands::Adapter { args, project_root } => run_in_root_span("adapter", || {
+            let project_root =
+                current_project_root(project_root, || env::current_dir().map_err(Into::into))?;
+            run_adapter(args, project_root)
+        }),
         Commands::Init {
             path,
             force,
@@ -1382,7 +1400,7 @@ mod tests {
     #[test]
     fn update_check_decision_matches_command_contract() {
         // Offline, read-only, and dry-run commands must avoid the background update check.
-        let cases: [(&[&str], bool); 60] = [
+        let cases: [(&[&str], bool); 62] = [
             (&["agentsync", "apply"], true),
             (&["agentsync", "apply", "--offline"], false),
             (&["agentsync", "apply", "--dry-run"], false),
@@ -1400,6 +1418,14 @@ mod tests {
             (&["agentsync", "lock", "verify"], false),
             (&["agentsync", "policy", "list"], false),
             (&["agentsync", "policy", "check"], false),
+            (
+                &["agentsync", "adapter", "preview", "--provider", "opencode"],
+                false,
+            ),
+            (
+                &["agentsync", "adapter", "generate", "--provider", "codex"],
+                false,
+            ),
             (&["agentsync", "init"], true),
             (&["agentsync", "init", "--force"], true),
             (&["agentsync", "skill", "list"], false),
