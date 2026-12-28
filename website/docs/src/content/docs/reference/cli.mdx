@@ -686,12 +686,15 @@ unless you pass `--fix`. An untracked file has no baseline and is left alone.
   uncertain comparisons require review.
 - `doctor --mcp --fix` also restores missing files when that hash matches. It checks each file
   again under lock. A run can repair one file and still fail on another.
+- If an enabled global agent's destination cannot be resolved, its check reports
+  `status: "unverified"` and `path: null`; the command exits nonzero.
 - For changed values, back up and review the local file and project configuration first.
   Use `apply --agents codex --rebase-mcp-journal` only if you accept the merge and the risk
   that a later `revert` discards intervening edits. Never add that flag to unattended hooks.
 
 JSON schema 1 returns `ok` and `checks`. Each check includes `agent`, `path`, `status` and `advice`,
-without server values. `differing_fields` lists recognizable fields that differ from generated output. Unresolved `missing`, `missing_changed`, `journal_error`, `modified` or `unverified` checks
+without server values. `path` is `null` only when an enabled global destination cannot be resolved.
+`differing_fields` lists recognizable fields that differ from generated output. Unresolved `missing`, `missing_changed`, `journal_error`, `modified` or `unverified` checks
 exit nonzero. Other statuses are `in_sync`, `untracked`, `format_only` and `repaired`.
 
 ---

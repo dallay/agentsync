@@ -2978,7 +2978,18 @@ impl McpGenerator {
             let allow_rebase = allow_rebase
                 || state == State::FormatOnly
                 || (diagnosis.is_some() && state == State::Missing);
-            fatal_mcp(state.validate(agent, &config_path, allow_rebase))?;
+            let retry_pending_initial_creation = diagnosis.is_none()
+                && current_content.is_none()
+                && state == State::Missing
+                && pending_names_resolved
+                && locked
+                    .manifest()
+                    .configs
+                    .get(&config_id)
+                    .is_some_and(|record| record.pre_write_sha256.is_none());
+            if !retry_pending_initial_creation {
+                fatal_mcp(state.validate(agent, &config_path, allow_rebase))?;
+            }
             let was_existing = current_content.is_some();
             if current_content.as_deref() == Some(content.as_str()) {
                 let owners_changed = locked.add_owners_if_recorded(
@@ -4357,6 +4368,118 @@ command = "remove-cmd"
         assert!(error.to_string().contains("changed after staging"));
         assert_eq!(fs::read_to_string(&config_path).unwrap(), external_edit);
         assert!(store.read_existing().unwrap().is_some());
+    }
+
+    #[test]
+    fn interrupted_initial_creation_retries_when_pending_intent_exists() {
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = temp_dir.path().join("project");
+        fs::create_dir_all(&project_root).unwrap();
+        let config_path = project_root.join(".mcp.json");
+        let generator = McpGenerator::new(
+            BTreeMap::from([("filesystem".to_string(), create_test_server())]),
+            McpMergeStrategy::Overwrite,
+        );
+        let enabled_servers = generator.get_enabled_servers();
+        let owners = BTreeSet::from(["claude".to_string()]);
+        let store =
+            McpOwnershipStore::open_at(&project_root, &temp_dir.path().join("local-data")).unwrap();
+
+        let error = generator
+            .generate_for_agent_with_servers_and_hook(
+                McpAgent::ClaudeCode,
+                &project_root,
+                &enabled_servers,
+                McpGenerationOptions {
+                    dry_run: false,
+                    ownership: Some((&store, &owners)),
+                    allow_rebase: false,
+                    config_path_override: None,
+                    diagnosis: None,
+                    after_staging: Box::new(|| anyhow::bail!("injected publication failure")),
+                },
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("injected publication failure"));
+        assert!(!config_path.exists());
+
+        let manifest = store.read_existing().unwrap().unwrap();
+        let config_id = store.config_path_id(&project_root, &config_path);
+        assert!(
+            manifest
+                .pending_managed_server_names
+                .contains_key(&config_id)
+        );
+
+        let retry = generator
+            .generate_for_agent_with_servers(
+                McpAgent::ClaudeCode,
+                &project_root,
+                &enabled_servers,
+                false,
+                Some((&store, &owners)),
+                false,
+            )
+            .unwrap_or_else(|error| panic!("retry should publish the pending creation: {error:#}"));
+
+        assert_eq!(retry.created, 1);
+        assert!(config_path.exists());
+        let manifest = store.read_existing().unwrap().unwrap();
+        assert!(
+            !manifest
+                .pending_managed_server_names
+                .contains_key(&config_id)
+        );
+    }
+
+    #[test]
+    fn missing_creation_without_pending_intent_stays_blocked() {
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = temp_dir.path().join("project");
+        fs::create_dir_all(&project_root).unwrap();
+        let config_path = project_root.join(".mcp.json");
+        let generator = McpGenerator::new(
+            BTreeMap::from([("filesystem".to_string(), create_test_server())]),
+            McpMergeStrategy::Overwrite,
+        );
+        let enabled_servers = generator.get_enabled_servers();
+        let generated = generator
+            .resolve_config_content(
+                McpAgent::ClaudeCode.formatter().as_ref(),
+                None,
+                &enabled_servers,
+                None,
+            )
+            .unwrap();
+        let owners = BTreeSet::from(["claude".to_string()]);
+        let store =
+            McpOwnershipStore::open_at(&project_root, &temp_dir.path().join("local-data")).unwrap();
+        let mut locked = store.lock().unwrap();
+        locked
+            .record_before_write(
+                &project_root,
+                &config_path,
+                owners.clone(),
+                None,
+                &generated,
+            )
+            .unwrap();
+        locked.persist().unwrap();
+        drop(locked);
+
+        let error = generator
+            .generate_for_agent_with_servers(
+                McpAgent::ClaudeCode,
+                &project_root,
+                &enabled_servers,
+                false,
+                Some((&store, &owners)),
+                false,
+            )
+            .unwrap_err();
+
+        assert!(error.to_string().contains("ownership journal"));
+        assert!(!config_path.exists());
     }
 
     #[test]

@@ -631,12 +631,15 @@ Solo escribe con `--fix` y deja intactos los archivos sin registro de propiedad.
   duplicadas y las comparaciones dudosas requieren revisión.
 - `doctor --mcp --fix` también restaura archivos ausentes si coinciden las huellas. Vuelve a
   comprobar cada archivo bajo bloqueo. Puede reparar un archivo y terminar con error por otro.
+- Si no se puede resolver el destino de un agente global habilitado, su check informa
+  `status: "unverified"` y `path: null`; el comando termina con error.
 - Si cambiaron valores, guarda una copia y revisa el archivo local y la configuración del proyecto.
   Usa `apply --agents codex --rebase-mcp-journal` solo si aceptas la combinación y el riesgo de
   perder las ediciones posteriores con `revert`. Evita esa opción en hooks automáticos.
 
 El esquema JSON 1 devuelve `ok` y `checks`. Cada comprobación incluye `agent`, `path`, `status`
-y `advice`, sin valores de los servidores. `differing_fields` enumera los campos reconocidos que difieren del resultado generado. Los estados `missing`, `missing_changed`, `journal_error`, `modified`
+y `advice`, sin valores de los servidores. `path` es `null` solo cuando no se puede resolver el destino global de un agente habilitado.
+`differing_fields` enumera los campos reconocidos que difieren del resultado generado. Los estados `missing`, `missing_changed`, `journal_error`, `modified`
 y `unverified` producen un código de salida distinto de cero. Los demás estados son `in_sync`,
 `untracked`, `format_only` y `repaired`.
 
