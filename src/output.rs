@@ -1,4 +1,7 @@
+use agentsync::config::ConfigNotFoundError;
+use agentsync::logging::LogFormat;
 use colored::Colorize;
+use serde::Serialize;
 use std::io::IsTerminal;
 
 /// Semantic kind for a status label. Determines color when color is enabled.
@@ -146,6 +149,130 @@ pub(crate) fn human_use_color() -> bool {
         OutputMode::Human { use_color } => use_color,
         OutputMode::Json => false,
     }
+}
+
+pub(crate) fn stderr_use_color() -> bool {
+    match detect_output_mode(
+        false,
+        std::io::stderr().is_terminal(),
+        std::env::var("NO_COLOR").ok().as_deref(),
+        std::env::var("CLICOLOR").ok().as_deref(),
+        std::env::var("TERM").ok().as_deref(),
+    ) {
+        OutputMode::Human { use_color } => use_color,
+        OutputMode::Json => false,
+    }
+}
+
+#[derive(Serialize)]
+struct CliErrorJsonEvent<'a> {
+    timestamp: String,
+    level: &'static str,
+    fields: CliErrorJsonFields<'a>,
+    target: &'static str,
+}
+
+#[derive(Serialize)]
+struct CliErrorJsonFields<'a> {
+    message: &'static str,
+    error: String,
+    causes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hint: Option<&'a str>,
+}
+
+fn extract_error_hint(error: &anyhow::Error) -> Option<&'static str> {
+    error.chain().find_map(|cause| {
+        cause
+            .downcast_ref::<ConfigNotFoundError>()
+            .map(ConfigNotFoundError::hint)
+    })
+}
+
+/// Render a top-level CLI error for stderr in the selected `--log-format`.
+///
+/// Decoupled from `tracing`'s `EnvFilter` so `--log-level off` / `RUST_LOG=off`
+/// never silences terminal failure diagnostics.
+pub(crate) fn render_cli_error(
+    error: &anyhow::Error,
+    log_format: LogFormat,
+    use_color: bool,
+) -> String {
+    let top_level = error.to_string();
+    let causes: Vec<String> = error.chain().skip(1).map(ToString::to_string).collect();
+    let hint = extract_error_hint(error);
+
+    match log_format {
+        LogFormat::Human => render_cli_error_human(&top_level, &causes, hint, use_color),
+        LogFormat::Json => render_cli_error_json(top_level, causes, hint),
+    }
+}
+
+fn render_cli_error_human(
+    top_level: &str,
+    causes: &[String],
+    hint: Option<&str>,
+    use_color: bool,
+) -> String {
+    let formatter = HumanFormatter::new(use_color);
+    let label = formatter.format_label("✗", "Command failed", LabelKind::Failure);
+    let mut lines = Vec::new();
+
+    let mut top_lines = top_level.lines();
+    if let Some(first_line) = top_lines.next() {
+        lines.push(format!("{label}: {first_line}"));
+        for continuation in top_lines {
+            lines.push(format!("  {continuation}"));
+        }
+    } else {
+        lines.push(label);
+    }
+
+    if !causes.is_empty() {
+        lines.push(format!("  {}", formatter.format_muted("Caused by:")));
+        if causes.len() == 1 {
+            for cause_line in causes[0].lines() {
+                lines.push(format!("    {cause_line}"));
+            }
+        } else {
+            for (index, cause) in causes.iter().enumerate() {
+                let prefix = format!("    {index}: ");
+                let continuation_indent = " ".repeat(prefix.len());
+                let mut cause_lines = cause.lines();
+                if let Some(first) = cause_lines.next() {
+                    lines.push(format!("{prefix}{first}"));
+                    for continuation in cause_lines {
+                        lines.push(format!("{continuation_indent}{continuation}"));
+                    }
+                } else {
+                    lines.push(prefix.trim_end().to_string());
+                }
+            }
+        }
+    }
+
+    if let Some(hint_text) = hint {
+        lines.push(format!("  {}", formatter.format_hint(hint_text)));
+    }
+
+    lines.join("\n")
+}
+
+fn render_cli_error_json(top_level: String, causes: Vec<String>, hint: Option<&str>) -> String {
+    let event = CliErrorJsonEvent {
+        timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+        level: "ERROR",
+        fields: CliErrorJsonFields {
+            message: "Command failed",
+            error: top_level,
+            causes,
+            hint,
+        },
+        target: "agentsync",
+    };
+    serde_json::to_string(&event).unwrap_or_else(|_| {
+        r#"{"level":"ERROR","fields":{"message":"Command failed","error":"failed to serialize error","causes":[]},"target":"agentsync"}"#.to_string()
+    })
 }
 
 pub(crate) fn print_lines(lines: &[String]) {
@@ -891,5 +1018,128 @@ mod tests {
             detect_output_mode(false, true, None, None, Some("DUMB")),
             OutputMode::Human { use_color: false }
         );
+    }
+
+    #[test]
+    fn render_cli_error_human_single_error_without_causes_or_hint() {
+        let err = anyhow::anyhow!("apply completed with 1 error(s)");
+        let rendered = render_cli_error(&err, LogFormat::Human, false);
+        assert_eq!(
+            rendered,
+            "✗ Command failed: apply completed with 1 error(s)"
+        );
+        assert!(!rendered.contains("\x1b["));
+    }
+
+    #[test]
+    fn render_cli_error_human_renders_single_nested_multiline_cause() {
+        let inner = anyhow::anyhow!("TOML parse error at line 2, column 5\n  |\n2 | foo = [");
+        let err = inner.context("Failed to parse config file: /tmp/agentsync.toml");
+        let rendered = render_cli_error(&err, LogFormat::Human, false);
+        assert_eq!(
+            rendered,
+            concat!(
+                "✗ Command failed: Failed to parse config file: /tmp/agentsync.toml\n",
+                "  Caused by:\n",
+                "    TOML parse error at line 2, column 5\n",
+                "      |\n",
+                "    2 | foo = ["
+            )
+        );
+    }
+
+    #[test]
+    fn render_cli_error_human_renders_multiple_causes_with_indices() {
+        let err = anyhow::anyhow!("permission denied")
+            .context("Failed to open config file")
+            .context("Could not load project");
+        let rendered = render_cli_error(&err, LogFormat::Human, false);
+        assert_eq!(
+            rendered,
+            concat!(
+                "✗ Command failed: Could not load project\n",
+                "  Caused by:\n",
+                "    0: Failed to open config file\n",
+                "    1: permission denied"
+            )
+        );
+    }
+
+    #[test]
+    fn render_cli_error_human_includes_hint_for_missing_config() {
+        let err: anyhow::Error = ConfigNotFoundError {
+            start_dir: std::path::PathBuf::from("/tmp/empty"),
+        }
+        .into();
+        let rendered = render_cli_error(&err, LogFormat::Human, false);
+        assert!(rendered.contains("✗ Command failed:"));
+        assert!(rendered.contains("Could not find agentsync.toml in /tmp/empty"));
+        assert!(rendered.contains("  ↳ Run `agentsync init` to create a configuration file."));
+        assert!(!rendered.contains("Caused by:"));
+    }
+
+    #[test]
+    fn render_cli_error_human_colored_uses_ansi_and_plain_omits_ansi() {
+        force_color();
+        let err: anyhow::Error = ConfigNotFoundError {
+            start_dir: std::path::PathBuf::from("/tmp/empty"),
+        }
+        .into();
+        let err = err.context("Cannot apply configuration");
+        let colored = render_cli_error(&err, LogFormat::Human, true);
+        let plain = render_cli_error(&err, LogFormat::Human, false);
+        assert!(
+            colored.contains("\x1b["),
+            "expected ANSI escapes: {colored}"
+        );
+        assert!(colored.contains("Command failed"));
+        assert!(colored.contains("agentsync init"));
+        assert!(!plain.contains("\x1b["), "unexpected ANSI escapes: {plain}");
+    }
+
+    #[test]
+    fn render_cli_error_json_emits_single_valid_json_event_with_causes_and_hint() {
+        let err: anyhow::Error = ConfigNotFoundError {
+            start_dir: std::path::PathBuf::from("/tmp/empty"),
+        }
+        .into();
+        let err = err.context("Cannot apply configuration");
+        let rendered = render_cli_error(&err, LogFormat::Json, false);
+
+        assert_eq!(rendered.lines().count(), 1, "must be single-line NDJSON");
+        assert!(
+            !rendered.contains("Error: "),
+            "must not contain plaintext Error prefix: {rendered}"
+        );
+        let value: serde_json::Value = serde_json::from_str(&rendered).expect("must be valid JSON");
+        assert_eq!(value["level"], "ERROR");
+        assert_eq!(value["target"], "agentsync");
+        assert_eq!(value["fields"]["message"], "Command failed");
+        assert_eq!(value["fields"]["error"], "Cannot apply configuration");
+        let causes = value["fields"]["causes"]
+            .as_array()
+            .expect("causes must be an array");
+        assert_eq!(causes.len(), 1);
+        assert!(
+            causes[0]
+                .as_str()
+                .unwrap()
+                .contains("Could not find agentsync.toml in /tmp/empty")
+        );
+        assert_eq!(value["fields"]["hint"], ConfigNotFoundError::HINT);
+    }
+
+    #[test]
+    fn render_cli_error_json_omits_hint_when_absent() {
+        let err = anyhow::anyhow!("inner failure").context("outer failure");
+        let rendered = render_cli_error(&err, LogFormat::Json, false);
+        let value: serde_json::Value = serde_json::from_str(&rendered).expect("must be valid JSON");
+        assert_eq!(value["fields"]["message"], "Command failed");
+        assert_eq!(value["fields"]["error"], "outer failure");
+        assert_eq!(
+            value["fields"]["causes"],
+            serde_json::json!(["inner failure"])
+        );
+        assert!(value["fields"].get("hint").is_none());
     }
 }

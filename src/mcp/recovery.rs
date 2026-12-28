@@ -39,9 +39,7 @@ impl State {
             return Self::Untracked;
         };
         let hash = current.map(|s| sha256_bytes(s.as_bytes()));
-        if hash.as_deref() == Some(&record.applied_sha256)
-            || (hash.is_some() && hash == record.pre_write_sha256)
-        {
+        if hash.as_deref() == Some(&record.applied_sha256) {
             return Self::InSync;
         }
         let exact = sha256_bytes(generated.as_bytes()) == record.applied_sha256;
@@ -49,6 +47,7 @@ impl State {
             None if exact => Self::Missing,
             None => Self::MissingChanged,
             Some(text) if exact && equivalent(agent, text, generated) => Self::FormatOnly,
+            Some(_) if hash.is_some() && hash == record.pre_write_sha256 => Self::InSync,
             Some(_) => Self::Modified,
         }
     }
@@ -336,13 +335,23 @@ fn canonical_json_number(number: &str) -> Option<String> {
 #[derive(Debug, Serialize)]
 pub struct McpCheck {
     agent: &'static str,
-    path: PathBuf,
+    path: Option<PathBuf>,
     pub(super) status: State,
     differing_fields: BTreeSet<&'static str>,
     advice: &'static str,
 }
 
 impl McpCheck {
+    pub(super) fn unresolved(agent: McpAgent) -> Self {
+        Self {
+            agent: agent.id(),
+            path: None,
+            status: State::Unverified,
+            differing_fields: BTreeSet::new(),
+            advice: "Cannot resolve the MCP destination path for this agent; check the OS configuration directory.",
+        }
+    }
+
     pub(super) fn record(
         &mut self,
         state: State,
@@ -398,7 +407,11 @@ impl McpCheck {
     }
     /// Display a human-readable diagnostic without configuration values.
     pub fn message(&self) -> String {
-        let mut msg = format!("{} ({}) — {}", self.agent, self.path.display(), self.advice);
+        let path = self.path.as_deref().map_or_else(
+            || "<unresolved destination>".to_owned(),
+            |path| path.display().to_string(),
+        );
+        let mut msg = format!("{} ({}) — {}", self.agent, path, self.advice);
         if !self.differing_fields.is_empty() {
             msg.push_str(&format!(
                 " Fields differing from generated output: {}.",
@@ -480,6 +493,7 @@ impl crate::Linker {
         let mut checks = Vec::new();
         for agent in selected {
             let Some(path) = config_path_for_doctor(agent, root, &store) else {
+                checks.push(McpCheck::unresolved(agent));
                 continue;
             };
             if !seen.insert(path.clone()) {
@@ -495,7 +509,7 @@ impl crate::Linker {
                 .collect();
             let mut check = McpCheck {
                 agent: agent.id(),
-                path: path.strip_prefix(root).unwrap_or(&path).to_owned(),
+                path: Some(path.strip_prefix(root).unwrap_or(&path).to_owned()),
                 status: State::Untracked,
                 differing_fields: BTreeSet::new(),
                 advice: "",
@@ -584,11 +598,40 @@ mod tests {
     }
 
     #[test]
+    fn equivalent_content_matching_prewrite_hash_is_format_only() {
+        let generated = r#"{"mcpServers":{"tool":{"command":"pnpm","args":["run","server"]}}}"#;
+        let reformatted = r#"{
+  "mcpServers": {
+    "tool": {
+      "command": "pnpm",
+      "args": ["run", "server"]
+    }
+  }
+}"#;
+        let record = OwnershipRecord {
+            agent_ids: BTreeSet::from(["claude".to_owned()]),
+            original_content: Some("original configuration".to_owned()),
+            pre_write_sha256: Some(sha256_bytes(reformatted.as_bytes())),
+            applied_sha256: sha256_bytes(generated.as_bytes()),
+        };
+
+        let state = State::classify(
+            Some(&record),
+            Some(reformatted),
+            generated,
+            McpAgent::ClaudeCode,
+        );
+
+        assert_eq!(state, State::FormatOnly);
+        assert!(state.repairable());
+    }
+
+    #[test]
     fn formatter_specific_field_names_are_reported_without_values() {
         fn message(agent: McpAgent, current: &str, rendered: &str) -> String {
             let mut check = McpCheck {
                 agent: agent.id(),
-                path: PathBuf::from("mcp.json"),
+                path: Some(PathBuf::from("mcp.json")),
                 status: State::Modified,
                 differing_fields: BTreeSet::new(),
                 advice: State::Modified.advice(),
@@ -623,5 +666,17 @@ mod tests {
         assert!(antigravity.contains("serverUrl"));
         assert!(!antigravity.contains("before.example"));
         assert!(!antigravity.contains("after.example"));
+    }
+
+    #[test]
+    fn unresolved_destination_is_explicit_and_blocking() {
+        let check = McpCheck::unresolved(McpAgent::ClaudeDesktop);
+
+        assert_eq!(check.status, State::Unverified);
+        assert!(check.blocked());
+        assert!(check.message().contains("Cannot resolve"));
+        let report = serde_json::to_value(&check).unwrap();
+        assert_eq!(report["path"], Value::Null);
+        assert_eq!(report["status"], "unverified");
     }
 }

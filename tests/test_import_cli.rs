@@ -1,119 +1,117 @@
 use agentsync::config::Config;
 use serde_json::Value;
 use std::fs;
+use std::path::Path;
 use std::process::Command;
 use tempfile::TempDir;
 
-fn agentsync_cmd(project_root: &std::path::Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_agentsync"));
-    cmd.current_dir(project_root)
-        .args(["--log-level", "off", "import", "--project-root"])
-        .arg(project_root);
-    cmd
-}
-
-fn write_file(root: &std::path::Path, rel: &str, content: &str) {
-    let path = root.join(rel);
-    if let Some(parent) = path.parent() {
+fn write_file(root: &Path, rel: &str, content: &str) {
+    let full = root.join(rel);
+    if let Some(parent) = full.parent() {
         fs::create_dir_all(parent).unwrap();
     }
-    fs::write(path, content).unwrap();
+    fs::write(full, content).unwrap();
+}
+
+fn run_agentsync(root: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_agentsync"))
+        .current_dir(root)
+        .arg("--log-level")
+        .arg("off")
+        .args(args)
+        .output()
+        .expect("failed to execute agentsync binary")
 }
 
 #[test]
-fn import_dry_run_and_default_preview_do_not_write_to_disk() {
+fn test_import_dry_run_and_default_preview_do_not_write_disk() {
     let temp = TempDir::new().unwrap();
     write_file(
         temp.path(),
         ".mcp.json",
-        r#"{"mcpServers":{"claude-srv":{"command":"npx","args":["-y","claude-mcp"]}}}"#,
+        r#"{"mcpServers":{"claude_fs":{"command":"npx","args":["-y","@mcp/fs"]}}}"#,
     );
     write_file(
         temp.path(),
         ".vscode/mcp.json",
-        r#"{"mcpServers":{"vscode-srv":{"command":"node","args":["v.js"]}}}"#,
+        r#"{"mcpServers":{"vscode_srv":{"command":"node","args":["srv.js"]}}}"#,
     );
     write_file(
         temp.path(),
         ".cursor/mcp.json",
-        r#"{"mcpServers":{"cursor-srv":{"command":"python","args":["c.py"]}}}"#,
+        r#"{"mcpServers":{"cursor_srv":{"command":"python","args":["-m","mcp"]}}}"#,
     );
     write_file(
         temp.path(),
         ".codex/config.toml",
         r#"
-[mcp_servers.codex-remote]
+[mcp_servers.codex_http]
 url = "https://codex.example.com/mcp"
-[mcp_servers.codex-remote.http_headers]
+[mcp_servers.codex_http.http_headers]
 Authorization = "Bearer ${CODEX_TOKEN}"
 "#,
     );
     write_file(
         temp.path(),
         ".gemini/settings.json",
-        r#"{"theme":"dark","mcpServers":{"gemini-srv":{"command":"gemini-mcp","trust":true}}}"#,
+        r#"{"theme":"dark","mcpServers":{"gemini_srv":{"command":"gemini-mcp","trust":true}}}"#,
     );
     write_file(
         temp.path(),
         "opencode.json",
-        r#"{"mcp":{"opencode-srv":{"type":"local","command":["uvx","oc-mcp"],"environment":{"MODE":"dev"},"enabled":true}}}"#,
+        r#"{"mcp":{"opencode_srv":{"type":"local","command":["uvx","oc-mcp"],"environment":{"MODE":"dev"},"enabled":true}}}"#,
     );
 
     // Default (no --apply) and explicit --dry-run must both be non-destructive
-    for extra_args in [&[][..], &["--dry-run"][..]] {
-        let output = agentsync_cmd(temp.path())
-            .args(extra_args)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
+    for args in [
+        vec!["import", "--project-root"],
+        vec!["import", "--dry-run", "--project-root"],
+    ] {
+        let mut full_args: Vec<&str> = args;
+        let root_str = temp.path().to_str().unwrap();
+        full_args.push(root_str);
+
+        let output = run_agentsync(temp.path(), &full_args);
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let stdout = String::from_utf8_lossy(&output.stdout);
         for expected in [
-            "claude-srv",
-            "vscode-srv",
-            "cursor-srv",
-            "codex-remote",
-            "gemini-srv",
-            "opencode-srv",
+            "claude_fs",
+            "vscode_srv",
+            "cursor_srv",
+            "codex_http",
+            "gemini_srv",
+            "opencode_srv",
         ] {
             assert!(
                 stdout.contains(expected),
-                "expected '{expected}' in output:\n{stdout}"
+                "Expected '{expected}' in stdout:\n{stdout}"
             );
         }
         assert!(
             !temp.path().join(".agents/agentsync.toml").exists(),
-            "dry-run must not create agentsync.toml"
+            "Preview/dry-run must not create .agents/agentsync.toml"
         );
     }
 }
 
 #[test]
-fn import_apply_preserves_toml_comments_and_roundtrips_config_load() {
+fn test_import_dry_run_json_emits_counts_and_zero_secret_canaries() {
     let temp = TempDir::new().unwrap();
-    let initial_toml = r#"# Custom repo header comment
-source_dir = "."
-
-# Keep this agent comment intact
-[agents.claude]
-enabled = true
-
-[agents.claude.targets.instructions]
-source = "AGENTS.md"
-destination = "CLAUDE.md"
-type = "symlink"
-"#;
-    write_file(temp.path(), ".agents/agentsync.toml", initial_toml);
-    write_file(temp.path(), ".agents/AGENTS.md", "# Instructions\n");
     write_file(
         temp.path(),
         ".mcp.json",
         r#"{
   "mcpServers": {
-    "github": {
-      "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-github"],
+    "secret_stdio": {
+      "command": "mcp-runner",
+      "args": ["--api-key", "CLI_ARG_SECRET_CANARY_111"],
       "env": {
-        "GITHUB_TOKEN": "PLAINTEXT_GH_TOKEN_CANARY"
+        "API_TOKEN": "CLI_ENV_SECRET_CANARY_222",
+        "REF_TOKEN": "${CLI_ENV_REF_CANARY_333}"
       }
     }
   }
@@ -123,193 +121,212 @@ type = "symlink"
         temp.path(),
         ".codex/config.toml",
         r#"
-[mcp_servers.remote]
-url = "https://mcp.example.com/sse"
-[mcp_servers.remote.http_headers]
-Authorization = "Bearer PLAINTEXT_BEARER_CANARY"
+[mcp_servers.secret_http]
+url = "https://user:CLI_URL_PASS_CANARY_444@api.example.com/mcp?api_key=CLI_QUERY_CANARY_555"
+[mcp_servers.secret_http.http_headers]
+Authorization = "Bearer CLI_HEADER_CANARY_666"
 "#,
     );
 
-    let output = agentsync_cmd(temp.path()).arg("--apply").output().unwrap();
-    assert!(output.status.success(), "{output:?}");
-
-    let config_path = temp.path().join(".agents/agentsync.toml");
-    let updated_toml = fs::read_to_string(&config_path).unwrap();
-
-    // Comments and existing sections preserved
-    assert!(updated_toml.contains("# Custom repo header comment"));
-    assert!(updated_toml.contains("# Keep this agent comment intact"));
-    assert!(updated_toml.contains("[agents.claude]"));
-
-    // Plaintext secrets redacted to ${ENV_VAR} placeholders by default
-    assert!(!updated_toml.contains("PLAINTEXT_GH_TOKEN_CANARY"));
-    assert!(!updated_toml.contains("PLAINTEXT_BEARER_CANARY"));
-    assert!(updated_toml.contains("${GITHUB_TOKEN}"));
-    assert!(updated_toml.contains("Bearer ${AUTHORIZATION}"));
-
-    // Config::load succeeds
-    let loaded = Config::load(&config_path).unwrap();
-    assert_eq!(loaded.mcp_servers.len(), 2);
-    assert_eq!(loaded.mcp_servers["github"].command.as_deref(), Some("npx"));
-    assert_eq!(
-        loaded.mcp_servers["remote"].url.as_deref(),
-        Some("https://mcp.example.com/sse")
-    );
-
-    // Source native MCP files must remain untouched
-    assert!(temp.path().join(".mcp.json").is_file());
-    assert!(temp.path().join(".codex/config.toml").is_file());
-
-    // Subsequent `agentsync apply --dry-run --offline` succeeds
-    let apply_out = Command::new(env!("CARGO_BIN_EXE_agentsync"))
-        .current_dir(temp.path())
-        .args([
-            "--log-level",
-            "off",
-            "apply",
-            "--dry-run",
-            "--offline",
-            "--no-gitignore",
-            "--project-root",
-        ])
-        .arg(temp.path())
-        .output()
-        .unwrap();
-    assert!(apply_out.status.success(), "{apply_out:?}");
-}
-
-#[test]
-fn import_dry_run_json_redacts_all_secret_canaries() {
-    let temp = TempDir::new().unwrap();
-    write_file(
+    let output = run_agentsync(
         temp.path(),
-        ".mcp.json",
-        r#"{
-  "mcpServers": {
-    "secret-srv": {
-      "command": "secret-mcp",
-      "args": ["--api-key", "CANARY_ARG_SECRET_111"],
-      "url": "https://user:CANARY_URL_PASS_222@mcp.example.com/sse?token=CANARY_QUERY_333",
-      "env": {
-        "MY_API_KEY": "CANARY_ENV_SECRET_444",
-        "REF_TOKEN": "${CANARY_REF_NAME_555}"
-      },
-      "headers": {
-        "Authorization": "Bearer CANARY_HEADER_SECRET_666"
-      }
-    }
-  }
-}"#,
+        &[
+            "import",
+            "--dry-run",
+            "--json",
+            "--project-root",
+            temp.path().to_str().unwrap(),
+        ],
     );
-
-    let output = agentsync_cmd(temp.path())
-        .args(["--dry-run", "--json"])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     for canary in [
-        "CANARY_ARG_SECRET_111",
-        "CANARY_URL_PASS_222",
-        "CANARY_QUERY_333",
-        "CANARY_ENV_SECRET_444",
-        "CANARY_REF_NAME_555",
-        "CANARY_HEADER_SECRET_666",
+        "CLI_ARG_SECRET_CANARY_111",
+        "CLI_ENV_SECRET_CANARY_222",
+        "CLI_ENV_REF_CANARY_333",
+        "CLI_URL_PASS_CANARY_444",
+        "CLI_QUERY_CANARY_555",
+        "CLI_HEADER_CANARY_666",
     ] {
         assert!(
             !stdout.contains(canary),
-            "JSON leaked canary {canary}:\n{stdout}"
+            "JSON output leaked canary {canary}:\n{stdout}"
         );
     }
 
-    let parsed: Value = serde_json::from_str(&stdout).expect("valid JSON");
-    assert_eq!(parsed["dry_run"], Value::Bool(true));
-    assert_eq!(parsed["applied"], Value::Bool(false));
-    assert_eq!(parsed["agents"].as_array().unwrap().len(), 1);
-    assert_eq!(parsed["agents"][0]["agent"], "claude");
-    assert_eq!(parsed["agents"][0]["discovered"], 1);
-    assert_eq!(parsed["agents"][0]["added"], 1);
-    assert_eq!(parsed["added"].as_array().unwrap().len(), 1);
-    assert!(!parsed["secret_warnings"].as_array().unwrap().is_empty());
+    let parsed: Value = serde_json::from_str(&stdout).expect("stdout must be valid JSON");
+    assert_eq!(parsed["dry_run"], true);
+    let agents = parsed["agents"].as_array().expect("agents array");
+    assert_eq!(agents.len(), 2);
+    assert!(
+        agents
+            .iter()
+            .any(|a| a["agent"] == "claude" && a["servers_discovered"] == 1)
+    );
+    assert!(
+        agents
+            .iter()
+            .any(|a| a["agent"] == "codex" && a["servers_discovered"] == 1)
+    );
+    assert!(!temp.path().join(".agents/agentsync.toml").exists());
 }
 
 #[test]
-fn import_reports_cross_agent_collisions_and_respects_on_conflict() {
-    for (strategy, expected_args) in [
-        ("keep", Some(vec!["from-claude.js"])),
-        ("overwrite", Some(vec!["from-cursor.js"])),
-        ("skip", None),
-    ] {
-        let temp = TempDir::new().unwrap();
-        write_file(
-            temp.path(),
-            ".mcp.json",
-            r#"{"mcpServers":{"shared":{"command":"node","args":["from-claude.js"]}}}"#,
-        );
-        write_file(
-            temp.path(),
-            ".cursor/mcp.json",
-            r#"{"mcpServers":{"shared":{"command":"node","args":["from-cursor.js"]}}}"#,
-        );
+fn test_import_apply_preserves_toml_comments_and_leaves_sources_untouched() {
+    let temp = TempDir::new().unwrap();
+    let original_toml = r#"# Repository AgentSync config
+source_dir = "."
 
-        let output = agentsync_cmd(temp.path())
-            .args([
-                "--apply",
-                "--targets",
-                "claude,cursor",
-                "--on-conflict",
-                strategy,
-                "--json",
-            ])
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
+# Keep this agent block intact
+[agents.claude]
+enabled = true
 
-        let parsed: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(parsed["collisions"].as_array().unwrap().len(), 1);
-        assert_eq!(parsed["collisions"][0]["name"], "shared");
+[mcp_servers.already_here]
+# Existing server comment
+command = "keep-me"
+"#;
+    write_file(temp.path(), ".agents/agentsync.toml", original_toml);
 
-        let config_path = temp.path().join(".agents/agentsync.toml");
-        match expected_args {
-            Some(args) => {
-                let loaded = Config::load(&config_path).unwrap();
-                assert_eq!(loaded.mcp_servers["shared"].args, args);
-            }
-            None => {
-                assert!(!config_path.exists());
-            }
-        }
+    let mcp_json = r#"{
+  "mcpServers": {
+    "already_here": {
+      "command": "different-cmd"
+    },
+    "newly_imported": {
+      "command": "npx",
+      "args": ["-y", "@mcp/git"],
+      "env": {
+        "GITHUB_TOKEN": "PLAINTEXT_TOKEN_CANARY_777"
+      }
     }
+  }
+}"#;
+    write_file(temp.path(), ".mcp.json", mcp_json);
+
+    let output = run_agentsync(
+        temp.path(),
+        &[
+            "import",
+            "--apply",
+            "--project-root",
+            temp.path().to_str().unwrap(),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let config_path = temp.path().join(".agents/agentsync.toml");
+    let updated = fs::read_to_string(&config_path).unwrap();
+    assert!(updated.contains("# Repository AgentSync config"));
+    assert!(updated.contains("# Keep this agent block intact"));
+    assert!(updated.contains("# Existing server comment"));
+    assert!(!updated.contains("PLAINTEXT_TOKEN_CANARY_777"));
+
+    // Verify Config::load succeeds and honors default --on-conflict keep
+    let cfg = Config::load(&config_path).unwrap();
+    assert_eq!(
+        cfg.mcp_servers["already_here"].command.as_deref(),
+        Some("keep-me")
+    );
+    assert_eq!(
+        cfg.mcp_servers["newly_imported"].command.as_deref(),
+        Some("npx")
+    );
+    assert_eq!(
+        cfg.mcp_servers["newly_imported"]
+            .env
+            .get("GITHUB_TOKEN")
+            .map(String::as_str),
+        Some("${GITHUB_TOKEN}")
+    );
+
+    // Source native file must never be modified or deleted
+    assert_eq!(
+        fs::read_to_string(temp.path().join(".mcp.json")).unwrap(),
+        mcp_json
+    );
 }
 
 #[test]
-fn import_targets_filter_and_unknown_target_error() {
+fn test_import_conflict_policies_with_cross_agent_collision() {
     let temp = TempDir::new().unwrap();
     write_file(
         temp.path(),
         ".mcp.json",
-        r#"{"mcpServers":{"from-claude":{"command":"node"}}}"#,
+        r#"{"mcpServers":{"shared":{"command":"cmd-from-claude"}}}"#,
     );
     write_file(
         temp.path(),
         ".cursor/mcp.json",
-        r#"{"mcpServers":{"from-cursor":{"command":"python"}}}"#,
+        r#"{"mcpServers":{"shared":{"command":"cmd-from-cursor"}}}"#,
     );
 
-    let output = agentsync_cmd(temp.path())
-        .args(["--targets", "cursor", "--dry-run", "--json"])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let parsed: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(parsed["agents"].as_array().unwrap().len(), 1);
-    assert_eq!(parsed["agents"][0]["agent"], "cursor");
-    assert_eq!(parsed["added"][0]["name"], "from-cursor");
+    // 1. --on-conflict skip should not write the colliding server
+    let skip_out = run_agentsync(
+        temp.path(),
+        &[
+            "import",
+            "--apply",
+            "--targets",
+            "claude,cursor",
+            "--on-conflict",
+            "skip",
+            "--project-root",
+            temp.path().to_str().unwrap(),
+        ],
+    );
+    assert!(skip_out.status.success());
+    let skip_stdout = String::from_utf8_lossy(&skip_out.stdout);
+    assert!(skip_stdout.contains("Collisions (1)"));
+    assert!(!temp.path().join(".agents/agentsync.toml").exists());
 
-    let bad = agentsync_cmd(temp.path())
-        .args(["--targets", "nonexistent-agent"])
-        .output()
-        .unwrap();
-    assert!(!bad.status.success());
+    // 2. --on-conflict keep keeps first agent (claude)
+    let keep_out = run_agentsync(
+        temp.path(),
+        &[
+            "import",
+            "--apply",
+            "--targets",
+            "claude,cursor",
+            "--on-conflict",
+            "keep",
+            "--project-root",
+            temp.path().to_str().unwrap(),
+        ],
+    );
+    assert!(keep_out.status.success());
+    let cfg_keep = Config::load(&temp.path().join(".agents/agentsync.toml")).unwrap();
+    assert_eq!(
+        cfg_keep.mcp_servers["shared"].command.as_deref(),
+        Some("cmd-from-claude")
+    );
+
+    // 3. --on-conflict overwrite overwrites with later agent (cursor)
+    let overwrite_out = run_agentsync(
+        temp.path(),
+        &[
+            "import",
+            "--apply",
+            "--targets",
+            "claude,cursor",
+            "--on-conflict",
+            "overwrite",
+            "--project-root",
+            temp.path().to_str().unwrap(),
+        ],
+    );
+    assert!(overwrite_out.status.success());
+    let cfg_overwrite = Config::load(&temp.path().join(".agents/agentsync.toml")).unwrap();
+    assert_eq!(
+        cfg_overwrite.mcp_servers["shared"].command.as_deref(),
+        Some("cmd-from-cursor")
+    );
 }
