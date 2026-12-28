@@ -731,6 +731,7 @@ schema_version = 99
 #[test]
 fn revert_removes_managed_gitignore_block_with_unsupported_adapter_schema() {
     let project = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
     let agents = project.path().join(".agents");
     std::fs::create_dir_all(&agents).unwrap();
     std::fs::write(agents.join("AGENTS.md"), "managed agent instructions\n").unwrap();
@@ -753,6 +754,7 @@ type = "symlink"
 
     let apply = Command::new(env!("CARGO_BIN_EXE_agentsync"))
         .current_dir(project.path())
+        .env("AGENTSYNC_DATA_DIR", data.path())
         .args(["apply", "--offline", "--project-root"])
         .arg(project.path())
         .output()
@@ -769,6 +771,7 @@ type = "symlink"
 
     let revert = Command::new(env!("CARGO_BIN_EXE_agentsync"))
         .current_dir(project.path())
+        .env("AGENTSYNC_DATA_DIR", data.path())
         .args(["revert", "--project-root"])
         .arg(project.path())
         .output()
