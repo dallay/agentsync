@@ -63,6 +63,13 @@ fn run(project: &TempDir, args: &[&str]) -> Output {
         .unwrap()
 }
 
+fn assert_matches_fixture(actual: &str, fixture: &str) {
+    let actual = actual.replace("\r\n", "\n").replace('\r', "\n");
+    let fixture = fixture.replace("\r\n", "\n").replace('\r', "\n");
+    assert!(actual.ends_with('\n'));
+    assert_eq!(actual.strip_suffix('\n'), Some(fixture.as_str()));
+}
+
 fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     fn visit(root: &Path, directory: &Path, entries: &mut BTreeMap<PathBuf, Vec<u8>>) {
         for entry in fs::read_dir(directory).unwrap() {
@@ -190,11 +197,9 @@ fn generate_writes_opencode_definition_and_is_idempotent() {
     assert!(generated.contains("mode: \"subagent\""));
     assert!(generated.contains("steps: 8"));
     assert!(generated.contains("Review source changes without editing files."));
-    assert_eq!(
-        generated.strip_suffix('\n'),
-        Some(include_str!(
-            "../fixtures/adapters/opencode-agent-frontmatter-v2.md"
-        ))
+    assert_matches_fixture(
+        &generated,
+        include_str!("../fixtures/adapters/opencode-agent-frontmatter-v2.md"),
     );
 
     let second = run(
@@ -284,11 +289,9 @@ fn generate_writes_codex_subagent_toml_with_developer_instructions() {
     );
     assert!(parsed.get("permissions").is_none());
     assert!(parsed.get("max_steps").is_none());
-    assert_eq!(
-        generated.strip_suffix('\n'),
-        Some(include_str!(
-            "../fixtures/adapters/codex-custom-agent-toml-2026-12-28.toml"
-        ))
+    assert_matches_fixture(
+        &generated,
+        include_str!("../fixtures/adapters/codex-custom-agent-toml-2026-12-28.toml"),
     );
 }
 
