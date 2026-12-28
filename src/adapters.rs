@@ -958,15 +958,15 @@ fn assess_field(
             }
         }
         AgentField::Permissions => match (definition.permission_policy, provider) {
-            (AgentPermissionPolicy::Inherit, "claude") => (
-                FieldDisposition::RequiresHumanReview,
-                Some(
-                    "Claude permission modes and tool filters are not equivalent to parent inheritance.",
-                ),
+            (AgentPermissionPolicy::Inherit, "codex") => (
+                FieldDisposition::Defaulted,
+                Some("Codex agents inherit the parent permission and sandbox settings."),
             ),
             (AgentPermissionPolicy::Inherit, _) => (
-                FieldDisposition::Defaulted,
-                Some("The target inherits its parent permission policy."),
+                FieldDisposition::RequiresHumanReview,
+                Some(
+                    "The target's inherited permission behavior is not established by this schema.",
+                ),
             ),
             (AgentPermissionPolicy::ReadOnly | AgentPermissionPolicy::WorkspaceWrite, "codex") => (
                 FieldDisposition::Incompatible,
@@ -1248,5 +1248,36 @@ mod tests {
         for warning in &result.warnings {
             assert!(warning.contains("does not support"));
         }
+    }
+
+    #[test]
+    fn dated_provider_fixtures_match_versioned_schema_profiles() {
+        let opencode =
+            include_str!("../tests/fixtures/adapters/2026-12-27/opencode-agent-frontmatter-v2.md");
+        let codex = include_str!("../tests/fixtures/adapters/2026-12-27/codex-custom-agent.toml");
+        let claude = include_str!("../tests/fixtures/adapters/2026-12-27/claude-code-subagent.md");
+
+        let opencode_schema = provider_schema("opencode").unwrap();
+        let opencode_permissions = opencode_schema
+            .fields
+            .iter()
+            .find(|field| field.field == AgentField::Permissions)
+            .unwrap();
+        assert_eq!(opencode_schema.schema_id, "opencode-agent-frontmatter-v2");
+        assert_eq!(opencode_schema.verified_on, "2026-12-27");
+        assert_eq!(opencode_permissions.native_field, Some("permissions"));
+        assert!(opencode.contains("permissions:"));
+        assert!(opencode.contains("steps: 8"));
+
+        let codex_schema = provider_schema("codex").unwrap();
+        let codex_document: toml::Value = toml::from_str(codex).unwrap();
+        assert_eq!(codex_schema.verified_on, "2026-12-27");
+        assert!(codex_document.get("developer_instructions").is_some());
+        assert!(codex_document.get("permissions").is_none());
+
+        let claude_schema = provider_schema("claude").unwrap();
+        assert_eq!(claude_schema.verified_on, "2026-12-27");
+        assert!(claude.contains("permissionMode: plan"));
+        assert!(claude.contains("maxTurns: 8"));
     }
 }

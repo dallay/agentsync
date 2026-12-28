@@ -1,0 +1,5 @@
+name = "reviewer"
+description = "Reviews current changes for correctness."
+developer_instructions = "Review current changes and report findings with file paths."
+model = "gpt-5.3-codex"
+model_reasoning_effort = "high"

@@ -283,6 +283,12 @@ fn inspect_rejects_unknown_agent_definition_fields() {
 #[test]
 fn inspect_reports_opencode_file_schema_without_assuming_runtime_model_availability() {
     let project = project_for("opencode");
+    let config_path = project.path().join(".agents/agentsync.toml");
+    let config = std::fs::read_to_string(&config_path).unwrap().replace(
+        "permission_policy = \"read-only\"",
+        "permission_policy = \"inherit\"",
+    );
+    std::fs::write(config_path, config).unwrap();
 
     let output = inspect_for(&project, "opencode");
 
@@ -291,6 +297,7 @@ fn inspect_reports_opencode_file_schema_without_assuming_runtime_model_availabil
     let adapter = &report["adapter_reports"][0];
     assert_eq!(adapter["schema_id"], "opencode-agent-frontmatter-v2");
     assert_eq!(adapter["runtime_version"], Value::Null);
+    assert_eq!(adapter["loss_count"], 3);
     assert_eq!(
         field(&report, "instructions")["target_field"],
         "markdown_body"
@@ -303,6 +310,23 @@ fn inspect_reports_opencode_file_schema_without_assuming_runtime_model_availabil
         field(&report, "permissions")["disposition"],
         "requires-human-review"
     );
+}
+
+#[test]
+fn inspect_reports_codex_inherited_permissions_as_defaulted() {
+    let project = project();
+    let config_path = project.path().join(".agents/agentsync.toml");
+    let config = std::fs::read_to_string(&config_path).unwrap().replace(
+        "permission_policy = \"read-only\"",
+        "permission_policy = \"inherit\"",
+    );
+    std::fs::write(config_path, config).unwrap();
+
+    let output = inspect(&project);
+
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(field(&report, "permissions")["disposition"], "defaulted");
 }
 
 #[test]
