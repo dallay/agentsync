@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use colored::Colorize;
 use std::env;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use agentsync::adapters::{AdapterReport, adapter_reports_for_provider, render_adapter_reports};
@@ -35,9 +36,10 @@ use commands::status::{StatusArgs, run_status};
 use output::{
     human_use_color, init_next_steps_lines, print_header, print_lines,
     render_apply_summary_with_color, render_clean_phase_with_color,
-    render_clean_summary_with_color, render_dry_run_notice, render_gitignore_phase_with_color,
-    render_mcp_phase, render_mcp_summary_with_color, render_revert_phase_with_color,
-    render_revert_summary_with_color, render_sync_phase_with_color,
+    render_clean_summary_with_color, render_cli_error, render_dry_run_notice,
+    render_gitignore_phase_with_color, render_mcp_phase, render_mcp_summary_with_color,
+    render_revert_phase_with_color, render_revert_summary_with_color, render_sync_phase_with_color,
+    stderr_use_color,
 };
 
 fn should_spawn_update_check(command: &Commands) -> bool {
@@ -326,7 +328,11 @@ enum Commands {
 }
 
 fn main() {
-    if let Err(error) = run() {
+    let cli = Cli::parse();
+    let log_format = cli.log_format;
+    if let Err(error) = run(cli) {
+        let rendered = render_cli_error(&error, log_format, stderr_use_color());
+        let _ = writeln!(std::io::stderr(), "{rendered}");
         let exit_code = error
             .downcast_ref::<AuditExitError>()
             .map(AuditExitError::exit_code)
@@ -340,15 +346,14 @@ fn main() {
     }
 }
 
-fn run() -> Result<()> {
+fn run(cli: Cli) -> Result<()> {
     // Initialize tracing subscriber for structured logging. Respects RUST_LOG env var.
-    let cli = Cli::parse();
     agentsync::logging::init_logging(cli.log_format, cli.log_level);
     if should_spawn_update_check(&cli.command) {
         agentsync::update_check::spawn();
     }
 
-    let result = match cli.command {
+    match cli.command {
         Commands::Skill { cmd, project_root } => run_in_root_span("skill", || {
             let root =
                 current_project_root(project_root, || env::current_dir().map_err(Into::into))?;
@@ -486,11 +491,7 @@ fn run() -> Result<()> {
             run_dev_bench(args)?;
             Ok(())
         }),
-    };
-    if let Err(error) = &result {
-        tracing::error!(error = %error, "Command failed");
     }
-    result
 }
 
 /// Run `f` inside a root span named `agentsync` that records `outcome`
