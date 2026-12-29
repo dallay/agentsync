@@ -11,8 +11,12 @@ const LOCK: &str = include_str!("fixtures/apm/apm.lock.yaml");
 const PIN: &str = "1111111111111111111111111111111111111111";
 
 fn project(lock: &str) -> TempDir {
+    project_with_manifest(MANIFEST, lock)
+}
+
+fn project_with_manifest(manifest: &str, lock: &str) -> TempDir {
     let dir = tempdir().unwrap();
-    fs::write(dir.path().join("apm.yml"), MANIFEST).unwrap();
+    fs::write(dir.path().join("apm.yml"), manifest).unwrap();
     fs::write(dir.path().join("apm.lock.yaml"), lock).unwrap();
     dir
 }
@@ -194,6 +198,74 @@ fn separates_hosts_virtual_paths_dev_groups_and_immutable_refs() {
         fs::write(&path, wrong).unwrap();
         assert!(!report(&dir)["findings"].as_array().unwrap().is_empty());
     }
+}
+
+#[test]
+fn matches_scp_sources_and_inline_virtual_paths() {
+    for (source, lock_entry) in [
+        (
+            "git@gitlab.com:example/tools.git",
+            "repo_url: example/tools\n    host: gitlab.com",
+        ),
+        (
+            "github.com/example/tools/skills/review",
+            "repo_url: example/tools\n    virtual_path: skills/review",
+        ),
+    ] {
+        let manifest =
+            format!("name: demo\nversion: '1.0.0'\ndependencies:\n  apm:\n    - '{source}'\n");
+        let lock = format!(
+            "lockfile_version: '4'\ndependencies:\n  - {lock_entry}\n    resolved_commit: '{PIN}'\n    depth: 1\n"
+        );
+        let dir = project_with_manifest(&manifest, &lock);
+        assert_eq!(report(&dir)["findings"], serde_json::json!([]), "{source}");
+    }
+}
+
+#[test]
+fn reports_conflicting_inline_and_explicit_refs() {
+    let manifest = "name: demo\nversion: '1.0.0'\ndependencies:\n  apm:\n    - git: example/tools#release\n      ref: main\n      skills: [review]\n";
+    let value = report(&project_with_manifest(manifest, LOCK));
+
+    assert!(
+        value["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding["code"] == "ref-mismatch")
+    );
+}
+
+#[test]
+fn accepts_uppercase_commit_selectors() {
+    let commit = format!("{}abcd", "abcdef".repeat(6));
+    let lock = LOCK.replace(PIN, &commit);
+    let manifest = format!(
+        "name: demo\nversion: '1.0.0'\ndependencies:\n  apm:\n    - git: 'example/tools#{commit}'\n      ref: '{}'\n      skills: [review]\n",
+        commit.to_ascii_uppercase()
+    );
+    let value = report(&project_with_manifest(&manifest, &lock));
+
+    assert_eq!(value["findings"], serde_json::json!([]));
+}
+
+#[test]
+fn resolves_virtual_package_parents_by_full_key() {
+    let lock = LOCK
+        .replacen(
+            "repo_url: https://github.com/example/tools",
+            "repo_url: https://github.com/example/tools\n    virtual_path: subdir",
+            1,
+        )
+        .replace(
+            "resolved_by: example/tools",
+            "resolved_by: example/tools/subdir",
+        );
+    let manifest = "name: demo\nversion: '1.0.0'\ndependencies:\n  apm:\n    - git: example/tools\n      path: subdir\n      ref: main\n      skills: [review]\n";
+    let value = report(&project_with_manifest(manifest, &lock));
+
+    assert_eq!(value["dependencies"][1]["parent"], 0);
+    assert_eq!(value["findings"], serde_json::json!([]));
 }
 
 #[test]

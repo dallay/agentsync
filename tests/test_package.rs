@@ -132,6 +132,47 @@ fn native_requires_matching_environment_receipt() {
 }
 
 #[test]
+fn native_inspection_without_selected_plugins_does_not_require_plugin_lock() {
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join(".agents")).unwrap();
+    EnvLock::default().save(dir.path()).unwrap();
+
+    let report = json(run(dir.path(), &["inspect"]));
+    assert_eq!(report["packages"], serde_json::json!([]));
+}
+
+#[test]
+fn native_inspection_with_selected_plugin_requires_plugin_lock() {
+    let dir = tempdir().unwrap();
+    native(dir.path());
+    fs::remove_file(dir.path().join(".agents/plugins.lock.toml")).unwrap();
+
+    let out = run(dir.path(), &["inspect"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn apm_package_ids_distinguish_development_dependencies() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("apm.yml"),
+        "name: demo\nversion: '1.0.0'\ndependencies:\n  apm:\n    - git: example/tools\n      ref: main\ndevDependencies:\n  apm:\n    - git: example/tools\n      ref: main\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("apm.lock.yaml"),
+        "lockfile_version: '4'\ndependencies:\n  - repo_url: example/tools\n    resolved_ref: main\n    resolved_commit: '1111111111111111111111111111111111111111'\n    depth: 1\n  - repo_url: example/tools\n    resolved_ref: main\n    resolved_commit: '1111111111111111111111111111111111111111'\n    depth: 1\n    is_dev: true\n",
+    )
+    .unwrap();
+
+    let report = json(run(dir.path(), &["inspect", "--apm"]));
+    let packages = report["packages"].as_array().unwrap();
+    assert_eq!(packages.len(), 2);
+    assert_ne!(packages[0]["id"], packages[1]["id"]);
+}
+
+#[test]
 fn plans_shared_dependencies_once_before_both_parents() {
     let dir = tempdir().unwrap();
     let root = dir.path();
