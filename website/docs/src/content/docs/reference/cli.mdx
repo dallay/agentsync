@@ -653,7 +653,7 @@ agentsync apm inspect --project-root ./demo --json
 
 Inspect the project's `apm.yml` offline. This reads a subset of the Microsoft APM
 1.0.2 manifest format. It never installs dependencies, runs scripts, contacts MCP
-servers or reads lockfiles. No AgentSync configuration is required.
+servers or reads lockfiles by default. No AgentSync configuration is required.
 
 JSON schema 1 returns `mappings` with a safe field location, state and optional
 canonical target. `equivalent` covers only a recognized ID. `lossy` flags a partial
@@ -666,6 +666,35 @@ Exit 1 indicates an unreadable or rejected manifest. Use a single UTF-8 document
 (up to 256 KiB) with string name and version. Duplicate keys, anchors, aliases,
 symlinked manifests and unsafe relative paths are rejected. This is a portability
 report, not full schema validation or proof of package integrity.
+
+#### Compare the APM lock
+
+```bash
+agentsync apm inspect --lock --json
+agentsync apm inspect --lock --lock-sha256 "$EXPECTED_SHA256"
+```
+
+With `--lock`, read `apm.lock.yaml` next to the manifest. Each file has the same
+256 KiB limit. Supported lock versions are the strings `"1"`, `"2"` and `"4"`.
+Without this flag the lock is ignored, even when it is malformed.
+
+The version 1 JSON report nests the original `manifest` report. Each row in
+`dependencies` has an origin, depth, optional Git commit, declaration location
+and a zero-based parent index when unambiguous. Depth 0 means the project,
+1 a direct dependency and higher values a transitive dependency. URLs and
+MCP credentials are omitted. Git comparisons use the manifest's `default_host`
+or github.com, virtual paths, development scope, refs and selected skills.
+MCP comparison covers declared names only. Local paths are compared as text, without opening them. Missing local content
+hashes are flagged. Registry sources are reported as unsupported. No resolver, package content or deployment paths
+are accessed.
+
+Exit 0 means the report was generated. Check `findings` for missing pins,
+unmatched declarations, changed refs or incomplete evidence. Exit 1 covers
+unreadable inputs, unsupported versions, malformed revisions or hashes and
+digest mismatches. Hash syntax alone cannot detect a valid-looking replacement.
+Supply 64 lowercase hex digits from an independently trusted source to check
+the exact lock bytes, including line endings. `digest_checked` refers only to
+this comparison. A match does not establish package integrity or ownership.
 
 ### `mcp search`
 

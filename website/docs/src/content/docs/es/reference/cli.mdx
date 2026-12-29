@@ -596,7 +596,7 @@ agentsync apm inspect --project-root ./demo --json
 
 Inspecciona el archivo `apm.yml` del proyecto sin conexión. Lee un subconjunto del
 formato de Microsoft APM 1.0.2. No instala dependencias, ejecuta scripts, contacta
-con servidores MCP ni lee archivos de bloqueo. Funciona sin configurar AgentSync.
+con servidores MCP ni lee archivos de bloqueo por defecto. Funciona sin configurar AgentSync.
 
 El esquema JSON 1 devuelve `mappings` con la posición del campo, el estado y, si
 se reconoce, el identificador canónico. `equivalent` se refiere solo al
@@ -610,6 +610,38 @@ El código 1 indica que no se pudo leer o aceptar el manifiesto. Usa un document
 UTF-8 de hasta 256 KiB con nombre y versión de tipo texto. Se rechazan claves
 duplicadas, anclas, alias, manifiestos enlazados y rutas relativas inseguras.
 El informe no valida el esquema completo ni verifica la integridad del paquete.
+
+#### Comparar el archivo de bloqueo de APM
+
+```bash
+agentsync apm inspect --lock --json
+agentsync apm inspect --lock --lock-sha256 "$EXPECTED_SHA256"
+```
+
+Con `--lock` también se lee `apm.lock.yaml` junto al manifiesto. El límite es
+de 256 KiB por archivo. Se admiten las versiones de tipo texto `"1"`, `"2"` y
+`"4"`. Sin esta opción se ignora el archivo de bloqueo aunque esté dañado.
+
+El informe JSON de versión 1 incluye el informe original en `manifest`. Cada
+entrada de `dependencies` indica origen y profundidad. Cuando hay información
+suficiente, incluye el commit Git, la posición de la declaración y el índice
+del padre, que empieza en cero. La profundidad 0 corresponde al proyecto, 1 a
+una dependencia directa y los valores mayores a dependencias transitivas.
+Se omiten las URL y credenciales MCP. Para Git se comparan el `default_host`
+del manifiesto o github.com, las subrutas, el ámbito de desarrollo, las
+referencias y las skills seleccionadas. Para MCP solo se comparan nombres.
+Las rutas locales se comparan como texto, sin abrirlas. Se avisa si falta el
+hash del contenido local. Los orígenes de registro figuran como incompatibles. No se
+resuelven paquetes ni se leen sus archivos o rutas de despliegue.
+
+El código 0 indica que se generó el informe. Consulta `findings` para detectar
+revisiones ausentes, declaraciones sin correspondencia, referencias distintas
+o información incompleta. El código 1 indica errores de lectura, versión,
+formato de revisiones o hashes, o diferencias con el SHA-256 esperado.
+Para detectar cambios que mantienen el formato, aporta 64 dígitos hexadecimales
+en minúsculas desde una fuente de confianza independiente. `digest_checked`
+solo indica la comparación de los bytes del archivo, incluidos los saltos de
+línea. No verifica el contenido ni la propiedad de los paquetes.
 
 ### `mcp search`
 

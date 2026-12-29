@@ -149,6 +149,12 @@ fn parse_log_level(s: &str) -> Result<LevelFilter, String> {
 enum ApmCommand {
     /// Report portability of apm.yml without installing packages.
     Inspect {
+        /// Compare the manifest with apm.lock.yaml.
+        #[arg(long)]
+        lock: bool,
+        /// Require the exact SHA-256 of apm.lock.yaml from a trusted source.
+        #[arg(long, requires = "lock")]
+        lock_sha256: Option<String>,
         #[arg(long)]
         json: bool,
         #[arg(long, default_value = ".")]
@@ -396,8 +402,25 @@ fn run(cli: Cli) -> Result<()> {
 
     match cli.command {
         Commands::Apm {
-            cmd: ApmCommand::Inspect { json, project_root },
+            cmd:
+                ApmCommand::Inspect {
+                    json,
+                    project_root,
+                    lock,
+                    lock_sha256,
+                },
         } => run_in_root_span("apm", || {
+            if lock {
+                let report = agentsync::apm::lock::inspect(&project_root, lock_sha256.as_deref())?;
+                let mut out = std::io::stdout().lock();
+                if json {
+                    serde_json::to_writer(&mut out, &report)?;
+                    writeln!(out)?;
+                } else {
+                    write!(out, "{report}")?;
+                }
+                return Ok(());
+            }
             let report = agentsync::apm::inspect(&project_root)?;
             let mut out = std::io::stdout().lock();
             if json {
