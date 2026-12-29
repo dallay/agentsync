@@ -6,15 +6,31 @@ use agentsync::{Linker, McpSyncOptions};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::PathBuf;
 use std::process::Command;
 use tempfile::TempDir;
 
-fn agentsync_bin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_agentsync"))
+struct ProjectFixture(TempDir);
+
+impl ProjectFixture {
+    fn path(&self) -> PathBuf {
+        self.0.path().join("project")
+    }
+
+    fn data_root(&self) -> PathBuf {
+        self.0.path().join("local-data")
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_agentsync"));
+        // Each fixture owns its journal and lock directories, outside the project root.
+        command.env("AGENTSYNC_DATA_DIR", self.data_root());
+        command
+    }
 }
 
-fn setup_project(config_toml: &str) -> TempDir {
-    let temp = TempDir::new().unwrap();
+fn setup_project(config_toml: &str) -> ProjectFixture {
+    let temp = ProjectFixture(TempDir::new().unwrap());
     let agents_dir = temp.path().join(".agents");
     fs::create_dir_all(&agents_dir).unwrap();
     fs::write(agents_dir.join("AGENTS.md"), "# Agent Instructions\n").unwrap();
@@ -53,7 +69,8 @@ type = "symlink"
 "#,
     );
 
-    let output = agentsync_bin()
+    let output = temp
+        .command()
         .args(["apply", "--path"])
         .arg(temp.path())
         .arg("--no-gitignore")
@@ -99,7 +116,8 @@ enabled = true
 "#,
     );
 
-    let output = agentsync_bin()
+    let output = temp
+        .command()
         .args(["apply", "--path"])
         .arg(temp.path())
         .arg("--no-gitignore")
@@ -151,7 +169,8 @@ headers = { X-Agent = "claude" }
 "#,
     );
 
-    let output = agentsync_bin()
+    let output = temp
+        .command()
         .args(["apply", "--path"])
         .arg(temp.path())
         .arg("--no-gitignore")
@@ -218,7 +237,8 @@ type = "symlink"
 "#,
     );
 
-    let output = agentsync_bin()
+    let output = temp
+        .command()
         .args(["apply", "--path"])
         .arg(temp.path())
         .args(["--no-gitignore", "--no-mcp"])
@@ -274,7 +294,8 @@ merge_strategy = "merge"
     )
     .unwrap();
 
-    let output = agentsync_bin()
+    let output = temp
+        .command()
         .args(["apply", "--path"])
         .arg(temp.path())
         .args(["--no-gitignore", "--mcp-overwrite"])
@@ -303,7 +324,8 @@ source_dir = "."
 "#,
     );
 
-    let output = agentsync_bin()
+    let output = temp
+        .command()
         .args(["apply", "--path"])
         .arg(temp.path())
         .args(["--no-mcp", "--mcp-overwrite"])
@@ -345,7 +367,8 @@ args = ["--commandcode"]
 "#,
     );
 
-    let output = agentsync_bin()
+    let output = temp
+        .command()
         .args(["apply", "--path"])
         .arg(temp.path())
         .arg("--no-gitignore")
@@ -392,7 +415,8 @@ merge_strategy = "merge"
 "#,
     );
 
-    let output = agentsync_bin()
+    let output = temp
+        .command()
         .args(["apply", "--path"])
         .arg(temp.path())
         .arg("--no-gitignore")
@@ -435,7 +459,8 @@ args = ["--shared"]
 "#,
     );
 
-    let output = agentsync_bin()
+    let output = temp
+        .command()
         .args(["apply", "--path"])
         .arg(temp.path())
         .arg("--no-gitignore")
@@ -523,7 +548,8 @@ args = ["--claude-arg"]
         "{\n  \"mcpServers\": {\n    \"custom\": {\n      \"command\": \"echo\"\n    }\n  }\n}\n";
     fs::write(temp.path().join(".mcp.json"), pre_existing).unwrap();
 
-    let apply_out = agentsync_bin()
+    let apply_out = temp
+        .command()
         .args(["apply", "--path"])
         .arg(temp.path())
         .arg("--no-gitignore")
@@ -543,7 +569,16 @@ args = ["--claude-arg"]
     );
     assert!(after_apply["mcpServers"]["custom"].is_object());
 
-    let revert_out = agentsync_bin()
+    let ownership_root = temp.data_root().join("agentsync/mcp-ownership");
+    let states = fs::read_dir(ownership_root)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(states.len(), 1);
+    assert!(states[0].path().join("ownership.json").is_file());
+
+    let revert_out = temp
+        .command()
         .args(["revert", "--path"])
         .arg(temp.path())
         .output()
