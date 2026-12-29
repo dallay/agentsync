@@ -507,18 +507,12 @@ impl PluginManager {
         for locked in selections.values() {
             let root = match locked.source.kind {
                 LockedSourceKind::Local => {
-                    let location = Path::new(&locked.source.location);
-                    ensure!(
-                        !is_absolute_path(&locked.source.location),
-                        "locked local plugin source must be relative"
-                    );
                     let config_dir = self.config_path.parent().unwrap_or_else(|| Path::new("."));
-                    ensure_local_source_has_no_symlinks(
+                    resolve_trusted_local_source_dir(
                         &self.project_root,
                         config_dir,
                         &locked.source.location,
-                    )?;
-                    config_dir.join(location)
+                    )?
                 }
                 LockedSourceKind::Git => self.git_source_cache_path(&locked.source)?,
             };
@@ -636,19 +630,12 @@ impl PluginManager {
         for (key, locked) in selected {
             let source_root = match locked.source.kind {
                 LockedSourceKind::Local => {
-                    ensure!(
-                        !is_absolute_path(&locked.source.location)
-                            && !locked.source.location.contains("://")
-                            && !locked.source.location.contains(':'),
-                        "locked local plugin source must be relative"
-                    );
                     let config_dir = self.config_path.parent().unwrap_or_else(|| Path::new("."));
-                    ensure_local_source_has_no_symlinks(
+                    resolve_trusted_local_source_dir(
                         &self.project_root,
                         config_dir,
                         &locked.source.location,
-                    )?;
-                    config_dir.join(&locked.source.location)
+                    )?
                 }
                 LockedSourceKind::Git => self.git_source_cache_path(&locked.source)?,
             };
@@ -1180,7 +1167,13 @@ impl PluginManager {
             .marketplaces
             .get(&selection.marketplace)
             .with_context(|| format!("unknown plugin marketplace: {}", selection.marketplace))?;
-        let source = resolve_marketplace_source_async(&self.config_path, marketplace, true).await?;
+        let source = resolve_marketplace_source_async(
+            &self.project_root,
+            &self.config_path,
+            marketplace,
+            true,
+        )
+        .await?;
         let discovered = discover_plugin(source.root(), &selection.marketplace, &selection.plugin)?;
         ensure!(
             discovered.unsupported_components.is_empty(),
@@ -1299,27 +1292,12 @@ impl PluginManager {
     fn materialize_source(&self, source: &LockedSource) -> Result<ResolvedSource> {
         match source.kind {
             LockedSourceKind::Local => {
-                ensure!(
-                    !is_absolute_path(&source.location)
-                        && !source.location.contains("://")
-                        && !source.location.contains(':'),
-                    "locked local plugin source must be a relative path: {}",
-                    source.location
-                );
-                let root = self
-                    .config_path
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .join(&source.location)
-                    .canonicalize()
-                    .with_context(|| {
-                        format!("plugin source is unavailable: {}", source.location)
-                    })?;
-                ensure!(
-                    root.is_dir(),
-                    "plugin local source is not a directory: {}",
-                    root.display()
-                );
+                let config_dir = self.config_path.parent().unwrap_or_else(|| Path::new("."));
+                let root = resolve_trusted_local_source_dir(
+                    &self.project_root,
+                    config_dir,
+                    &source.location,
+                )?;
                 let actual = format!("local:{}", hash_tree(&root)?);
                 ensure!(
                     actual == source.revision,
@@ -1776,18 +1754,22 @@ impl Drop for ResolvedMarketplaceSource {
 
 #[cfg(test)]
 fn resolve_marketplace_source(
+    project_root: &Path,
     config_path: &Path,
     marketplace: &MarketplaceConfig,
     allow_network: bool,
 ) -> Result<ResolvedMarketplaceSource> {
+    let project_root = project_root.to_path_buf();
     let config_path = config_path.to_path_buf();
     let marketplace = marketplace.clone();
     run_async(move || async move {
-        resolve_marketplace_source_async(&config_path, &marketplace, allow_network).await
+        resolve_marketplace_source_async(&project_root, &config_path, &marketplace, allow_network)
+            .await
     })
 }
 
 async fn resolve_marketplace_source_async(
+    project_root: &Path,
     config_path: &Path,
     marketplace: &MarketplaceConfig,
     allow_network: bool,
@@ -1801,21 +1783,8 @@ async fn resolve_marketplace_source_async(
         bail!("file:// plugin marketplace sources are not supported");
     }
     if is_local_source(source) {
-        ensure!(
-            !is_absolute_path(source) && !source.contains(':'),
-            "absolute plugin marketplace paths are not allowed"
-        );
-        let root = config_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(source)
-            .canonicalize()
-            .with_context(|| format!("plugin marketplace source is unavailable: {source}"))?;
-        ensure!(
-            root.is_dir(),
-            "plugin marketplace source is not a directory: {}",
-            root.display()
-        );
+        let config_dir = config_path.parent().unwrap_or_else(|| Path::new("."));
+        let root = resolve_trusted_local_source_dir(project_root, config_dir, source)?;
         let revision = format!("local:{}", hash_tree(&root)?);
         return Ok(ResolvedMarketplaceSource {
             root,
@@ -2758,6 +2727,75 @@ fn ensure_regular_file_without_symlink(path: &Path) -> Result<bool> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.into()),
     }
+}
+
+fn resolve_trusted_local_source_dir(
+    project_root: &Path,
+    config_dir: &Path,
+    location: &str,
+) -> Result<PathBuf> {
+    ensure!(
+        !location.trim().is_empty(),
+        "local plugin source must not be empty"
+    );
+    ensure!(
+        !is_absolute_path(location) && !location.contains("://") && !location.contains(':'),
+        "local plugin source must be a relative path: {location}"
+    );
+    ensure_local_source_has_no_symlinks(project_root, config_dir, location)?;
+
+    let candidate = config_dir.join(location);
+    let metadata = fs::symlink_metadata(&candidate)
+        .map_err(|error| {
+            let missing = error.kind() == std::io::ErrorKind::NotFound;
+            let error = anyhow::Error::new(error);
+            if missing {
+                error.context(PluginInspectError::MissingSnapshot)
+            } else {
+                error
+            }
+        })
+        .with_context(|| {
+            format!(
+                "failed to read local plugin source metadata: {}",
+                candidate.display()
+            )
+        })?;
+    ensure!(
+        !metadata.file_type().is_symlink(),
+        "local plugin source contains a symlink"
+    );
+    ensure!(
+        metadata.is_dir(),
+        "local plugin source is not a directory: {}",
+        candidate.display()
+    );
+
+    let canonical_project_root = project_root.canonicalize().with_context(|| {
+        format!(
+            "failed to canonicalize project root: {}",
+            project_root.display()
+        )
+    })?;
+    let canonical_root = candidate
+        .canonicalize()
+        .with_context(|| format!("local plugin source is unavailable: {location}"))?;
+    ensure!(
+        canonical_root.starts_with(&canonical_project_root),
+        "local plugin source escaped project boundary"
+    );
+    let canonical_metadata = fs::symlink_metadata(&canonical_root).with_context(|| {
+        format!(
+            "failed to read local plugin source metadata: {}",
+            canonical_root.display()
+        )
+    })?;
+    ensure!(
+        canonical_metadata.is_dir() && !canonical_metadata.file_type().is_symlink(),
+        "local plugin source is not a trusted directory: {}",
+        canonical_root.display()
+    );
+    Ok(canonical_root)
 }
 
 fn ensure_local_source_has_no_symlinks(
@@ -3942,16 +3980,31 @@ plugin = "engineering"
             }],
         };
         let manager = PluginManager::new(project.path().to_path_buf(), config_path, config);
-        manager
+        let add_error = manager
             .add(&PluginSelection {
                 marketplace: "internal".to_string(),
                 plugin: "engineering".to_string(),
             })
+            .unwrap_err();
+        assert!(format!("{add_error:#}").contains("local plugin source contains a symlink"));
+
+        let crafted_source = ResolvedMarketplaceSource {
+            root: source_root.clone(),
+            locked_source: LockedSource {
+                kind: LockedSourceKind::Local,
+                location: "../marketplace-link/marketplace".to_string(),
+                revision: format!("local:{}", hash_tree(&source_root).unwrap()),
+            },
+            temp: None,
+        };
+        let discovered = discover_plugin(&source_root, "internal", "engineering").unwrap();
+        let locked = discovered
+            .to_locked_plugin("internal", "engineering", &crafted_source)
             .unwrap();
-        let lock = PluginLock::load(&manager.lock_path().unwrap()).unwrap();
-        let locked = lock.plugins.get("internal/engineering").unwrap();
-        assert_eq!(locked.source.kind, LockedSourceKind::Local);
-        assert_eq!(locked.source.location, "../marketplace-link/marketplace");
+        let mut lock = PluginLock::default();
+        lock.plugins
+            .insert("internal/engineering".to_string(), locked);
+        lock.save_atomic(&manager.lock_path().unwrap()).unwrap();
 
         let error = manager.inspect_status_report_read_only().unwrap_err();
 
@@ -3966,6 +4019,23 @@ plugin = "engineering"
         copy_tree(&marketplace_fixture(), &source_root);
         let config_path = project_root.join(".agents/agentsync.toml");
         fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        fs::write(
+            &config_path,
+            r#"
+[plugins]
+enabled = true
+lockfile = "plugins.lock.toml"
+
+[plugins.marketplaces.internal]
+source = "../../outside"
+reference = "main"
+
+[[plugins.selections]]
+marketplace = "internal"
+plugin = "engineering"
+"#,
+        )
+        .unwrap();
         let selection = PluginSelection {
             marketplace: "internal".to_string(),
             plugin: "engineering".to_string(),
@@ -3984,7 +4054,26 @@ plugin = "engineering"
             selections: vec![selection.clone()],
         };
         let manager = PluginManager::new(project_root, config_path, config);
-        manager.add(&selection).unwrap();
+        let add_error = manager.add(&selection).unwrap_err();
+        assert!(format!("{add_error:#}").contains("project boundary"));
+
+        let crafted_source = ResolvedMarketplaceSource {
+            root: source_root.clone(),
+            locked_source: LockedSource {
+                kind: LockedSourceKind::Local,
+                location: "../../outside".to_string(),
+                revision: format!("local:{}", hash_tree(&source_root).unwrap()),
+            },
+            temp: None,
+        };
+        let discovered = discover_plugin(&source_root, "internal", "engineering").unwrap();
+        let locked = discovered
+            .to_locked_plugin("internal", "engineering", &crafted_source)
+            .unwrap();
+        let mut lock = PluginLock::default();
+        lock.plugins
+            .insert("internal/engineering".to_string(), locked);
+        lock.save_atomic(&manager.lock_path().unwrap()).unwrap();
 
         let error = manager.inspect_audit_snapshots_read_only(None).unwrap_err();
 
@@ -4208,29 +4297,34 @@ plugin = "engineering"
             source: "../marketplace".to_string(),
             reference: None,
         };
-        assert!(resolve_marketplace_source(&config_path, &local, false).is_err());
+        assert!(resolve_marketplace_source(temp.path(), &config_path, &local, false).is_err());
         let marketplace_file = temp.path().join("marketplace-file");
         fs::write(&marketplace_file, "not a directory").unwrap();
         let local_file = MarketplaceConfig {
             source: "../marketplace-file".to_string(),
             reference: None,
         };
-        assert!(resolve_marketplace_source(&config_path, &local_file, true).is_err());
+        assert!(resolve_marketplace_source(temp.path(), &config_path, &local_file, true).is_err());
         let missing_reference = MarketplaceConfig {
             source: "https://github.com/example/repo".to_string(),
             reference: None,
         };
-        assert!(resolve_marketplace_source(&config_path, &missing_reference, true).is_err());
+        assert!(
+            resolve_marketplace_source(temp.path(), &config_path, &missing_reference, true)
+                .is_err()
+        );
         let blocked_network = MarketplaceConfig {
             source: "https://gitlab.com/example/repo".to_string(),
             reference: Some("main".to_string()),
         };
-        assert!(resolve_marketplace_source(&config_path, &blocked_network, false).is_err());
+        assert!(
+            resolve_marketplace_source(temp.path(), &config_path, &blocked_network, false).is_err()
+        );
         let file_url = MarketplaceConfig {
             source: "file://../marketplace".to_string(),
             reference: None,
         };
-        assert!(resolve_marketplace_source(&config_path, &file_url, true).is_err());
+        assert!(resolve_marketplace_source(temp.path(), &config_path, &file_url, true).is_err());
 
         assert!(
             validate_source(&LockedSource {
@@ -4257,6 +4351,107 @@ plugin = "engineering"
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn resolve_marketplace_source_enforces_project_boundary_and_symlinks() {
+        let workspace = TempDir::new().unwrap();
+        let project_root = workspace.path().join("project");
+        let outside = workspace.path().join("outside-marketplace");
+        let inside = project_root.join("marketplace");
+        copy_tree(&marketplace_fixture(), &outside);
+        copy_tree(&marketplace_fixture(), &inside);
+
+        let config_path = project_root.join(".agents/agentsync.toml");
+        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+
+        let valid = MarketplaceConfig {
+            source: "../marketplace".to_string(),
+            reference: None,
+        };
+        let resolved =
+            resolve_marketplace_source(&project_root, &config_path, &valid, false).unwrap();
+        assert_eq!(resolved.root(), inside.canonicalize().unwrap());
+
+        let traversal = MarketplaceConfig {
+            source: "../../outside-marketplace".to_string(),
+            reference: None,
+        };
+        let error = resolve_marketplace_source(&project_root, &config_path, &traversal, false)
+            .err()
+            .expect("traversal source should be rejected");
+        assert!(format!("{error:#}").contains("local plugin source escaped project boundary"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&outside, project_root.join(".agents/linked-mp")).unwrap();
+            let symlinked = MarketplaceConfig {
+                source: "linked-mp".to_string(),
+                reference: None,
+            };
+            let error = resolve_marketplace_source(&project_root, &config_path, &symlinked, false)
+                .err()
+                .expect("symlinked source should be rejected");
+            assert!(format!("{error:#}").contains("local plugin source contains a symlink"));
+        }
+    }
+
+    #[test]
+    fn materialize_source_enforces_project_boundary_and_symlinks() {
+        let workspace = TempDir::new().unwrap();
+        let project_root = workspace.path().join("project");
+        let outside = workspace.path().join("outside-marketplace");
+        let inside = project_root.join("marketplace");
+        copy_tree(&marketplace_fixture(), &outside);
+        copy_tree(&marketplace_fixture(), &inside);
+
+        let config_path = project_root.join(".agents/agentsync.toml");
+        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        let manager = PluginManager::new(
+            project_root.clone(),
+            config_path,
+            PluginsConfig {
+                enabled: true,
+                ..PluginsConfig::default()
+            },
+        );
+
+        let valid = LockedSource {
+            kind: LockedSourceKind::Local,
+            location: "../marketplace".to_string(),
+            revision: format!("local:{}", hash_tree(&inside).unwrap()),
+        };
+        let resolved = manager.materialize_source(&valid).unwrap();
+        assert_eq!(resolved.root(), inside.canonicalize().unwrap());
+
+        let outside_revision = format!("local:{}", hash_tree(&outside).unwrap());
+        let traversal = LockedSource {
+            kind: LockedSourceKind::Local,
+            location: "../../outside-marketplace".to_string(),
+            revision: outside_revision.clone(),
+        };
+        let error = manager
+            .materialize_source(&traversal)
+            .err()
+            .expect("traversal locked source should be rejected");
+        assert!(format!("{error:#}").contains("local plugin source escaped project boundary"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&outside, project_root.join(".agents/linked-mp")).unwrap();
+            let symlinked = LockedSource {
+                kind: LockedSourceKind::Local,
+                location: "linked-mp".to_string(),
+                revision: outside_revision,
+            };
+            let error = manager
+                .materialize_source(&symlinked)
+                .err()
+                .expect("symlinked locked source should be rejected");
+            assert!(format!("{error:#}").contains("local plugin source contains a symlink"));
+        }
     }
 
     #[test]
