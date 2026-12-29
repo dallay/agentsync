@@ -180,6 +180,14 @@ enum PackageCommand {
     Inspect(PackageArgs),
     /// Order pinned dependencies offline without installing them.
     Plan(PackageArgs),
+    /// Restore a missing native skills directory from verified local snapshots.
+    Install {
+        /// Require existing pins. No network or lock updates.
+        #[arg(long, required = true)]
+        frozen: bool,
+        #[arg(long, default_value = ".")]
+        project_root: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -442,6 +450,18 @@ fn run(cli: Cli) -> Result<()> {
                 &agentsync::package::inspect(&args.project_root, args.apm)?,
                 args.json,
             ),
+            PackageCommand::Install {
+                project_root,
+                frozen,
+            } => {
+                anyhow::ensure!(frozen, "Installation requires --frozen");
+                let count = agentsync::package::install_frozen(&project_root)?;
+                writeln!(
+                    std::io::stdout().lock(),
+                    "Restored skills from {count} locked packages"
+                )?;
+                Ok(())
+            }
             PackageCommand::Plan(args) => print_package(
                 &agentsync::package::plan(&args.project_root, args.apm)?,
                 args.json,
@@ -1548,7 +1568,7 @@ mod tests {
     #[test]
     fn update_check_decision_matches_command_contract() {
         // Offline, read-only, and dry-run commands must avoid the background update check.
-        let cases: [(&[&str], bool); 63] = [
+        let cases: [(&[&str], bool); 64] = [
             (&["agentsync", "mcp", "search", "github", "--json"], false),
             (&["agentsync", "apply"], true),
             (&["agentsync", "apply", "--offline"], false),
@@ -1562,6 +1582,7 @@ mod tests {
             (&["agentsync", "status"], true),
             (&["agentsync", "doctor"], true),
             (&["agentsync", "doctor", "--mcp", "--json"], false),
+            (&["agentsync", "package", "install", "--frozen"], false),
             (&["agentsync", "package", "inspect"], false),
             (&["agentsync", "package", "plan", "--apm"], false),
             (&["agentsync", "apm", "inspect"], false),

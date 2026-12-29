@@ -1,4 +1,6 @@
 //! Read-only package evidence. Raw provenance stays internal and conveys no ownership.
+mod frozen;
+pub use frozen::install_frozen;
 mod resolver;
 use crate::diagnostics::open_root_directory;
 use crate::lock::{EnvLock, LockCategory, fingerprint};
@@ -66,8 +68,11 @@ fn native(root: &Path) -> Result<Graph> {
         &crate::apm::read_input(&dir, crate::lock::ENV_LOCK_FILE)?,
         &EnvLock::lockfile_path(root),
     )?;
-    let mut plugins: PluginLock =
-        toml::from_str(&crate::apm::read_input(&dir, "plugins.lock.toml")?)?;
+    let plugins: PluginLock = toml::from_str(&crate::apm::read_input(&dir, "plugins.lock.toml")?)?;
+    native_graph(&env, plugins)
+}
+
+fn native_graph(env: &EnvLock, mut plugins: PluginLock) -> Result<Graph> {
     plugins.validate()?;
     let mut nodes = Vec::new();
     for receipt in env.entries.get(&LockCategory::Plugin).into_iter().flatten() {

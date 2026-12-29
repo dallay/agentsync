@@ -14,7 +14,7 @@ const MAX_EDGES: usize = 8192;
 #[derive(Serialize)]
 pub struct Plan {
     schema_version: u8,
-    order: Vec<String>,
+    pub(super) order: Vec<String>,
 }
 
 impl fmt::Display for Plan {
@@ -70,7 +70,7 @@ fn locked_version(node: &Node) -> Option<&str> {
     }
 }
 
-fn resolve(graph: &Graph) -> Result<Plan> {
+pub(super) fn resolve(graph: &Graph) -> Result<Plan> {
     ensure!(graph.nodes.len() <= MAX_ROWS, "Package row limit exceeded");
     let mut unique: BTreeMap<&str, &Node> = BTreeMap::new();
     let mut parents: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();

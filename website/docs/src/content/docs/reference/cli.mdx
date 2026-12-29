@@ -688,6 +688,22 @@ Exit 0 returns the complete order. Missing receipts, conflicts, cycles,
 unsupported constraints or more than 2,048 rows or 8,192 edges fail with
 exit 1 and no partial plan.
 
+### `package install --frozen`
+
+```bash
+agentsync package install --frozen --project-root ./demo
+```
+
+On Linux and macOS, restore a missing `.agents/skills` from trusted local or
+cached native plugins selected in `.agents/agentsync.toml`. Both default locks
+(`agentsync.lock.json` v2 and `plugins.lock.toml` v1) must be present in
+`.agents/`. Plugins must reproduce the entire locked skill inventory.
+
+Use a temporary directory on the same filesystem as the project. AgentSync
+verifies the staged inventory before publishing it atomically. Drift or an
+existing destination causes exit 1. The command leaves locks unchanged,
+does not activate agents and cannot install APM packages.
+
 ### `apm inspect`
 
 ```bash

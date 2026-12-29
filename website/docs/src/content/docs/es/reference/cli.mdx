@@ -632,6 +632,22 @@ paquetes. El código 0 devuelve el orden completo. Las entradas ausentes,
 conflictos, ciclos, restricciones incompatibles o más de 2048 filas u 8192
 aristas producen el código 1 sin emitir un plan parcial.
 
+### `package install --frozen`
+
+```bash
+agentsync package install --frozen --project-root ./demo
+```
+
+En Linux y macOS, restaura `.agents/skills` si falta, usando los plugins nativos
+de confianza seleccionados en `.agents/agentsync.toml`, disponibles en local o
+en caché. Se requieren `agentsync.lock.json` v2 y `plugins.lock.toml` v1 en
+`.agents/`. Los plugins deben reproducir todo el inventario de skills registrado.
+
+Usa un directorio temporal en el mismo sistema de archivos que el proyecto.
+AgentSync comprueba el inventario antes de publicar el directorio de forma
+atómica. Si detecta diferencias o el destino ya existe, termina con código 1.
+Conserva ambos archivos de bloqueo, no activa agentes y no instala paquetes APM.
+
 ### `apm inspect`
 
 ```bash

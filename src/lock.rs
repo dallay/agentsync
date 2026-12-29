@@ -261,6 +261,15 @@ fn add_plugin_pins(
 
 /// Generate a lockfile from the current project state.
 pub fn generate_lock(project_root: &Path, config: &Config) -> Result<EnvLock> {
+    generate_with_skills(project_root, config, project_root)
+}
+
+/// Verify a staged skill inventory against the original project inputs.
+pub(crate) fn generate_with_skills(
+    project_root: &Path,
+    config: &Config,
+    skills_root: &Path,
+) -> Result<EnvLock> {
     let mut lock = EnvLock::default();
 
     // Hash the main config file
@@ -281,12 +290,12 @@ pub fn generate_lock(project_root: &Path, config: &Config) -> Result<EnvLock> {
     }
 
     // Hash skills
-    let skills_dir = project_root.join(".agents").join("skills");
+    let skills_dir = skills_root.join(".agents").join("skills");
     if skills_dir.exists() {
-        hash_directory_recursively(&mut lock, &skills_dir, project_root, LockCategory::Skill)?;
+        hash_directory_recursively(&mut lock, &skills_dir, skills_root, LockCategory::Skill)?;
     }
 
-    add_skill_origins(&mut lock, project_root)?;
+    add_skill_origins(&mut lock, skills_root)?;
     for (id, agent) in &config.agents {
         if agent.enabled
             && let Some(adapter) = crate::adapters::get_adapter(id)
