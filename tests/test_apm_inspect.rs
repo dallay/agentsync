@@ -83,6 +83,34 @@ fn rejects_ambiguous_malformed_and_unsafe_input() {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn rejects_manifest_fifo_without_waiting_for_a_writer() {
+    use rustix::fs::{CWD, Mode, mkfifoat};
+    use std::time::{Duration, Instant};
+
+    let root = tempdir().unwrap();
+    mkfifoat(CWD, root.path().join("apm.yml"), Mode::RUSR | Mode::WUSR).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_agentsync"))
+        .current_dir(root.path())
+        .args(["apm", "inspect", "--json"])
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("inspection blocked on a FIFO without a writer");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Expected a regular apm.yml"));
+}
+
 #[cfg(unix)]
 #[test]
 fn refuses_manifest_symlinks() {

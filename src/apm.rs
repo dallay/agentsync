@@ -1,8 +1,10 @@
 //! Offline, deliberately partial OpenAPM manifest projection.
 //! Only fixed labels, canonical target IDs and numeric positions leave this module.
 use crate::agent_ids::canonical_any_agent_id;
-use crate::diagnostics::{open_entry_nofollow, open_root_directory};
+use crate::diagnostics::open_root_directory;
 use anyhow::{Result, anyhow, ensure};
+use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
+use cap_std::fs::OpenOptions;
 use serde::Serialize;
 use serde_json::Value;
 use std::io::Read;
@@ -177,12 +179,15 @@ impl Report {
 pub fn inspect(root: &Path) -> Result<Report> {
     let dir = open_root_directory(root).map_err(|_| anyhow!("Cannot open project directory"))?;
     let unavailable = |_| anyhow!("Cannot read apm.yml");
-    let meta = dir.symlink_metadata("apm.yml").map_err(unavailable)?;
+    // A FIFO can block on open before we can check the handle's type.
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No).nonblock(true);
+    let file = dir.open_with("apm.yml", &options).map_err(unavailable)?;
+    let meta = file.metadata().map_err(unavailable)?;
     ensure!(
         meta.is_file() && meta.len() <= LIMIT,
         "Expected a regular apm.yml of at most 256 KiB"
     );
-    let file = open_entry_nofollow(&dir, "apm.yml".as_ref()).map_err(unavailable)?;
     let mut raw = String::new();
     file.take(LIMIT + 1)
         .read_to_string(&mut raw)
