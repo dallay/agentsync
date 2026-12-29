@@ -21,6 +21,51 @@
 
 * `BoundedTraversal::traverse` returns success when its callback stops early; symlinks and unsupported entries remain traversal errors.
 
+## [1.57.0](https://github.com/dallay/agentsync/compare/v1.56.0...v1.57.0) (2026-12-29)
+
+
+### Features
+
+* **adapters:** add versioned field-level adapter reports ([#843](https://github.com/dallay/agentsync/issues/843)) ([f46ac4b](https://github.com/dallay/agentsync/commit/f46ac4b1add9967f0eaa96411b864a5be9eae3e6))
+* **adapters:** generate versioned native agent definitions ([#845](https://github.com/dallay/agentsync/issues/845)) ([94760ff](https://github.com/dallay/agentsync/commit/94760ff6e620992bb064edaf6724046bfea1a497))
+* add agentsync import CLI and init wizard MCP migration ([#852](https://github.com/dallay/agentsync/issues/852)) ([e9084ac](https://github.com/dallay/agentsync/commit/e9084acfea649eff4a972cb4be37722dab5a5156))
+* add agentsync import CLI and init wizard MCP migration ([#853](https://github.com/dallay/agentsync/issues/853)) ([5680144](https://github.com/dallay/agentsync/commit/5680144299dac98564df528f0cfd96ed1bfc643c))
+* add format-aware CLI error chain renderer ([#851](https://github.com/dallay/agentsync/issues/851)) ([203b476](https://github.com/dallay/agentsync/commit/203b476e2f9ae4232bb1752a3953cc41245b498c))
+* add per-agent MCP overrides and apply CLI flags ([#855](https://github.com/dallay/agentsync/issues/855)) ([4427111](https://github.com/dallay/agentsync/commit/4427111d7309bd09625dfe21d5272b072002b332))
+* **lock:** verify profile-aware project inputs and plugin pins offline ([#840](https://github.com/dallay/agentsync/issues/840)) ([189e8ce](https://github.com/dallay/agentsync/commit/189e8ce9c61e2725b2cc85b089b29d89957a4c58))
+* **mcp:** add per-agent MCP overrides and apply CLI flags ([#854](https://github.com/dallay/agentsync/issues/854)) ([e1320b4](https://github.com/dallay/agentsync/commit/e1320b41e001288f942ecfb0340095b9999ad136))
+* **mcp:** diagnose ownership conflicts and repair verified configurations ([#844](https://github.com/dallay/agentsync/issues/844)) ([eb27b8a](https://github.com/dallay/agentsync/commit/eb27b8ac6ecef3641fe447108dfc1c974ca67759))
+* **mcp:** search the official registry and preview disabled remote entries ([#858](https://github.com/dallay/agentsync/issues/858)) ([363ecfb](https://github.com/dallay/agentsync/commit/363ecfb4ceeddd128d1406b53e2d68f81cac8712))
+* **policy:** validate versioned policy packs against active profiles ([#841](https://github.com/dallay/agentsync/issues/841)) ([eff569f](https://github.com/dallay/agentsync/commit/eff569f45b2867a2a8c05d4d44159cc26436e044))
+
+
+### Bug Fixes
+
+* **ci:** fix cache delete URL and 404 reporting in cleanup-cache.yml ([#847](https://github.com/dallay/agentsync/issues/847)) ([e54ccac](https://github.com/dallay/agentsync/commit/e54ccac2406cb33615560833c30e83aa11689944))
+* **ci:** gate release-please and publishing jobs on dry_run input ([#848](https://github.com/dallay/agentsync/issues/848)) ([64cada5](https://github.com/dallay/agentsync/commit/64cada5c264ac29475c5a7c0908d00d889e9f509))
+* **deps:** update fontsource monorepo to v6 ([#857](https://github.com/dallay/agentsync/issues/857)) ([783262a](https://github.com/dallay/agentsync/commit/783262a88c1808a3f5eb9ac4b4cf5749c192deea))
+* **mcp:** harden ownership recovery retries ([#856](https://github.com/dallay/agentsync/issues/856)) ([bc78eca](https://github.com/dallay/agentsync/commit/bc78ecaba53c0821d7648d13a556abe1c7688454))
+* **mcp:** preserve unmanaged Codex servers during merge ([#838](https://github.com/dallay/agentsync/issues/838)) ([f92ea3f](https://github.com/dallay/agentsync/commit/f92ea3f5d0c33522a62953f2b5ae6cca54e35a30))
+
+
+### Continuous Integration
+
+* add JS, TypeScript, and docs validation jobs to ci.yml ([#850](https://github.com/dallay/agentsync/issues/850)) ([c6942e1](https://github.com/dallay/agentsync/commit/c6942e176512aa4d3ee018567991cbb696f82ed0))
+* remove leftover Windows diagnostic steps from CI ([#849](https://github.com/dallay/agentsync/issues/849)) ([f5ce820](https://github.com/dallay/agentsync/commit/f5ce82097ddbc64f29ed65732140bf1156581d5b))
+* restrict push triggers to main and add PR concurrency cancellation ([#846](https://github.com/dallay/agentsync/issues/846)) ([15e29bd](https://github.com/dallay/agentsync/commit/15e29bdb1bdd020bc9d79c6534ac125b6bf6067e))
+
+
+### Tests
+
+* **secrets:** verify ADR-002 across CLI outputs and record maintainer acceptance ([#839](https://github.com/dallay/agentsync/issues/839)) ([645a6f0](https://github.com/dallay/agentsync/commit/645a6f09864f1d90e1da54bbf7485b62bb68448e))
+
+
+### Chores
+
+* **deps:** update cargo dependencies ([#842](https://github.com/dallay/agentsync/issues/842)) ([2d9af50](https://github.com/dallay/agentsync/commit/2d9af5025709cfe01479e3fb948cb2964c8900f1))
+* **deps:** update github actions ([#836](https://github.com/dallay/agentsync/issues/836)) ([7d851c1](https://github.com/dallay/agentsync/commit/7d851c12b4ede9d10c67aefe1d2d5bab21783705))
+* **deps:** update semantic-release monorepo ([#819](https://github.com/dallay/agentsync/issues/819)) ([9c9d274](https://github.com/dallay/agentsync/commit/9c9d274ec1ba28ee845cb858dc57ad963d41bebd))
+
 ## [1.56.0](https://github.com/dallay/agentsync/compare/v1.55.0...v1.56.0) (2026-12-25)
 
 
