@@ -617,6 +617,11 @@ documentación oficial de Pi sobre [configuración](https://docs.pi.dev/latest/c
 
 ## MCP (Model Context Protocol)
 
+Usa `agentsync mcp search <id-registro> --propose <nombre-local>` para previsualizar un destino
+remoto desactivado. Revisa el dominio y los permisos antes de copiar la propuesta. Mantén
+`disabled = true` hasta aprobar la activación. Streamable HTTP se traduce a `type = "http"` y SSE a
+`type = "sse"`. Se excluyen cabeceras, argumentos y variables de entorno del registro.
+
 La configuración de servidores MCP se administra en las secciones `[mcp]` y `[mcp_servers]`.
 
 Para ver una guía detallada del uso de MCP con AgentSync, consulta la <BaseLink href="/guides/mcp/">guía de integración MCP</BaseLink>.

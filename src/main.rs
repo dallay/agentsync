@@ -72,7 +72,8 @@ fn should_spawn_update_check(command: &Commands) -> bool {
     }
     !matches!(
         command,
-        Commands::Import { .. }
+        Commands::Mcp { .. }
+            | Commands::Import { .. }
             | Commands::Inspect { .. }
             | Commands::Lock { .. }
             | Commands::Policy { .. }
@@ -145,6 +146,11 @@ fn parse_log_level(s: &str) -> Result<LevelFilter, String> {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Discover MCP servers and preview disabled configuration.
+    Mcp {
+        #[command(subcommand)]
+        cmd: commands::mcp::McpCommand,
+    },
     /// Manage installable AI agent skills from skills.sh/other providers
     Skill {
         #[command(subcommand)]
@@ -372,6 +378,7 @@ fn run(cli: Cli) -> Result<()> {
     }
 
     match cli.command {
+        Commands::Mcp { cmd } => run_in_root_span("mcp", || commands::mcp::run_mcp(cmd)),
         Commands::Skill { cmd, project_root } => run_in_root_span("skill", || {
             let root =
                 current_project_root(project_root, || env::current_dir().map_err(Into::into))?;
@@ -1435,7 +1442,8 @@ mod tests {
     #[test]
     fn update_check_decision_matches_command_contract() {
         // Offline, read-only, and dry-run commands must avoid the background update check.
-        let cases: [(&[&str], bool); 59] = [
+        let cases: [(&[&str], bool); 60] = [
+            (&["agentsync", "mcp", "search", "github", "--json"], false),
             (&["agentsync", "apply"], true),
             (&["agentsync", "apply", "--offline"], false),
             (&["agentsync", "apply", "--dry-run"], false),

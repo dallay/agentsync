@@ -644,6 +644,34 @@ agentsync audit --plugin internal/example --format json
 
 ---
 
+### `mcp search`
+
+```bash
+agentsync mcp search filesystem
+agentsync mcp search github --pages 2 --json
+agentsync mcp search io.example/demo --propose demo
+```
+
+Search the [official MCP Registry](https://registry.modelcontextprotocol.io/docs) by name.
+Use a public query of 3–128 characters. The registry receives the search term. Never include secrets.
+Search returns the publisher namespace, latest version, package identifiers and remote transport hints.
+A listing does not certify the publisher or the software.
+
+Use `--pages 1` through `--pages 5` (default 1). The client requests 25 entries per page with a
+10-second total deadline and a 1 MiB decoded limit per page. It follows opaque cursors only on the
+fixed registry endpoint. It does not follow redirects, retry requests, install packages or probe servers.
+
+With `--propose LOCAL_NAME`, use an exact registry ID. Review the disabled TOML snippet and check
+the alias against existing global and per-agent servers before manually adding it to your project.
+The command never reads or edits project configuration. Only one simple HTTPS remote is eligible,
+with no credentials, headers, query, fragment or custom port and a root, `/mcp` or `/sse` path.
+Packages, ambiguous endpoints and other paths require manual configuration.
+
+`--json` emits schema 1 with `servers`, `skipped`, `truncated`, `notice`, `source` and optional
+`proposal`. Invalid or inactive entries count toward `skipped`. Exit 0 includes empty results.
+Exit 1 reports an invalid query, network, response or proposal error in `error`. Invalid CLI syntax
+exits 2. Other commands do not initiate registry discovery.
+
 ### `doctor`
 
 Run diagnostic and health check for the synchronization environment.

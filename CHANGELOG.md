@@ -10,7 +10,7 @@
   * `agentsync policy` — versioned policy packs for team-defined configuration rules
   * Cross-agent capability adapters for 10 agents (Claude, Copilot, Codex, Gemini, Cursor, OpenCode, VS Code, Windsurf, Cline, Roo)
   * Safe import of native agent/MCP configuration with reviewable diffs
-  * MCP registry discovery with opt-in network access and safety validation
+  * `agentsync mcp search` — bounded official registry search, redacted JSON metadata and disabled TOML proposals for review (#692)
   * Secret reference integration with `${ENV_NAME}` syntax, redaction, and plaintext detection
   * Context budget analysis with token estimation and duplicate guidance detection
   * Configuration explorer data API for tree visualization and profile comparison

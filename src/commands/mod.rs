@@ -7,6 +7,7 @@ mod doctor_tests;
 pub mod import;
 pub mod inspect;
 pub mod lock;
+pub mod mcp;
 pub mod plugin;
 pub mod policy;
 pub mod profile;
