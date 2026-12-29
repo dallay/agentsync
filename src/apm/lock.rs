@@ -283,6 +283,10 @@ fn compare_manifest(value: &Value, lock: &Lock, report: &mut LockReport) {
 
 /// Compare two bounded local snapshots. A digest covers only the exact lock bytes.
 pub fn inspect(root: &Path, expected: Option<&str>) -> Result<LockReport> {
+    Ok(snapshot(root, expected)?.0)
+}
+
+fn snapshot(root: &Path, expected: Option<&str>) -> Result<(LockReport, Lock)> {
     let dir = open_root_directory(root).map_err(|_| anyhow!("Cannot open project directory"))?;
     let manifest = parse_input(&read_input(&dir, "apm.yml")?, "apm.yml")?;
     let projection = manifest_report(&manifest)?;
@@ -386,5 +390,70 @@ pub fn inspect(root: &Path, expected: Option<&str>) -> Result<LockReport> {
         });
     }
     compare_manifest(&manifest, &lock, &mut report);
-    Ok(report)
+    Ok((report, lock))
+}
+
+/// Derive the graph from the same snapshot used for drift checks.
+pub(crate) fn packages(root: &Path) -> Result<crate::package::Graph> {
+    use crate::lock::fingerprint;
+    use crate::package::{Graph, Node, Source};
+
+    let (report, lock) = snapshot(root, None)?;
+    ensure!(
+        report.findings.is_empty(),
+        "APM receipts are incomplete or inconsistent. Run apm inspect --lock"
+    );
+    let ids = lock
+        .dependencies
+        .iter()
+        .map(|row| {
+            let name = repo(&row.repo_url, row.host.as_deref().unwrap_or("github.com"));
+            fingerprint(&(
+                "apm",
+                &row.source,
+                name.host,
+                name.path,
+                &row.virtual_path,
+                &row.local_path,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut nodes = Vec::new();
+    for (i, (row, receipt)) in lock
+        .dependencies
+        .into_iter()
+        .zip(report.dependencies)
+        .enumerate()
+    {
+        if receipt.depth == 0 {
+            continue;
+        }
+        let local = row.source.as_deref() == Some("local");
+        let parent = receipt
+            .parent
+            .filter(|_| receipt.depth > 1)
+            .map(|p| ids[p].clone());
+        nodes.push(Node {
+            id: ids[i].clone(),
+            source: if local { Source::Local } else { Source::Git },
+            request: row.resolved_ref,
+            pin: if local {
+                row.content_hash.clone()
+            } else {
+                row.resolved_commit
+            },
+            content: row.content_hash,
+            skills: row.skill_subset,
+            direct: receipt.depth == 1,
+            parents: parent.into_iter().collect(),
+            provenance: crate::package::Provenance::Apm {
+                version: lock.lockfile_version.clone(),
+                repository: row.repo_url,
+                host: row.host,
+                path: row.local_path.or(row.virtual_path),
+                development: row.is_dev,
+            },
+        });
+    }
+    Ok(Graph::new(nodes))
 }

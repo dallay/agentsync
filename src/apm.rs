@@ -183,7 +183,7 @@ pub fn inspect(root: &Path) -> Result<Report> {
     manifest_report(&parse_input(&raw, "apm.yml")?)
 }
 
-fn read_input(dir: &cap_std::fs::Dir, name: &'static str) -> Result<String> {
+pub(crate) fn read_input(dir: &cap_std::fs::Dir, name: &'static str) -> Result<String> {
     let unavailable = |_| anyhow!("Cannot read {name}");
     // A FIFO can block on open before we can check the handle's type.
     let mut options = OpenOptions::new();

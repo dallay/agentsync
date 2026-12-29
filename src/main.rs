@@ -72,7 +72,8 @@ fn should_spawn_update_check(command: &Commands) -> bool {
     }
     !matches!(
         command,
-        Commands::Apm { .. }
+        Commands::Package { .. }
+            | Commands::Apm { .. }
             | Commands::Mcp { .. }
             | Commands::Import { .. }
             | Commands::Inspect { .. }
@@ -162,8 +163,30 @@ enum ApmCommand {
     },
 }
 
+#[derive(clap::Args)]
+struct PackageArgs {
+    /// Use the APM manifest and lock instead of native receipts.
+    #[arg(long)]
+    apm: bool,
+    #[arg(long, default_value = ".")]
+    project_root: PathBuf,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+enum PackageCommand {
+    /// Inspect dependency identities, selections and provenance offline.
+    Inspect(PackageArgs),
+}
+
 #[derive(Subcommand)]
 enum Commands {
+    /// Inspect locked packages without changing the project.
+    Package {
+        #[command(subcommand)]
+        cmd: PackageCommand,
+    },
     /// Inspect Microsoft Agent Package Manager inputs offline.
     Apm {
         #[command(subcommand)]
@@ -401,6 +424,19 @@ fn run(cli: Cli) -> Result<()> {
     }
 
     match cli.command {
+        Commands::Package {
+            cmd: PackageCommand::Inspect(args),
+        } => run_in_root_span("package", || {
+            let report = agentsync::package::inspect(&args.project_root, args.apm)?;
+            let mut out = std::io::stdout().lock();
+            if args.json {
+                serde_json::to_writer(&mut out, &report)?;
+                writeln!(out)?;
+            } else {
+                write!(out, "{report}")?;
+            }
+            Ok(())
+        }),
         Commands::Apm {
             cmd:
                 ApmCommand::Inspect {
@@ -1502,7 +1538,7 @@ mod tests {
     #[test]
     fn update_check_decision_matches_command_contract() {
         // Offline, read-only, and dry-run commands must avoid the background update check.
-        let cases: [(&[&str], bool); 61] = [
+        let cases: [(&[&str], bool); 62] = [
             (&["agentsync", "mcp", "search", "github", "--json"], false),
             (&["agentsync", "apply"], true),
             (&["agentsync", "apply", "--offline"], false),
@@ -1516,6 +1552,7 @@ mod tests {
             (&["agentsync", "status"], true),
             (&["agentsync", "doctor"], true),
             (&["agentsync", "doctor", "--mcp", "--json"], false),
+            (&["agentsync", "package", "inspect"], false),
             (&["agentsync", "apm", "inspect"], false),
             (&["agentsync", "inspect", "--agent", "claude"], false),
             (&["agentsync", "lock", "generate"], false),
