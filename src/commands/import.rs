@@ -4,7 +4,7 @@ use agentsync::import::{
 use anyhow::Result;
 use clap::Args;
 use colored::Colorize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Args, Debug)]
 pub struct ImportArgs {
@@ -39,7 +39,11 @@ pub struct ImportArgs {
     pub redact_secrets: bool,
 }
 
-pub fn run_import(args: ImportArgs, project_root: PathBuf) -> Result<()> {
+pub fn run_import(
+    args: ImportArgs,
+    project_root: PathBuf,
+    explicit_project_root: Option<PathBuf>,
+) -> Result<()> {
     let is_dry_run = !args.apply || args.dry_run;
     let mut plan = plan_mcp_import(
         &project_root,
@@ -57,13 +61,57 @@ pub fn run_import(args: ImportArgs, project_root: PathBuf) -> Result<()> {
     if args.json {
         println!("{}", serde_json::to_string_pretty(&plan)?);
     } else {
-        print_human(&plan);
+        let apply_hint_cmd = build_apply_hint_command(&args, explicit_project_root.as_deref());
+        print_human(&plan, &apply_hint_cmd);
     }
 
     Ok(())
 }
 
-fn print_human(plan: &McpImportPlan) {
+fn shell_quote(value: &str) -> String {
+    if !value.is_empty()
+        && value.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'.' | b'_' | b'-' | b'/' | b',' | b':' | b'=' | b'@' | b'+'
+                )
+        })
+    {
+        value.to_string()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
+fn build_apply_hint_command(args: &ImportArgs, explicit_project_root: Option<&Path>) -> String {
+    let mut parts = vec!["agentsync import --apply".to_string()];
+
+    if let Some(targets) = &args.targets
+        && !targets.is_empty()
+    {
+        parts.push(format!("--targets {}", shell_quote(&targets.join(","))));
+    }
+
+    if args.on_conflict != ConflictPolicy::Keep {
+        parts.push(format!("--on-conflict {}", args.on_conflict.as_str()));
+    }
+
+    if !args.redact_secrets {
+        parts.push("--redact-secrets=false".to_string());
+    }
+
+    if let Some(root) = explicit_project_root {
+        parts.push(format!(
+            "--project-root {}",
+            shell_quote(&root.display().to_string())
+        ));
+    }
+
+    parts.join(" ")
+}
+
+fn print_human(plan: &McpImportPlan, apply_hint_cmd: &str) {
     if plan.dry_run {
         println!(
             "{}",
@@ -93,9 +141,15 @@ fn print_human(plan: &McpImportPlan) {
                 plan.merge_summary.kept.len(),
                 plan.skipped_collisions.len()
             );
+            if !plan.scaffolded_agents.is_empty() {
+                println!(
+                    "Will scaffold enabled [agents.*] target(s): {}",
+                    plan.scaffolded_agents.join(", ")
+                );
+            }
             println!(
                 "{}",
-                "Run `agentsync import --apply` to write these MCP servers into agentsync.toml."
+                format!("Run `{apply_hint_cmd}` to write these MCP servers into agentsync.toml.")
                     .dimmed()
             );
         } else {
@@ -111,11 +165,26 @@ fn print_human(plan: &McpImportPlan) {
             plan.merge_summary.kept.len(),
             plan.skipped_collisions.len()
         );
-        println!(
-            "{}",
-            "Source native MCP files were left untouched. Run `agentsync apply` to reconcile downstream configs."
-                .dimmed()
-        );
+        if !plan.scaffolded_agents.is_empty() {
+            println!(
+                "{} Scaffolded enabled [agents.*] target(s): {}",
+                "✔".green(),
+                plan.scaffolded_agents.join(", ")
+            );
+        }
+        if plan.has_enabled_agent_targets {
+            println!(
+                "{}",
+                "Source native MCP files were left untouched. Run `agentsync apply` to reconcile downstream configs."
+                    .dimmed()
+            );
+        } else {
+            println!(
+                "{} {} has zero enabled [agents.*] targets; `agentsync apply` will not sync downstream MCP configs until you enable an agent target or run `agentsync init`.",
+                "⚠ Warning:".yellow().bold(),
+                plan.config_path
+            );
+        }
     } else {
         println!("No changes written to {}.", plan.config_path);
     }

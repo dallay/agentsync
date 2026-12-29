@@ -39,8 +39,8 @@ use output::{
     render_apply_summary_with_color, render_clean_phase_with_color,
     render_clean_summary_with_color, render_cli_error, render_dry_run_notice,
     render_gitignore_phase_with_color, render_mcp_phase, render_mcp_summary_with_color,
-    render_revert_phase_with_color, render_revert_summary_with_color, render_sync_phase_with_color,
-    stderr_use_color,
+    render_mcp_warnings_with_color, render_revert_phase_with_color,
+    render_revert_summary_with_color, render_sync_phase_with_color, stderr_use_color,
 };
 
 fn should_spawn_update_check(command: &Commands) -> bool {
@@ -457,9 +457,10 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }),
         Commands::Import { args, project_root } => run_in_root_span("import", || {
+            let explicit_project_root = project_root.clone();
             let project_root =
                 current_project_root(project_root, || env::current_dir().map_err(Into::into))?;
-            run_import(args, project_root)?;
+            run_import(args, project_root, explicit_project_root)?;
             Ok(())
         }),
         Commands::Audit { args, project_root } => run_in_root_span("audit", || {
@@ -824,6 +825,12 @@ fn handle_apply_mcp(
     print_lines(&render_mcp_phase(mcp_options.dry_run, use_color));
     match linker.sync_mcp_with_options(mcp_options, agents, plugin_servers) {
         Ok(mcp_result) => {
+            if !mcp_result.warnings.is_empty() {
+                print_lines(&render_mcp_warnings_with_color(
+                    &mcp_result.warnings,
+                    use_color,
+                ));
+            }
             if mcp_result.created > 0
                 || mcp_result.updated > 0
                 || mcp_result.skipped > 0
@@ -1293,6 +1300,7 @@ mod tests {
             updated: 2,
             skipped: 3,
             errors: 4,
+            ..Default::default()
         });
 
         assert_eq!(

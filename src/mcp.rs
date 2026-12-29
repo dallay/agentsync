@@ -2675,6 +2675,7 @@ pub struct McpSyncResult {
     pub updated: usize,
     pub skipped: usize,
     pub errors: usize,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
