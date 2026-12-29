@@ -281,7 +281,9 @@ impl Linker {
         // Create destination directory if needed
         self.ensure_directory(dest_dir, options)?;
 
-        // Iterate through source directory contents in deterministic order.
+        // Collect filtered source entries in deterministic order before creating
+        // symlinks so managed symlink intents can be journaled in one batch.
+        let mut prepared_items = Vec::new();
         for entry in sorted_dir_entries(source_dir)? {
             let file_name = entry.file_name();
             let item_name = file_name.to_string_lossy();
@@ -324,7 +326,22 @@ impl Linker {
                 self.resolve_source_path_with_hint(&source_path, target, options, source_exists)?;
             // SECURITY: Validate each child source entry before creating symlink
             self.revalidate_path(&resolved.path)?;
-            let item_result = self.create_symlink(agent_name, &resolved, &dest_path, options)?;
+            prepared_items.push((resolved, dest_path));
+        }
+
+        if !options.dry_run && self.managed_symlink_tracking_enabled {
+            let mut batch = Vec::with_capacity(prepared_items.len());
+            for (resolved, dest_path) in &prepared_items {
+                if resolved.exists {
+                    let relative_source = self.relative_path(dest_path, &resolved.path, false)?;
+                    batch.push((dest_path.as_path(), relative_source));
+                }
+            }
+            self.prepare_managed_symlinks_batch(agent_name, &batch, options)?;
+        }
+
+        for (resolved, dest_path) in &prepared_items {
+            let item_result = self.create_symlink(agent_name, resolved, dest_path, options)?;
             result.created += item_result.created;
             result.updated += item_result.updated;
             result.skipped += item_result.skipped;
@@ -811,6 +828,198 @@ mod tests {
         );
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn idempotent_second_sync_skips_intent_log_and_ownership_rewrite() {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = TempDir::new().unwrap();
+        let project_root = temp.path().join("project");
+        let data_root = temp.path().join("data");
+        fs::create_dir_all(project_root.join(".agents/flat")).unwrap();
+        fs::create_dir_all(project_root.join(".agents/deep/a")).unwrap();
+        fs::write(project_root.join(".agents/single.md"), "single\n").unwrap();
+        fs::write(project_root.join(".agents/flat/f1.md"), "f1\n").unwrap();
+        fs::write(project_root.join(".agents/flat/f2.md"), "f2\n").unwrap();
+        fs::write(project_root.join(".agents/deep/a/AGENTS.md"), "deep\n").unwrap();
+
+        let config_path = project_root.join("agentsync.toml");
+        let config = Config {
+            source_dir: ".agents".into(),
+            agents: BTreeMap::from([(
+                "test".into(),
+                AgentConfig {
+                    targets: BTreeMap::from([
+                        (
+                            "single".into(),
+                            TargetConfig {
+                                source: "single.md".into(),
+                                destination: "single.md".into(),
+                                sync_type: SyncType::Symlink,
+                                pattern: None,
+                                exclude: Vec::new(),
+                                mappings: Vec::new(),
+                            },
+                        ),
+                        (
+                            "flat".into(),
+                            TargetConfig {
+                                source: "flat".into(),
+                                destination: "links".into(),
+                                sync_type: SyncType::SymlinkContents,
+                                pattern: None,
+                                exclude: Vec::new(),
+                                mappings: Vec::new(),
+                            },
+                        ),
+                        (
+                            "deep".into(),
+                            TargetConfig {
+                                source: ".agents/deep".into(),
+                                destination: "docs/{relative_path}/AGENTS.md".into(),
+                                sync_type: SyncType::NestedGlob,
+                                pattern: Some("**/AGENTS.md".into()),
+                                exclude: Vec::new(),
+                                mappings: Vec::new(),
+                            },
+                        ),
+                    ]),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+
+        let first = Linker::new(config.clone(), config_path.clone())
+            .with_mcp_ownership_data_root_for_tests(data_root.clone());
+        let first_result = first.sync(&SyncOptions::default()).unwrap();
+        assert_eq!(first_result.created, 4);
+        assert_eq!(first_result.errors, 0);
+        drop(first);
+
+        let store = McpOwnershipStore::open_at(&project_root, &data_root).unwrap();
+        let state_dir = data_root
+            .canonicalize()
+            .unwrap()
+            .join("agentsync")
+            .join("mcp-ownership")
+            .join(store.project_id());
+        let ownership_path = state_dir.join("ownership.json");
+        let intent_log_path = state_dir.join("symlink-intents.jsonl");
+        assert!(ownership_path.exists());
+        assert!(!intent_log_path.exists());
+
+        let before_bytes = fs::read(&ownership_path).unwrap();
+        let before_ino = fs::metadata(&ownership_path).unwrap().ino();
+
+        // Also verify mid-sync (before finish) that no intent log is created on a no-op re-run.
+        let probe = Linker::new(config.clone(), config_path.clone())
+            .with_mcp_ownership_data_root_for_tests(data_root.clone());
+        probe.begin_managed_symlink_operation(false, false).unwrap();
+        probe
+            .prepare_managed_symlink(
+                "test",
+                &project_root.join("single.md"),
+                Path::new(".agents/single.md"),
+                &SyncOptions::default(),
+            )
+            .unwrap();
+        assert!(
+            !intent_log_path.exists(),
+            "unchanged symlink preparation must not create symlink-intents.jsonl"
+        );
+        probe.finish_managed_symlink_operation(false).unwrap();
+        drop(probe);
+
+        let second =
+            Linker::new(config, config_path).with_mcp_ownership_data_root_for_tests(data_root);
+        let second_result = second.sync(&SyncOptions::default()).unwrap();
+        assert_eq!(second_result.created, 0);
+        assert_eq!(second_result.updated, 0);
+        assert_eq!(second_result.skipped, 4);
+        assert_eq!(second_result.errors, 0);
+
+        assert!(
+            !intent_log_path.exists(),
+            "idempotent second sync must not create symlink-intents.jsonl"
+        );
+        assert_eq!(
+            fs::metadata(&ownership_path).unwrap().ino(),
+            before_ino,
+            "idempotent second sync must not rewrite ownership.json"
+        );
+        assert_eq!(fs::read(&ownership_path).unwrap(), before_bytes);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn batch_symlink_contents_recovers_after_mid_batch_interruption() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let temp = TempDir::new().unwrap();
+        let project_root = temp.path().join("project");
+        let data_root = temp.path().join("data");
+        fs::create_dir_all(project_root.join(".agents/flat")).unwrap();
+        for name in ["a.md", "b.md", "c.md"] {
+            fs::write(project_root.join(".agents/flat").join(name), name).unwrap();
+        }
+        let config_path = project_root.join("agentsync.toml");
+        let config = Config {
+            source_dir: ".agents".into(),
+            agents: BTreeMap::from([(
+                "test".into(),
+                AgentConfig {
+                    targets: BTreeMap::from([(
+                        "flat".into(),
+                        TargetConfig {
+                            source: "flat".into(),
+                            destination: "links".into(),
+                            sync_type: SyncType::SymlinkContents,
+                            pattern: None,
+                            exclude: Vec::new(),
+                            mappings: Vec::new(),
+                        },
+                    )]),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+
+        let interrupted = Linker::new(config.clone(), config_path.clone())
+            .with_mcp_ownership_data_root_for_tests(data_root.clone());
+        interrupted
+            .set_symlink_after_create_hook_for_tests(|_| panic!("simulated mid-batch crash"));
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            interrupted.sync(&SyncOptions::default())
+        }));
+        assert!(outcome.is_err());
+        assert!(project_root.join("links/a.md").is_symlink());
+        assert!(!project_root.join("links/b.md").exists());
+        drop(interrupted);
+
+        // All three batched intents were flushed ahead of creation.
+        let store = McpOwnershipStore::open_at(&project_root, &data_root).unwrap();
+        let manifest = store.read_existing_read_only().unwrap().unwrap();
+        let config_id = store.config_path_id(&project_root, &config_path);
+        let tracked = &manifest.managed_symlink_targets[&config_id];
+        assert_eq!(tracked.len(), 3);
+        assert!(tracked.contains_key("links/a.md"));
+        assert!(tracked.contains_key("links/b.md"));
+        assert!(tracked.contains_key("links/c.md"));
+
+        // A follow-up sync completes the remaining links cleanly without errors.
+        let resumed =
+            Linker::new(config, config_path).with_mcp_ownership_data_root_for_tests(data_root);
+        let result = resumed.sync(&SyncOptions::default()).unwrap();
+        assert_eq!(result.errors, 0);
+        assert_eq!(result.skipped, 1);
+        assert_eq!(result.created, 2);
+        assert!(project_root.join("links/a.md").is_symlink());
+        assert!(project_root.join("links/b.md").is_symlink());
+        assert!(project_root.join("links/c.md").is_symlink());
     }
 
     // ==========================================================================

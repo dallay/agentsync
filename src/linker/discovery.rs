@@ -157,6 +157,7 @@ impl Linker {
 
         let matches = self.get_nested_glob_matches(search_root, glob_pattern, excludes, options)?;
 
+        let mut prepared_items = Vec::with_capacity(matches.len());
         for (full_path, rel_path) in matches.iter() {
             let dest_str = Self::expand_destination_template(dest_template, rel_path);
             if dest_str.is_empty() {
@@ -191,8 +192,20 @@ impl Linker {
                 path: full_path.to_path_buf(),
                 exists: true,
             };
+            prepared_items.push((resolved, dest));
+        }
 
-            let item_result = self.create_symlink(agent_name, &resolved, &dest, options)?;
+        if !options.dry_run && self.managed_symlink_tracking_enabled {
+            let mut batch = Vec::with_capacity(prepared_items.len());
+            for (resolved, dest) in &prepared_items {
+                let relative_source = self.relative_path(dest, &resolved.path, false)?;
+                batch.push((dest.as_path(), relative_source));
+            }
+            self.prepare_managed_symlinks_batch(agent_name, &batch, options)?;
+        }
+
+        for (resolved, dest) in &prepared_items {
+            let item_result = self.create_symlink(agent_name, resolved, dest, options)?;
             result.created += item_result.created;
             result.updated += item_result.updated;
             result.skipped += item_result.skipped;
