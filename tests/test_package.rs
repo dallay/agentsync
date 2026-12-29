@@ -12,14 +12,24 @@ use std::{
 use tempfile::tempdir;
 
 fn run(root: &Path, args: &[&str]) -> Output {
-    let out = Command::new(env!("CARGO_BIN_EXE_agentsync"))
+    run_with_json(root, args, true)
+}
+
+fn run_human(root: &Path, args: &[&str]) -> Output {
+    run_with_json(root, args, false)
+}
+
+fn run_with_json(root: &Path, args: &[&str], json: bool) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_agentsync"));
+    command
         .args(["package"])
         .args(args)
         .arg("--project-root")
-        .arg(root)
-        .arg("--json")
-        .output()
-        .unwrap();
+        .arg(root);
+    if json {
+        command.arg("--json");
+    }
+    let out = command.output().unwrap();
     for bytes in [&out.stdout, &out.stderr] {
         let text = String::from_utf8_lossy(bytes);
         for private in [
@@ -59,6 +69,50 @@ fn projects_apm_edges_and_selections_without_activation() {
     assert_eq!(direct["pinned"], true);
     assert_eq!(v["edges"][0]["parent"], direct["id"]);
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn projects_apm_edges_only_between_retained_packages() {
+    let dir = tempdir().unwrap();
+    apm(dir.path());
+    let lock = dir.path().join("apm.lock.yaml");
+    let contents = fs::read_to_string(&lock).unwrap();
+    fs::write(
+        &lock,
+        contents
+            .replace("resolved_by: example/tools", "resolved_by: example/omitted")
+            .replace(
+                "mcp_servers:",
+                "  - repo_url: example/omitted\n    depth: 0\nmcp_servers:",
+            ),
+    )
+    .unwrap();
+
+    let report = json(run(dir.path(), &["inspect", "--apm"]));
+    let ids = report["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|package| package["id"].as_str().unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    for edge in report["edges"].as_array().unwrap() {
+        assert!(ids.contains(edge["parent"].as_str().unwrap()));
+        assert!(ids.contains(edge["child"].as_str().unwrap()));
+    }
+}
+
+#[test]
+fn human_package_inspect_redacts_private_strings() {
+    let dir = tempdir().unwrap();
+    apm(dir.path());
+
+    let out = run_human(dir.path(), &["inspect", "--apm"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!out.stdout.is_empty());
 }
 
 #[test]

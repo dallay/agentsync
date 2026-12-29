@@ -420,6 +420,11 @@ pub(crate) fn packages(root: &Path) -> Result<crate::package::Graph> {
             ))
         })
         .collect::<Result<Vec<_>>>()?;
+    let retained = lock
+        .dependencies
+        .iter()
+        .map(|row| row.depth.unwrap_or(1) > 0)
+        .collect::<Vec<_>>();
     let mut nodes = Vec::new();
     for (i, (row, receipt)) in lock
         .dependencies
@@ -433,7 +438,7 @@ pub(crate) fn packages(root: &Path) -> Result<crate::package::Graph> {
         let local = row.source.as_deref() == Some("local");
         let parent = receipt
             .parent
-            .filter(|_| receipt.depth > 1)
+            .filter(|&p| receipt.depth > 1 && retained[p])
             .map(|p| ids[p].clone());
         nodes.push(Node {
             id: ids[i].clone(),
