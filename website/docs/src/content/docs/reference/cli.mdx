@@ -668,6 +668,26 @@ require migration by the source tool. Exit 0 means the projection succeeded,
 1 means missing, inconsistent or unsupported inputs. Files are limited to
 256 KiB each. No installed content is checked or fetched.
 
+### `package plan`
+
+```bash
+agentsync package plan --json
+agentsync package plan --apm --project-root ./demo
+```
+
+Order already locked packages, with dependencies before their parents.
+Uses the same inputs and opaque identifiers as `package inspect`. JSON schema 1
+returns `order`. Independent packages are ordered by identifier. Shared rows
+must agree on source, pin, version, content hash and selected skills.
+
+The planner checks recorded Git constraints against the locked version. It
+supports exact full versions and Cargo-style caret, tilde and comparator
+requirements. It cannot infer missing APM edges, choose new versions or
+verify cached package bytes. No network or installation is attempted.
+Exit 0 returns the complete order. Missing receipts, conflicts, cycles,
+unsupported constraints or more than 2,048 rows or 8,192 edges fail with
+exit 1 and no partial plan.
+
 ### `apm inspect`
 
 ```bash

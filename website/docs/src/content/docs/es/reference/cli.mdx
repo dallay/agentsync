@@ -611,6 +611,27 @@ incompatibles se migran con la herramienta de origen. El código 0 indica éxito
 y 1 entradas ausentes, incoherentes o incompatibles. El límite es de 256 KiB por
 archivo. No se descarga ni verifica el contenido instalado.
 
+### `package plan`
+
+```bash
+agentsync package plan --json
+agentsync package plan --apm --project-root ./demo
+```
+
+Ordena paquetes ya fijados y sitúa cada dependencia antes que sus padres.
+Usa las mismas entradas e identificadores opacos que `package inspect`. El
+esquema JSON 1 devuelve `order`. El identificador desempata entre paquetes
+independientes. Las entradas compartidas deben coincidir en origen, revisión,
+versión, hash del contenido y skills seleccionadas.
+
+El planificador compara las restricciones Git registradas con la versión
+fijada. Admite versiones completas exactas y requisitos con circunflejo,
+virgulilla o comparadores de Cargo. No infiere relaciones ausentes de APM,
+elige versiones nuevas ni verifica la caché. No accede a la red ni instala
+paquetes. El código 0 devuelve el orden completo. Las entradas ausentes,
+conflictos, ciclos, restricciones incompatibles o más de 2048 filas u 8192
+aristas producen el código 1 sin emitir un plan parcial.
+
 ### `apm inspect`
 
 ```bash
