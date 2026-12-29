@@ -644,6 +644,29 @@ agentsync audit --plugin internal/example --format json
 
 ---
 
+### `apm inspect`
+
+```bash
+agentsync apm inspect
+agentsync apm inspect --project-root ./demo --json
+```
+
+Inspect the project's `apm.yml` offline. This reads a subset of the Microsoft APM
+1.0.2 manifest format. It never installs dependencies, runs scripts, contacts MCP
+servers or reads lockfiles. No AgentSync configuration is required.
+
+JSON schema 1 returns `mappings` with a safe field location, state and optional
+canonical target. `equivalent` covers only a recognized ID. `lossy` flags a partial
+mapping such as a ref or skill selection. `approval-required` marks a declaration
+that must be reviewed before use. `unsupported` includes scripts and unknown
+fields. Values and unrecognized keys are omitted to avoid disclosing secrets.
+
+Exit 0 means the report was produced, including any unsupported entries.
+Exit 1 indicates an unreadable or rejected manifest. Use a single UTF-8 document
+(up to 256 KiB) with string name and version. Duplicate keys, anchors, aliases,
+symlinked manifests and unsafe relative paths are rejected. This is a portability
+report, not full schema validation or proof of package integrity.
+
 ### `mcp search`
 
 ```bash

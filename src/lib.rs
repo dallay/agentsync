@@ -7,6 +7,7 @@
 pub mod adapter_generation;
 pub mod adapters;
 pub(crate) mod agent_ids;
+pub mod apm;
 pub mod audit;
 pub mod config;
 pub mod context;

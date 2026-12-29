@@ -1,0 +1,16 @@
+name: review-demo
+version: "1.0.0"
+targets: [claude, codex, future-target]
+dependencies:
+  apm:
+    - git: example/tools
+      ref: main
+      skills: [review]
+  mcp:
+    - name: io.example/review
+      transport: http
+      headers:
+        Authorization: CANARY_SECRET
+scripts:
+  review: touch CANARY_EXECUTED
+x-unknown: CANARY_UNKNOWN
