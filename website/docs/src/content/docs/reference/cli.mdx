@@ -644,6 +644,30 @@ agentsync audit --plugin internal/example --format json
 
 ---
 
+### `package inspect`
+
+```bash
+agentsync package inspect --json
+agentsync package inspect --apm --project-root ./demo
+```
+
+Read selected plugin receipts from the default `.agents/agentsync.lock.json`
+(v2) and `.agents/plugins.lock.toml` (v1). Each selected plugin must match its
+environment fingerprint. Custom plugin lock locations are outside this command.
+With `--apm`, use the manifest and lock pair instead. Resolve any findings from
+`apm inspect --lock` first. Only the recorded parent is available for each
+transitive APM dependency. The report cannot infer omitted edges.
+
+JSON schema 1 lists packages with opaque identity fingerprints, source kind,
+direct status, presence of a requested ref and pin, and selected skill count.
+Edges point from parent to dependency. Zero selected names can mean all skills
+in APM. No paths, executable settings or raw refs are printed. The graph is
+derived in memory. It grants no ownership or MCP approval and creates no lock.
+Recompute it from the original pair after upgrades. Unsupported input versions
+require migration by the source tool. Exit 0 means the projection succeeded,
+1 means missing, inconsistent or unsupported inputs. Files are limited to
+256 KiB each. No installed content is checked or fetched.
+
 ### `apm inspect`
 
 ```bash

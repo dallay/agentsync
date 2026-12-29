@@ -90,7 +90,11 @@ impl EnvLock {
         // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- path is fixed lockfile location within project
         let content = fs::read_to_string(&path)
             .with_context(|| format!("Failed to read lockfile: {}", path.display()))?;
-        let lock: EnvLock = serde_json::from_str(&content)
+        Self::parse(&content, &path)
+    }
+
+    pub(crate) fn parse(content: &str, path: &Path) -> Result<Self> {
+        let lock: EnvLock = serde_json::from_str(content)
             .with_context(|| format!("Failed to parse lockfile: {}", path.display()))?;
         anyhow::ensure!(
             lock.schema_version == ENV_LOCK_SCHEMA_VERSION,
@@ -145,7 +149,7 @@ pub struct VerifyResult {
     pub removed: Vec<String>,
 }
 
-fn fingerprint(value: &impl Serialize) -> Result<String> {
+pub(crate) fn fingerprint(value: &impl Serialize) -> Result<String> {
     let digest = Sha256::digest(serde_json::to_vec(value)?);
     Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }

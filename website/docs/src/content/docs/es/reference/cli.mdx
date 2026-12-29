@@ -587,6 +587,30 @@ agentsync audit --skill my-skill --fail-on warning
 agentsync audit --plugin internal/example --format json
 ```
 
+### `package inspect`
+
+```bash
+agentsync package inspect --json
+agentsync package inspect --apm --project-root ./demo
+```
+
+Lee los plugins seleccionados en `.agents/agentsync.lock.json` (v2) y comprueba
+sus huellas contra `.agents/plugins.lock.toml` (v1). Solo admite las rutas
+predeterminadas. Con `--apm` usa el manifiesto y el archivo de bloqueo de APM.
+Resuelve primero los hallazgos de `apm inspect --lock`. Para cada dependencia
+transitiva solo se conoce el padre registrado en APM.
+
+El esquema JSON 1 muestra identificadores opacos, tipo de origen, dependencia
+directa, presencia de referencia solicitada y revisión fijada, y número de
+skills seleccionadas. Las aristas van del padre a su dependencia. En APM,
+cero nombres puede significar todas las skills. Se omiten rutas, configuración
+ejecutable y referencias originales. El grafo se calcula en memoria, sin crear
+otro archivo de bloqueo, transferir propiedad ni aprobar servidores MCP.
+Tras actualizar, vuelve a calcularlo desde los originales. Las versiones
+incompatibles se migran con la herramienta de origen. El código 0 indica éxito
+y 1 entradas ausentes, incoherentes o incompatibles. El límite es de 256 KiB por
+archivo. No se descarga ni verifica el contenido instalado.
+
 ### `apm inspect`
 
 ```bash
