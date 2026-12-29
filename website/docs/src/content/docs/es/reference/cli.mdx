@@ -587,6 +587,30 @@ agentsync audit --skill my-skill --fail-on warning
 agentsync audit --plugin internal/example --format json
 ```
 
+### `apm inspect`
+
+```bash
+agentsync apm inspect
+agentsync apm inspect --project-root ./demo --json
+```
+
+Inspecciona el archivo `apm.yml` del proyecto sin conexión. Lee un subconjunto del
+formato de Microsoft APM 1.0.2. No instala dependencias, ejecuta scripts, contacta
+con servidores MCP ni lee archivos de bloqueo. Funciona sin configurar AgentSync.
+
+El esquema JSON 1 devuelve `mappings` con la posición del campo, el estado y, si
+se reconoce, el identificador canónico. `equivalent` se refiere solo al
+identificador. `lossy` indica una correspondencia parcial, como una referencia Git
+o selección de skills. `approval-required` requiere revisión antes de usar la
+declaración. `unsupported` incluye scripts y campos desconocidos. Se omiten valores
+y claves desconocidas para evitar revelar secretos.
+
+El código 0 indica que se generó el informe, incluso con entradas incompatibles.
+El código 1 indica que no se pudo leer o aceptar el manifiesto. Usa un documento
+UTF-8 de hasta 256 KiB con nombre y versión de tipo texto. Se rechazan claves
+duplicadas, anclas, alias, manifiestos enlazados y rutas relativas inseguras.
+El informe no valida el esquema completo ni verifica la integridad del paquete.
+
 ### `mcp search`
 
 ```bash

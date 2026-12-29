@@ -72,7 +72,8 @@ fn should_spawn_update_check(command: &Commands) -> bool {
     }
     !matches!(
         command,
-        Commands::Mcp { .. }
+        Commands::Apm { .. }
+            | Commands::Mcp { .. }
             | Commands::Import { .. }
             | Commands::Inspect { .. }
             | Commands::Lock { .. }
@@ -145,7 +146,23 @@ fn parse_log_level(s: &str) -> Result<LevelFilter, String> {
 }
 
 #[derive(Subcommand)]
+enum ApmCommand {
+    /// Report portability of apm.yml without installing packages.
+    Inspect {
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value = ".")]
+        project_root: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
 enum Commands {
+    /// Inspect Microsoft Agent Package Manager inputs offline.
+    Apm {
+        #[command(subcommand)]
+        cmd: ApmCommand,
+    },
     /// Discover MCP servers and preview disabled configuration.
     Mcp {
         #[command(subcommand)]
@@ -378,6 +395,26 @@ fn run(cli: Cli) -> Result<()> {
     }
 
     match cli.command {
+        Commands::Apm {
+            cmd: ApmCommand::Inspect { json, project_root },
+        } => run_in_root_span("apm", || {
+            let report = agentsync::apm::inspect(&project_root)?;
+            let mut out = std::io::stdout().lock();
+            if json {
+                serde_json::to_writer(&mut out, &report)?;
+                writeln!(out)?;
+            } else {
+                writeln!(out, "apm.yml — {} mappings", report.mappings.len())?;
+                for row in report.mappings {
+                    write!(out, "{} ", row.field)?;
+                    if let Some(target) = row.target {
+                        write!(out, "{target} ")?;
+                    }
+                    writeln!(out, "{}", row.state)?;
+                }
+            }
+            Ok(())
+        }),
         Commands::Mcp { cmd } => run_in_root_span("mcp", || commands::mcp::run_mcp(cmd)),
         Commands::Skill { cmd, project_root } => run_in_root_span("skill", || {
             let root =
@@ -1442,7 +1479,7 @@ mod tests {
     #[test]
     fn update_check_decision_matches_command_contract() {
         // Offline, read-only, and dry-run commands must avoid the background update check.
-        let cases: [(&[&str], bool); 60] = [
+        let cases: [(&[&str], bool); 61] = [
             (&["agentsync", "mcp", "search", "github", "--json"], false),
             (&["agentsync", "apply"], true),
             (&["agentsync", "apply", "--offline"], false),
@@ -1456,6 +1493,7 @@ mod tests {
             (&["agentsync", "status"], true),
             (&["agentsync", "doctor"], true),
             (&["agentsync", "doctor", "--mcp", "--json"], false),
+            (&["agentsync", "apm", "inspect"], false),
             (&["agentsync", "inspect", "--agent", "claude"], false),
             (&["agentsync", "lock", "generate"], false),
             (&["agentsync", "lock", "verify"], false),
