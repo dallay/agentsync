@@ -1,13 +1,16 @@
 use flate2::read::GzDecoder;
 // futures_util::StreamExt is used locally where needed
-use crate::skills::registry::RegistryEntry;
+use crate::skills::registry::{RegistryEntry, SkillEntry};
 use anyhow::Error as AnyhowError;
 use reqwest::header::LOCATION;
-use reqwest::{Client, Error as ReqwestError};
+use reqwest::{Client, Error as ReqwestError, StatusCode};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tar::Archive;
 use tempfile::TempDir;
 use thiserror::Error;
@@ -23,6 +26,35 @@ use zip::result::ZipError;
 const MAX_ARCHIVE_ENTRIES: usize = 10_000;
 /// Maximum number of bytes materialized from a ZIP archive.
 const MAX_ZIP_DECOMPRESSED_SIZE: u64 = 500 * 1024 * 1024;
+/// Maximum number of files/entries fetched from a GitHub tree source.
+const MAX_GITHUB_SOURCE_FILES: usize = 10_000;
+/// Maximum total bytes fetched from a GitHub tree source.
+const MAX_GITHUB_SOURCE_SIZE: u64 = 100 * 1024 * 1024;
+/// Maximum number of concurrent HTTP requests for GitHub tree listings and file downloads.
+const MAX_CONCURRENT_GITHUB_REQUESTS: usize = 8;
+
+static GITHUB_HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
+static SHARED_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+fn github_http_client() -> Result<&'static Client, SkillInstallError> {
+    if let Some(client) = GITHUB_HTTP_CLIENT.get() {
+        return Ok(client);
+    }
+    let client = Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .user_agent("agentsync-catalog-installer")
+        .build()
+        .map_err(SkillInstallError::Network)?;
+    Ok(GITHUB_HTTP_CLIENT.get_or_init(|| client))
+}
+
+fn shared_tokio_runtime() -> Result<&'static tokio::runtime::Runtime, SkillInstallError> {
+    if let Some(rt) = SHARED_RUNTIME.get() {
+        return Ok(rt);
+    }
+    let rt = tokio::runtime::Runtime::new().map_err(SkillInstallError::Io)?;
+    Ok(SHARED_RUNTIME.get_or_init(|| rt))
+}
 
 #[derive(Debug, Error)]
 pub enum SkillInstallError {
@@ -86,6 +118,20 @@ pub fn install_from_dir(
     src_dir: &std::path::Path,
     target_root: &std::path::Path,
 ) -> Result<(), SkillInstallError> {
+    let entry = install_from_dir_deferred_registry(skill_id, src_dir, target_root)?;
+    let registry_path = target_root.join("registry.json");
+    crate::skills::registry::update_registry_entry(&registry_path, skill_id, entry)
+        .map_err(SkillInstallError::Registry)?;
+    Ok(())
+}
+
+/// Stage, validate, and move a skill directory into `target_root` without updating `registry.json`.
+/// Returns the [`SkillEntry`] so batch callers can persist all registry entries in a single write.
+fn install_from_dir_deferred_registry(
+    skill_id: &str,
+    src_dir: &std::path::Path,
+    target_root: &std::path::Path,
+) -> Result<SkillEntry, SkillInstallError> {
     // SECURITY: Validate skill_id is a single safe component to prevent path traversal
     // if it were to escape the target_root via malicious input like "../escape".
     let mut components = Path::new(skill_id).components();
@@ -104,7 +150,7 @@ pub fn install_from_dir(
     let staging_dir = temp_skill_dir.path();
 
     copy_dir_recursively(src_dir, staging_dir)?;
-    install_staged(skill_id, staging_dir, target_root, src_dir)
+    install_staged_without_registry(skill_id, staging_dir, target_root, src_dir)
 }
 
 fn install_staged(
@@ -113,6 +159,19 @@ fn install_staged(
     target_root: &Path,
     source: &Path,
 ) -> Result<(), SkillInstallError> {
+    let entry = install_staged_without_registry(skill_id, staging_dir, target_root, source)?;
+    let registry_path = target_root.join("registry.json");
+    crate::skills::registry::update_registry_entry(&registry_path, skill_id, entry)
+        .map_err(SkillInstallError::Registry)?;
+    Ok(())
+}
+
+fn install_staged_without_registry(
+    skill_id: &str,
+    staging_dir: &Path,
+    target_root: &Path,
+    source: &Path,
+) -> Result<SkillEntry, SkillInstallError> {
     let skill_dir = target_root.join(skill_id);
     // Validate manifest
     let manifest_path = staging_dir.join("SKILL.md");
@@ -148,7 +207,7 @@ fn install_staged(
         let _ = std::fs::remove_dir_all(backup);
     }
 
-    let entry = crate::skills::registry::SkillEntry {
+    Ok(SkillEntry {
         name: Some(parsed.name.clone()),
         description: parsed.description.clone(),
         version: parsed.version.clone(),
@@ -162,11 +221,7 @@ fn install_staged(
         plugin_revision: None,
         content_sha256: None,
         plugin_owners: None,
-    };
-    let registry_path = target_root.join("registry.json");
-    crate::skills::registry::update_registry_entry(&registry_path, skill_id, entry)
-        .map_err(SkillInstallError::Registry)?;
-    Ok(())
+    })
 }
 
 /// Validate curated metadata in staging before invoking the existing atomic installer.
@@ -271,29 +326,41 @@ pub fn blocking_fetch_and_install_skill(
     source: &str,
     target_root: &std::path::Path,
 ) -> Result<(), SkillInstallError> {
+    let entry = blocking_fetch_and_install_skill_deferred_registry(skill_id, source, target_root)?;
+    let registry_path = target_root.join("registry.json");
+    crate::skills::registry::update_registry_entry(&registry_path, skill_id, entry)
+        .map_err(SkillInstallError::Registry)?;
+    Ok(())
+}
+
+/// Synchronously fetch, extract, and install a skill into `target_root` without updating
+/// `registry.json`, returning the [`SkillEntry`] so batch installers can commit all entries once.
+pub fn blocking_fetch_and_install_skill_deferred_registry(
+    skill_id: &str,
+    source: &str,
+    target_root: &std::path::Path,
+) -> Result<SkillEntry, SkillInstallError> {
     let source_path = Path::new(source);
     if source_path.is_dir() {
         let best_dir = find_best_skill_dir(source_path, skill_id);
-        return install_from_dir(skill_id, &best_dir, target_root);
+        return install_from_dir_deferred_registry(skill_id, &best_dir, target_root);
     }
 
     let bearer_token = (source.starts_with("https://github.com/") && source.contains("/tree/"))
         .then(|| std::env::var("GITHUB_TOKEN").ok())
         .flatten();
 
-    // Use existing Tokio runtime when available to avoid panics inside runtime
+    // Use existing Tokio runtime when available to avoid panics inside runtime;
+    // otherwise reuse a shared process-wide runtime instead of creating one per skill.
     let tempdir = match tokio::runtime::Handle::try_current() {
         Ok(handle) => handle.block_on(fetch_and_unpack_to_tempdir_with_bearer(
             source,
             bearer_token.as_deref(),
         ))?,
-        Err(_) => {
-            let rt = tokio::runtime::Runtime::new().map_err(SkillInstallError::Io)?;
-            rt.block_on(fetch_and_unpack_to_tempdir_with_bearer(
-                source,
-                bearer_token.as_deref(),
-            ))?
-        }
+        Err(_) => shared_tokio_runtime()?.block_on(fetch_and_unpack_to_tempdir_with_bearer(
+            source,
+            bearer_token.as_deref(),
+        ))?,
     };
 
     let best_dir = find_best_skill_dir(tempdir.path(), skill_id);
@@ -304,7 +371,7 @@ pub fn blocking_fetch_and_install_skill(
         "found best skill directory"
     );
 
-    install_from_dir(skill_id, &best_dir, target_root)
+    install_from_dir_deferred_registry(skill_id, &best_dir, target_root)
 }
 
 /// Find the best directory within a skill source to install.
@@ -419,6 +486,57 @@ struct GitHubContentEntry {
     download_url: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct GitHubTreeResponse {
+    #[serde(default)]
+    truncated: bool,
+    #[serde(default)]
+    tree: Vec<GitHubTreeEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubTreeEntry {
+    path: String,
+    #[serde(rename = "type")]
+    entry_type: String,
+    #[serde(default)]
+    mode: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct GitHubEndpoints {
+    api_base: url::Url,
+    raw_base: url::Url,
+}
+
+impl GitHubEndpoints {
+    fn production() -> Result<Self, SkillInstallError> {
+        let api_base = url::Url::parse("https://api.github.com")
+            .map_err(|error| SkillInstallError::Other(error.to_string()))?;
+        let raw_base = url::Url::parse("https://raw.githubusercontent.com")
+            .map_err(|error| SkillInstallError::Other(error.to_string()))?;
+        Ok(Self { api_base, raw_base })
+    }
+
+    fn validate_raw_url(&self, raw_url: &url::Url) -> Result<(), SkillInstallError> {
+        if raw_url.scheme() != self.raw_base.scheme()
+            || raw_url.host_str() != self.raw_base.host_str()
+            || raw_url.port() != self.raw_base.port()
+        {
+            return Err(SkillInstallError::Validation(
+                "GitHub file download URL has an untrusted host".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct PlannedGitHubDownload {
+    raw_url: url::Url,
+    relative_path: String,
+}
+
 fn parse_github_tree_source(url: &str) -> Result<Option<GitHubTreeSource>, SkillInstallError> {
     let Ok(parsed) = url::Url::parse(url) else {
         return Ok(None);
@@ -494,101 +612,303 @@ async fn fetch_github_tree_source(
     destination: &Path,
     bearer_token: Option<&str>,
 ) -> Result<(), SkillInstallError> {
-    const MAX_SOURCE_FILES: usize = 10_000;
-    const MAX_SOURCE_SIZE: u64 = 100 * 1024 * 1024;
+    let endpoints = GitHubEndpoints::production()?;
+    fetch_github_tree_source_with_endpoints(
+        source,
+        destination,
+        bearer_token,
+        &endpoints,
+        MAX_GITHUB_SOURCE_FILES,
+        MAX_GITHUB_SOURCE_SIZE,
+    )
+    .await
+}
 
-    let api_client = Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .user_agent("agentsync-catalog-installer")
-        .build()
-        .map_err(SkillInstallError::Network)?;
-    let raw_client = Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .user_agent("agentsync-catalog-installer")
-        .build()
-        .map_err(SkillInstallError::Network)?;
-
-    let mut directories = std::collections::VecDeque::from([source.path.clone()]);
-    let mut visited = std::collections::HashSet::new();
-    let mut entry_count = 0_usize;
-    let mut total_bytes = 0_u64;
+async fn fetch_github_tree_source_with_endpoints(
+    source: &GitHubTreeSource,
+    destination: &Path,
+    bearer_token: Option<&str>,
+    endpoints: &GitHubEndpoints,
+    max_source_files: usize,
+    max_source_size: u64,
+) -> Result<(), SkillInstallError> {
+    let client = github_http_client()?;
+    let token = bearer_token.filter(|token| !token.is_empty());
     let path_prefix = format!("{}/", source.path);
 
-    while let Some(directory) = directories.pop_front() {
-        if !visited.insert(directory.clone()) {
+    let downloads = match try_discover_github_git_tree(
+        client,
+        source,
+        &path_prefix,
+        token,
+        endpoints,
+        max_source_files,
+    )
+    .await?
+    {
+        Some(downloads) => downloads,
+        None => {
+            discover_github_contents_bfs(
+                client,
+                source,
+                &path_prefix,
+                token,
+                endpoints,
+                max_source_files,
+            )
+            .await?
+        }
+    };
+
+    download_github_files(client, downloads, destination, token, max_source_size).await
+}
+
+async fn try_discover_github_git_tree(
+    client: &Client,
+    source: &GitHubTreeSource,
+    path_prefix: &str,
+    bearer_token: Option<&str>,
+    endpoints: &GitHubEndpoints,
+    max_source_files: usize,
+) -> Result<Option<Vec<PlannedGitHubDownload>>, SkillInstallError> {
+    // Git Trees API does not accept unencoded slashes in the ref segment cleanly across all
+    // branch/tag formats; fall back to bounded-concurrent Contents API BFS for such refs.
+    if source.reference.contains('/') {
+        return Ok(None);
+    }
+
+    let mut trees_url = endpoints.api_base.clone();
+    {
+        let mut segments = trees_url
+            .path_segments_mut()
+            .map_err(|_| SkillInstallError::Other("invalid GitHub API URL".into()))?;
+        segments.extend([
+            "repos",
+            &source.owner,
+            &source.repo,
+            "git",
+            "trees",
+            &source.reference,
+        ]);
+    }
+    trees_url.query_pairs_mut().append_pair("recursive", "1");
+
+    let mut request = client
+        .get(trees_url)
+        .header("Accept", "application/vnd.github+json");
+    if let Some(token) = bearer_token {
+        request = request.bearer_auth(token);
+    }
+
+    let response = request.send().await.map_err(SkillInstallError::Network)?;
+    if matches!(
+        response.status(),
+        StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY
+    ) {
+        return Ok(None);
+    }
+    let tree_response = response
+        .error_for_status()
+        .map_err(SkillInstallError::Network)?
+        .json::<GitHubTreeResponse>()
+        .await
+        .map_err(SkillInstallError::Network)?;
+
+    if tree_response.truncated {
+        return Ok(None);
+    }
+
+    let mut entry_count = 0_usize;
+    let mut downloads = Vec::new();
+    for entry in tree_response.tree {
+        if !entry.path.starts_with(path_prefix) {
+            continue;
+        }
+        entry_count += 1;
+        if entry_count > max_source_files {
+            return Err(SkillInstallError::Other(format!(
+                "GitHub skill source contains too many entries: exceeds {max_source_files}"
+            )));
+        }
+        if archive_path_is_unsafe(&entry.path) {
+            return Err(SkillInstallError::PathTraversal(entry.path));
+        }
+        if entry.entry_type != "blob" || entry.mode.as_deref() == Some("120000") {
             continue;
         }
 
-        let mut api_url = url::Url::parse("https://api.github.com")
-            .map_err(|error| SkillInstallError::Other(error.to_string()))?;
+        let relative_path = entry
+            .path
+            .strip_prefix(path_prefix)
+            .ok_or_else(|| SkillInstallError::PathTraversal(entry.path.clone()))?
+            .to_string();
+
+        let mut raw_url = endpoints.raw_base.clone();
         {
-            let mut segments = api_url
+            let mut segments = raw_url
                 .path_segments_mut()
-                .map_err(|_| SkillInstallError::Other("invalid GitHub API URL".into()))?;
-            segments.extend(["repos", &source.owner, &source.repo, "contents"]);
-            for segment in directory.split('/') {
+                .map_err(|_| SkillInstallError::Other("invalid GitHub raw URL".into()))?;
+            segments.extend([&source.owner, &source.repo, &source.reference]);
+            for segment in entry.path.split('/') {
                 segments.push(segment);
             }
         }
-        api_url
-            .query_pairs_mut()
-            .append_pair("ref", &source.reference);
+        endpoints.validate_raw_url(&raw_url)?;
 
-        let mut request = api_client
-            .get(api_url)
-            .header("Accept", "application/vnd.github+json");
-        if let Some(token) = bearer_token.filter(|token| !token.is_empty()) {
-            request = request.bearer_auth(token);
+        downloads.push(PlannedGitHubDownload {
+            raw_url,
+            relative_path,
+        });
+    }
+
+    if entry_count == 0 {
+        return Ok(None);
+    }
+
+    Ok(Some(downloads))
+}
+
+async fn discover_github_contents_bfs(
+    client: &Client,
+    source: &GitHubTreeSource,
+    path_prefix: &str,
+    bearer_token: Option<&str>,
+    endpoints: &GitHubEndpoints,
+    max_source_files: usize,
+) -> Result<Vec<PlannedGitHubDownload>, SkillInstallError> {
+    use futures_util::stream::{self, StreamExt as _, TryStreamExt as _};
+
+    let mut frontier = vec![source.path.clone()];
+    let mut visited = HashSet::new();
+    let mut entry_count = 0_usize;
+    let mut downloads = Vec::new();
+
+    while !frontier.is_empty() {
+        let batch: Vec<String> = frontier
+            .drain(..)
+            .filter(|dir| visited.insert(dir.clone()))
+            .collect();
+        if batch.is_empty() {
+            break;
         }
-        let entries = request
-            .send()
-            .await
-            .map_err(SkillInstallError::Network)?
-            .error_for_status()
-            .map_err(SkillInstallError::Network)?
-            .json::<Vec<GitHubContentEntry>>()
-            .await
-            .map_err(SkillInstallError::Network)?;
-        // The Contents API caps each directory listing and does not paginate it.
-        if entries.len() >= 1_000 {
-            return Err(SkillInstallError::Other(format!(
-                "GitHub directory {directory} reached the Contents API limit; use an archive source instead"
-            )));
+
+        let listings = stream::iter(batch)
+            .map(|directory| async move {
+                let mut api_url = endpoints.api_base.clone();
+                {
+                    let mut segments = api_url
+                        .path_segments_mut()
+                        .map_err(|_| SkillInstallError::Other("invalid GitHub API URL".into()))?;
+                    segments.extend(["repos", &source.owner, &source.repo, "contents"]);
+                    for segment in directory.split('/') {
+                        segments.push(segment);
+                    }
+                }
+                api_url
+                    .query_pairs_mut()
+                    .append_pair("ref", &source.reference);
+
+                let mut request = client
+                    .get(api_url)
+                    .header("Accept", "application/vnd.github+json");
+                if let Some(token) = bearer_token {
+                    request = request.bearer_auth(token);
+                }
+                let entries = request
+                    .send()
+                    .await
+                    .map_err(SkillInstallError::Network)?
+                    .error_for_status()
+                    .map_err(SkillInstallError::Network)?
+                    .json::<Vec<GitHubContentEntry>>()
+                    .await
+                    .map_err(SkillInstallError::Network)?;
+
+                // The Contents API caps each directory listing and does not paginate it.
+                if entries.len() >= 1_000 {
+                    return Err(SkillInstallError::Other(format!(
+                        "GitHub directory {directory} reached the Contents API limit; use an archive source instead"
+                    )));
+                }
+                Ok::<Vec<GitHubContentEntry>, SkillInstallError>(entries)
+            })
+            .buffer_unordered(MAX_CONCURRENT_GITHUB_REQUESTS)
+            .try_collect::<Vec<_>>()
+            .await?;
+
+        for entries in listings {
+            for entry in entries {
+                entry_count += 1;
+                if entry_count > max_source_files {
+                    return Err(SkillInstallError::Other(format!(
+                        "GitHub skill source contains too many entries: exceeds {max_source_files}"
+                    )));
+                }
+                if !entry.path.starts_with(path_prefix) || archive_path_is_unsafe(&entry.path) {
+                    return Err(SkillInstallError::PathTraversal(entry.path));
+                }
+                if entry.entry_type == "dir" {
+                    frontier.push(entry.path);
+                    continue;
+                }
+                if entry.entry_type != "file" {
+                    continue;
+                }
+
+                let download_url = entry.download_url.ok_or_else(|| {
+                    SkillInstallError::Other("GitHub file entry has no download URL".into())
+                })?;
+                let raw_url = url::Url::parse(&download_url)
+                    .map_err(|error| SkillInstallError::Other(error.to_string()))?;
+                endpoints.validate_raw_url(&raw_url)?;
+
+                let relative_path = entry
+                    .path
+                    .strip_prefix(path_prefix)
+                    .ok_or_else(|| SkillInstallError::PathTraversal(entry.path.clone()))?
+                    .to_string();
+
+                downloads.push(PlannedGitHubDownload {
+                    raw_url,
+                    relative_path,
+                });
+            }
         }
+    }
 
-        for entry in entries {
-            entry_count += 1;
-            if entry_count > MAX_SOURCE_FILES {
-                return Err(SkillInstallError::Other(format!(
-                    "GitHub skill source contains too many entries: exceeds {MAX_SOURCE_FILES}"
-                )));
-            }
-            if !entry.path.starts_with(&path_prefix) || archive_path_is_unsafe(&entry.path) {
-                return Err(SkillInstallError::PathTraversal(entry.path));
-            }
-            if entry.entry_type == "dir" {
-                directories.push_back(entry.path);
-                continue;
-            }
-            if entry.entry_type != "file" {
-                continue;
-            }
+    Ok(downloads)
+}
 
-            let download_url = entry.download_url.ok_or_else(|| {
-                SkillInstallError::Other("GitHub file entry has no download URL".into())
-            })?;
-            let raw_url = url::Url::parse(&download_url)
-                .map_err(|error| SkillInstallError::Other(error.to_string()))?;
-            if raw_url.scheme() != "https"
-                || raw_url.host_str() != Some("raw.githubusercontent.com")
-            {
-                return Err(SkillInstallError::Validation(
-                    "GitHub file download URL has an untrusted host".into(),
-                ));
-            }
+async fn download_github_files(
+    client: &Client,
+    downloads: Vec<PlannedGitHubDownload>,
+    destination: &Path,
+    bearer_token: Option<&str>,
+    max_source_size: u64,
+) -> Result<(), SkillInstallError> {
+    use futures_util::stream::{self, StreamExt as _, TryStreamExt as _};
+    use tokio::io::AsyncWriteExt;
 
-            let mut raw_request = raw_client.get(raw_url);
-            if let Some(token) = bearer_token.filter(|token| !token.is_empty()) {
+    let mut parents = BTreeSet::new();
+    for item in &downloads {
+        let output_path = destination.join(&item.relative_path);
+        if let Some(parent) = output_path.parent() {
+            parents.insert(parent.to_path_buf());
+        }
+    }
+    for parent in parents {
+        tokio::fs::create_dir_all(&parent)
+            .await
+            .map_err(|error| output_error("create parent directory for", &parent, error))?;
+    }
+
+    let total_bytes = AtomicU64::new(0);
+    let total_bytes_ref = &total_bytes;
+
+    stream::iter(downloads)
+        .map(|item| async move {
+            let mut raw_request = client.get(item.raw_url);
+            if let Some(token) = bearer_token {
                 raw_request = raw_request.bearer_auth(token);
             }
             let response = raw_request
@@ -597,36 +917,30 @@ async fn fetch_github_tree_source(
                 .map_err(SkillInstallError::Network)?
                 .error_for_status()
                 .map_err(SkillInstallError::Network)?;
+
             if let Some(length) = response.content_length()
-                && total_bytes.saturating_add(length) > MAX_SOURCE_SIZE
+                && total_bytes_ref
+                    .load(Ordering::Acquire)
+                    .saturating_add(length)
+                    > max_source_size
             {
                 return Err(SkillInstallError::Other(format!(
-                    "GitHub skill source is too large: exceeds {MAX_SOURCE_SIZE} byte limit"
+                    "GitHub skill source is too large: exceeds {max_source_size} byte limit"
                 )));
             }
 
-            let relative_path = entry
-                .path
-                .strip_prefix(&path_prefix)
-                .ok_or_else(|| SkillInstallError::PathTraversal(entry.path.clone()))?;
-            let output_path = destination.join(relative_path);
-            if let Some(parent) = output_path.parent() {
-                tokio::fs::create_dir_all(parent).await.map_err(|error| {
-                    output_error("create parent directory for", &output_path, error)
-                })?;
-            }
+            let output_path = destination.join(&item.relative_path);
             let mut output = tokio::fs::File::create(&output_path)
                 .await
                 .map_err(|error| output_error("create", &output_path, error))?;
             let mut stream = response.bytes_stream();
-            use futures_util::StreamExt as _;
-            use tokio::io::AsyncWriteExt;
             while let Some(chunk) = stream.next().await {
                 let chunk = chunk.map_err(SkillInstallError::Network)?;
-                total_bytes = total_bytes.saturating_add(chunk.len() as u64);
-                if total_bytes > MAX_SOURCE_SIZE {
+                let chunk_len = chunk.len() as u64;
+                let prev = total_bytes_ref.fetch_add(chunk_len, Ordering::AcqRel);
+                if prev.saturating_add(chunk_len) > max_source_size {
                     return Err(SkillInstallError::Other(format!(
-                        "GitHub skill source is too large: exceeds {MAX_SOURCE_SIZE} byte limit"
+                        "GitHub skill source is too large: exceeds {max_source_size} byte limit"
                     )));
                 }
                 output
@@ -638,8 +952,11 @@ async fn fetch_github_tree_source(
                 .flush()
                 .await
                 .map_err(|error| output_error("flush", &output_path, error))?;
-        }
-    }
+            Ok::<(), SkillInstallError>(())
+        })
+        .buffer_unordered(MAX_CONCURRENT_GITHUB_REQUESTS)
+        .try_collect::<Vec<()>>()
+        .await?;
 
     Ok(())
 }
@@ -2003,5 +2320,636 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(source, FetchedSource::Archive(data) if data == b"archive"));
+    }
+
+    // --- GitHub tree concurrent fetch tests ---
+
+    #[derive(Clone)]
+    struct MockHttpResponse {
+        status: u16,
+        content_type: &'static str,
+        body: Vec<u8>,
+    }
+
+    impl MockHttpResponse {
+        fn json(body: String) -> Self {
+            Self {
+                status: 200,
+                content_type: "application/json",
+                body: body.into_bytes(),
+            }
+        }
+
+        fn text(body: impl Into<Vec<u8>>) -> Self {
+            Self {
+                status: 200,
+                content_type: "text/plain",
+                body: body.into(),
+            }
+        }
+
+        fn not_found() -> Self {
+            Self {
+                status: 404,
+                content_type: "application/json",
+                body: br#"{"message":"Not Found"}"#.to_vec(),
+            }
+        }
+    }
+
+    type RecordedRequests = std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;
+
+    struct MockGitHubServer {
+        base_url: url::Url,
+        requests: RecordedRequests,
+        shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    impl MockGitHubServer {
+        async fn spawn<F>(delay: std::time::Duration, handler: F) -> Self
+        where
+            F: Fn(&str) -> MockHttpResponse + Send + Sync + 'static,
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let requests_clone = std::sync::Arc::clone(&requests);
+            let handler = std::sync::Arc::new(handler);
+            let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = &mut shutdown_rx => break,
+                        accepted = listener.accept() => {
+                            let Ok((mut stream, _)) = accepted else {
+                                break;
+                            };
+                            let requests = std::sync::Arc::clone(&requests_clone);
+                            let handler = std::sync::Arc::clone(&handler);
+                            tokio::spawn(async move {
+                                let mut buf = vec![0_u8; 8192];
+                                let n = match stream.read(&mut buf).await {
+                                    Ok(n) if n > 0 => n,
+                                    _ => return,
+                                };
+                                let req_text = String::from_utf8_lossy(&buf[..n]);
+                                let first_line = req_text.lines().next().unwrap_or("");
+                                let target = first_line
+                                    .split_whitespace()
+                                    .nth(1)
+                                    .unwrap_or("")
+                                    .to_string();
+                                let auth_header = req_text.lines().find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    name.eq_ignore_ascii_case("authorization")
+                                        .then(|| value.trim().to_string())
+                                });
+                                requests.lock().unwrap().push((target.clone(), auth_header));
+
+                                if !delay.is_zero() {
+                                    tokio::time::sleep(delay).await;
+                                }
+
+                                let response = handler(&target);
+                                let reason = match response.status {
+                                    200 => "OK",
+                                    404 => "Not Found",
+                                    _ => "Error",
+                                };
+                                let header = format!(
+                                    "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    response.status,
+                                    reason,
+                                    response.content_type,
+                                    response.body.len()
+                                );
+                                let _ = stream.write_all(header.as_bytes()).await;
+                                let _ = stream.write_all(&response.body).await;
+                                let _ = stream.flush().await;
+                            });
+                        }
+                    }
+                }
+            });
+
+            Self {
+                base_url: url::Url::parse(&format!("http://{addr}")).unwrap(),
+                requests,
+                shutdown_tx: Some(shutdown_tx),
+            }
+        }
+
+        fn endpoints(&self) -> GitHubEndpoints {
+            GitHubEndpoints {
+                api_base: self.base_url.clone(),
+                raw_base: self.base_url.clone(),
+            }
+        }
+
+        fn recorded_requests(&self) -> Vec<(String, Option<String>)> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for MockGitHubServer {
+        fn drop(&mut self) {
+            if let Some(tx) = self.shutdown_tx.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn github_tree_source_uses_git_trees_api_and_downloads_files() {
+        let server = MockGitHubServer::spawn(std::time::Duration::ZERO, |path| {
+            if path == "/repos/octo/skills/git/trees/main?recursive=1" {
+                MockHttpResponse::json(
+                    serde_json::json!({
+                        "truncated": false,
+                        "tree": [
+                            { "path": "README.md", "type": "blob", "mode": "100644" },
+                            { "path": "skills/demo", "type": "tree", "mode": "040000" },
+                            { "path": "skills/demo/SKILL.md", "type": "blob", "mode": "100644" },
+                            { "path": "skills/demo/refs/guide.md", "type": "blob", "mode": "100644" },
+                            { "path": "skills/demo/link", "type": "blob", "mode": "120000" },
+                            { "path": "skills/other/SKILL.md", "type": "blob", "mode": "100644" }
+                        ]
+                    })
+                    .to_string(),
+                )
+            } else if path == "/octo/skills/main/skills/demo/SKILL.md" {
+                MockHttpResponse::text("---\nname: demo\n---\n")
+            } else if path == "/octo/skills/main/skills/demo/refs/guide.md" {
+                MockHttpResponse::text("guide body")
+            } else {
+                MockHttpResponse::not_found()
+            }
+        })
+        .await;
+
+        let source = GitHubTreeSource {
+            owner: "octo".into(),
+            repo: "skills".into(),
+            reference: "main".into(),
+            path: "skills/demo".into(),
+        };
+        let dest = tempfile::tempdir().unwrap();
+        fetch_github_tree_source_with_endpoints(
+            &source,
+            dest.path(),
+            Some("secret-token"),
+            &server.endpoints(),
+            MAX_GITHUB_SOURCE_FILES,
+            MAX_GITHUB_SOURCE_SIZE,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(dest.path().join("SKILL.md")).unwrap(),
+            "---\nname: demo\n---\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dest.path().join("refs/guide.md")).unwrap(),
+            "guide body"
+        );
+        assert!(!dest.path().join("link").exists());
+        assert!(!dest.path().join("README.md").exists());
+
+        let requests = server.recorded_requests();
+        let api_requests: Vec<_> = requests
+            .iter()
+            .filter(|(path, _)| path.starts_with("/repos/"))
+            .collect();
+        assert_eq!(api_requests.len(), 1);
+        assert_eq!(
+            api_requests[0].0,
+            "/repos/octo/skills/git/trees/main?recursive=1"
+        );
+        // Verify bearer token was attached to both Git Trees API and raw downloads
+        assert!(
+            requests
+                .iter()
+                .all(|(_, auth)| auth.as_deref() == Some("Bearer secret-token"))
+        );
+    }
+
+    #[tokio::test]
+    async fn github_tree_source_falls_back_to_contents_api_when_truncated() {
+        let base_holder = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
+        let base_for_handler = std::sync::Arc::clone(&base_holder);
+
+        let server = MockGitHubServer::spawn(std::time::Duration::ZERO, move |path| {
+            let base = base_for_handler.get().unwrap();
+            match path {
+                "/repos/octo/skills/git/trees/main?recursive=1" => {
+                    MockHttpResponse::json(r#"{"truncated":true,"tree":[]}"#.to_string())
+                }
+                "/repos/octo/skills/contents/skills/demo?ref=main" => MockHttpResponse::json(
+                    serde_json::json!([
+                        {
+                            "path": "skills/demo/SKILL.md",
+                            "type": "file",
+                            "download_url": format!("{base}/raw/skills/demo/SKILL.md")
+                        },
+                        {
+                            "path": "skills/demo/sub",
+                            "type": "dir",
+                            "download_url": null
+                        }
+                    ])
+                    .to_string(),
+                ),
+                "/repos/octo/skills/contents/skills/demo/sub?ref=main" => MockHttpResponse::json(
+                    serde_json::json!([
+                        {
+                            "path": "skills/demo/sub/doc.md",
+                            "type": "file",
+                            "download_url": format!("{base}/raw/skills/demo/sub/doc.md")
+                        }
+                    ])
+                    .to_string(),
+                ),
+                "/raw/skills/demo/SKILL.md" => MockHttpResponse::text("manifest"),
+                "/raw/skills/demo/sub/doc.md" => MockHttpResponse::text("nested doc"),
+                _ => MockHttpResponse::not_found(),
+            }
+        })
+        .await;
+        base_holder
+            .set(server.base_url.as_str().trim_end_matches('/').to_string())
+            .unwrap();
+
+        let source = GitHubTreeSource {
+            owner: "octo".into(),
+            repo: "skills".into(),
+            reference: "main".into(),
+            path: "skills/demo".into(),
+        };
+        let dest = tempfile::tempdir().unwrap();
+        fetch_github_tree_source_with_endpoints(
+            &source,
+            dest.path(),
+            None,
+            &server.endpoints(),
+            MAX_GITHUB_SOURCE_FILES,
+            MAX_GITHUB_SOURCE_SIZE,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(dest.path().join("SKILL.md")).unwrap(),
+            "manifest"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dest.path().join("sub/doc.md")).unwrap(),
+            "nested doc"
+        );
+        let requests = server.recorded_requests();
+        assert!(
+            requests
+                .iter()
+                .any(|(path, _)| path.starts_with("/repos/octo/skills/contents/"))
+        );
+    }
+
+    #[tokio::test]
+    async fn github_tree_source_falls_back_to_contents_api_for_slash_reference() {
+        let base_holder = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
+        let base_for_handler = std::sync::Arc::clone(&base_holder);
+
+        let server = MockGitHubServer::spawn(std::time::Duration::ZERO, move |path| {
+            let base = base_for_handler.get().unwrap();
+            match path {
+                "/repos/octo/skills/contents/skills/demo?ref=feature%2Fdocs" => {
+                    MockHttpResponse::json(
+                        serde_json::json!([
+                            {
+                                "path": "skills/demo/SKILL.md",
+                                "type": "file",
+                                "download_url": format!("{base}/raw/SKILL.md")
+                            }
+                        ])
+                        .to_string(),
+                    )
+                }
+                "/raw/SKILL.md" => MockHttpResponse::text("slash-ref-manifest"),
+                _ => MockHttpResponse::not_found(),
+            }
+        })
+        .await;
+        base_holder
+            .set(server.base_url.as_str().trim_end_matches('/').to_string())
+            .unwrap();
+
+        let source = GitHubTreeSource {
+            owner: "octo".into(),
+            repo: "skills".into(),
+            reference: "feature/docs".into(),
+            path: "skills/demo".into(),
+        };
+        let dest = tempfile::tempdir().unwrap();
+        fetch_github_tree_source_with_endpoints(
+            &source,
+            dest.path(),
+            None,
+            &server.endpoints(),
+            MAX_GITHUB_SOURCE_FILES,
+            MAX_GITHUB_SOURCE_SIZE,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(dest.path().join("SKILL.md")).unwrap(),
+            "slash-ref-manifest"
+        );
+        let requests = server.recorded_requests();
+        assert!(
+            !requests
+                .iter()
+                .any(|(path, _)| path.contains("/git/trees/"))
+        );
+    }
+
+    #[tokio::test]
+    async fn github_tree_source_enforces_max_source_size_under_concurrent_downloads() {
+        let server = MockGitHubServer::spawn(std::time::Duration::from_millis(5), |path| {
+            if path == "/repos/octo/skills/git/trees/main?recursive=1" {
+                let entries: Vec<_> = (0..8)
+                    .map(|index| {
+                        serde_json::json!({
+                            "path": format!("skills/demo/file-{index}.txt"),
+                            "type": "blob"
+                        })
+                    })
+                    .collect();
+                MockHttpResponse::json(
+                    serde_json::json!({
+                        "truncated": false,
+                        "tree": entries
+                    })
+                    .to_string(),
+                )
+            } else if path.starts_with("/octo/skills/main/skills/demo/file-") {
+                MockHttpResponse::text(vec![b'a'; 200])
+            } else {
+                MockHttpResponse::not_found()
+            }
+        })
+        .await;
+
+        let source = GitHubTreeSource {
+            owner: "octo".into(),
+            repo: "skills".into(),
+            reference: "main".into(),
+            path: "skills/demo".into(),
+        };
+        let dest = tempfile::tempdir().unwrap();
+        let error = fetch_github_tree_source_with_endpoints(
+            &source,
+            dest.path(),
+            None,
+            &server.endpoints(),
+            MAX_GITHUB_SOURCE_FILES,
+            1000,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            matches!(error, SkillInstallError::Other(ref message) if message.contains("exceeds 1000 byte limit")),
+            "expected size limit error, got {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn github_tree_source_rejects_path_traversal_and_untrusted_hosts() {
+        // 1. Path traversal in Git Trees response
+        let traversal_server = MockGitHubServer::spawn(std::time::Duration::ZERO, |path| {
+            if path == "/repos/octo/skills/git/trees/main?recursive=1" {
+                MockHttpResponse::json(
+                    serde_json::json!({
+                        "truncated": false,
+                        "tree": [
+                            { "path": "skills/demo/../escape.txt", "type": "blob" }
+                        ]
+                    })
+                    .to_string(),
+                )
+            } else {
+                MockHttpResponse::not_found()
+            }
+        })
+        .await;
+
+        let source = GitHubTreeSource {
+            owner: "octo".into(),
+            repo: "skills".into(),
+            reference: "main".into(),
+            path: "skills/demo".into(),
+        };
+        let dest = tempfile::tempdir().unwrap();
+        let err = fetch_github_tree_source_with_endpoints(
+            &source,
+            dest.path(),
+            None,
+            &traversal_server.endpoints(),
+            MAX_GITHUB_SOURCE_FILES,
+            MAX_GITHUB_SOURCE_SIZE,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, SkillInstallError::PathTraversal(ref p) if p == "skills/demo/../escape.txt"),
+            "expected PathTraversal, got {err:?}"
+        );
+
+        // 2. Untrusted host in Contents API fallback
+        let untrusted_server = MockGitHubServer::spawn(std::time::Duration::ZERO, |path| {
+            if path == "/repos/octo/skills/git/trees/main?recursive=1" {
+                MockHttpResponse::json(r#"{"truncated":true,"tree":[]}"#.to_string())
+            } else if path == "/repos/octo/skills/contents/skills/demo?ref=main" {
+                MockHttpResponse::json(
+                    serde_json::json!([
+                        {
+                            "path": "skills/demo/SKILL.md",
+                            "type": "file",
+                            "download_url": "https://evil.example/SKILL.md"
+                        }
+                    ])
+                    .to_string(),
+                )
+            } else {
+                MockHttpResponse::not_found()
+            }
+        })
+        .await;
+
+        let err = fetch_github_tree_source_with_endpoints(
+            &source,
+            dest.path(),
+            None,
+            &untrusted_server.endpoints(),
+            MAX_GITHUB_SOURCE_FILES,
+            MAX_GITHUB_SOURCE_SIZE,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, SkillInstallError::Validation(ref msg) if msg.contains("untrusted host")),
+            "expected untrusted host validation error, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn github_tree_source_concurrent_fetch_beats_serial_waterfall_latency() {
+        let per_request_delay = std::time::Duration::from_millis(30);
+        let base_holder = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
+        let base_for_handler = std::sync::Arc::clone(&base_holder);
+
+        let server = MockGitHubServer::spawn(per_request_delay, move |path| {
+            let base = base_for_handler.get().unwrap();
+            if path == "/repos/octo/skills/git/trees/main?recursive=1" {
+                let mut entries = vec![
+                    serde_json::json!({ "path": "skills/demo/SKILL.md", "type": "blob" }),
+                ];
+                for dir in ["a", "b", "c"] {
+                    for file in 0..4 {
+                        entries.push(serde_json::json!({
+                            "path": format!("skills/demo/{dir}/f{file}.md"),
+                            "type": "blob"
+                        }));
+                    }
+                }
+                MockHttpResponse::json(
+                    serde_json::json!({ "truncated": false, "tree": entries }).to_string(),
+                )
+            } else if path == "/repos/octo/skills/contents/skills/demo?ref=main" {
+                MockHttpResponse::json(
+                    serde_json::json!([
+                        {
+                            "path": "skills/demo/SKILL.md",
+                            "type": "file",
+                            "download_url": format!("{base}/octo/skills/main/skills/demo/SKILL.md")
+                        },
+                        { "path": "skills/demo/a", "type": "dir", "download_url": null },
+                        { "path": "skills/demo/b", "type": "dir", "download_url": null },
+                        { "path": "skills/demo/c", "type": "dir", "download_url": null }
+                    ])
+                    .to_string(),
+                )
+            } else if let Some(dir) = path
+                .strip_prefix("/repos/octo/skills/contents/skills/demo/")
+                .and_then(|rest| rest.strip_suffix("?ref=main"))
+            {
+                let entries: Vec<_> = (0..4)
+                    .map(|file| {
+                        serde_json::json!({
+                            "path": format!("skills/demo/{dir}/f{file}.md"),
+                            "type": "file",
+                            "download_url": format!("{base}/octo/skills/main/skills/demo/{dir}/f{file}.md")
+                        })
+                    })
+                    .collect();
+                MockHttpResponse::json(serde_json::Value::Array(entries).to_string())
+            } else if path.starts_with("/octo/skills/main/skills/demo/") {
+                MockHttpResponse::text(format!("content for {path}"))
+            } else {
+                MockHttpResponse::not_found()
+            }
+        })
+        .await;
+        base_holder
+            .set(server.base_url.as_str().trim_end_matches('/').to_string())
+            .unwrap();
+
+        let source = GitHubTreeSource {
+            owner: "octo".into(),
+            repo: "skills".into(),
+            reference: "main".into(),
+            path: "skills/demo".into(),
+        };
+
+        // Baseline: simulate previous serial Contents API + serial file download waterfall
+        let serial_start = std::time::Instant::now();
+        let client = github_http_client().unwrap();
+        let mut serial_api_requests = 0_usize;
+        let mut queue = std::collections::VecDeque::from([source.path.clone()]);
+        while let Some(dir) = queue.pop_front() {
+            let mut api_url = server.base_url.clone();
+            {
+                let mut segs = api_url.path_segments_mut().unwrap();
+                segs.extend(["repos", &source.owner, &source.repo, "contents"]);
+                for s in dir.split('/') {
+                    segs.push(s);
+                }
+            }
+            api_url
+                .query_pairs_mut()
+                .append_pair("ref", &source.reference);
+            serial_api_requests += 1;
+            let entries: Vec<GitHubContentEntry> = client
+                .get(api_url)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            for entry in entries {
+                if entry.entry_type == "dir" {
+                    queue.push_back(entry.path);
+                } else if entry.entry_type == "file" {
+                    let _ = client
+                        .get(entry.download_url.unwrap())
+                        .send()
+                        .await
+                        .unwrap()
+                        .bytes()
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+        let serial_elapsed = serial_start.elapsed();
+
+        // Optimized: Git Trees API + bounded-concurrent file downloads
+        server.requests.lock().unwrap().clear();
+        let dest = tempfile::tempdir().unwrap();
+        let opt_start = std::time::Instant::now();
+        fetch_github_tree_source_with_endpoints(
+            &source,
+            dest.path(),
+            None,
+            &server.endpoints(),
+            MAX_GITHUB_SOURCE_FILES,
+            MAX_GITHUB_SOURCE_SIZE,
+        )
+        .await
+        .unwrap();
+        let opt_elapsed = opt_start.elapsed();
+        let opt_api_requests = server
+            .recorded_requests()
+            .iter()
+            .filter(|(path, _)| path.starts_with("/repos/"))
+            .count();
+
+        println!(
+            "GitHub tree fetch latency: serial={serial_elapsed:?} ({serial_api_requests} API calls) -> concurrent={opt_elapsed:?} ({opt_api_requests} API calls)"
+        );
+
+        assert_eq!(serial_api_requests, 4);
+        assert_eq!(opt_api_requests, 1);
+        assert!(
+            opt_elapsed * 2 < serial_elapsed,
+            "expected concurrent fetch ({opt_elapsed:?}) to be >2x faster than serial baseline ({serial_elapsed:?})"
+        );
+        assert!(dest.path().join("SKILL.md").is_file());
+        assert!(dest.path().join("c/f3.md").is_file());
     }
 }

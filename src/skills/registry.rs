@@ -338,13 +338,30 @@ pub fn read_registry(path: &Path) -> Result<Registry> {
 /// Update or insert a skill entry into the registry. If the registry file does not exist,
 /// a new registry will be created.
 pub fn update_registry_entry(path: &Path, skill_id: &str, entry: SkillEntry) -> Result<()> {
-    anyhow::ensure!(
-        !skill_id.is_empty()
-            && skill_id
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'),
-        "invalid skill id: {skill_id}"
-    );
+    update_registry_entries(path, [(skill_id.to_string(), entry)])
+}
+
+/// Update or insert multiple skill entries into the registry in a single read/write cycle.
+/// If the registry file does not exist, a new registry will be created.
+pub fn update_registry_entries(
+    path: &Path,
+    entries: impl IntoIterator<Item = (String, SkillEntry)>,
+) -> Result<()> {
+    let entries: Vec<(String, SkillEntry)> = entries.into_iter().collect();
+    if entries.is_empty() {
+        return Ok(());
+    }
+
+    for (skill_id, _) in &entries {
+        anyhow::ensure!(
+            !skill_id.is_empty()
+                && skill_id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'),
+            "invalid skill id: {skill_id}"
+        );
+    }
+
     let mut reg = if path.exists() {
         read_registry(path)?
     } else {
@@ -355,23 +372,17 @@ pub fn update_registry_entry(path: &Path, skill_id: &str, entry: SkillEntry) -> 
         }
     };
 
-    if reg.skills.is_none() {
-        reg.skills = Some(BTreeMap::new());
+    let skills = reg.skills.get_or_insert_with(BTreeMap::new);
+    for (skill_id, entry) in entries {
+        skills.insert(skill_id, entry);
     }
-
-    reg.skills
-        .as_mut()
-        .unwrap()
-        .insert(skill_id.to_string(), entry);
     reg.last_updated = Some(Utc::now().to_rfc3339());
 
     let body = serde_json::to_string_pretty(&reg)?;
-    fs::create_dir_all(path.parent().unwrap()).with_context(|| {
-        format!(
-            "failed to create registry dir: {}",
-            path.parent().unwrap().display()
-        )
-    })?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create registry dir: {}", parent.display()))?;
+    }
     fs::write(path, body)
         .with_context(|| format!("failed to write registry: {}", path.display()))?;
     Ok(())
