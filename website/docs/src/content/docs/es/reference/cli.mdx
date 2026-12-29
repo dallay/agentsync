@@ -385,6 +385,15 @@ Resuelve la referencia configurada del marketplace, valida el plugin seleccionad
 agentsync plugin add <MARKETPLACE/PLUGIN> [--json]
 ```
 
+Para instalar solo algunas skills, añade esta tabla a la configuración del plugin antes de ejecutar `plugin add internal/engineering`.
+
+```toml
+[plugins.skill_subsets]
+"internal/engineering" = ["review"]
+```
+
+Mantén la entrada correspondiente de `[[plugins.selections]]`. Usa listas no vacías de identificadores exactos sin duplicados. La operación falla si falta una skill, hay archivos ajenos en el destino o existen permisos MCP para ese plugin. Los hooks y comandos siguen sin admitirse. El bloqueo del plugin fija la fuente completa y el del entorno cubre la selección y los archivos instalados. Antes de reducir una selección, ejecuta `plugin remove`, configura la nueva selección, añade el plugin y regenera el bloqueo del entorno. Los archivos compartidos se conservan hasta eliminar su último propietario. Omite la tabla para usar el plugin completo.
+
 **Opciones**:
 
 - `--json`: genera JSON legible por máquinas.

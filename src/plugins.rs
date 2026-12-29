@@ -85,6 +85,9 @@ pub struct PluginsConfig {
     /// Explicit approvals for namespaced plugin MCP servers.
     #[serde(default)]
     pub allowed_mcp: Vec<String>,
+    /// Skill-only selections keyed by marketplace/plugin. Omission selects the full plugin.
+    #[serde(default)]
+    pub skill_subsets: BTreeMap<String, Vec<String>>,
     /// Explicitly selected plugins.
     #[serde(default)]
     pub selections: Vec<PluginSelection>,
@@ -97,6 +100,7 @@ impl Default for PluginsConfig {
             lockfile: default_plugin_lockfile(),
             marketplaces: BTreeMap::new(),
             allowed_mcp: Vec::new(),
+            skill_subsets: BTreeMap::new(),
             selections: Vec::new(),
         }
     }
@@ -104,6 +108,24 @@ impl Default for PluginsConfig {
 
 impl PluginsConfig {
     pub fn validate(&self) -> Result<()> {
+        for (key, ids) in &self.skill_subsets {
+            ensure!(
+                self.selections.iter().any(|s| s.key() == *key),
+                "skill subset requires a selected plugin"
+            );
+            ensure!(
+                !ids.is_empty() && ids.iter().collect::<BTreeSet<_>>().len() == ids.len(),
+                "expected a non-empty list of unique skill IDs"
+            );
+            let prefix = format!("plugin/{key}/");
+            ensure!(
+                !self
+                    .allowed_mcp
+                    .iter()
+                    .any(|name| name.starts_with(&prefix)),
+                "skill-only plugins cannot approve MCP servers"
+            );
+        }
         let mut approvals = BTreeSet::new();
         for approval in &self.allowed_mcp {
             validate_allowed_mcp_name(approval)?;
@@ -554,6 +576,10 @@ impl PluginManager {
             }
             let discovered = discover_plugin(&root, &locked.marketplace, &locked.plugin)?;
             ensure_snapshot_discovery_matches_lock(&discovered, locked)?;
+            if let Some(ids) = self.config.skill_subsets.get(&locked.key()) {
+                report.skills += ids.len();
+                continue;
+            }
             report.skills += discovered.skills.len();
             for (name, server) in
                 discovered.namespaced_mcp_servers(&locked.marketplace, &locked.plugin)?
@@ -745,6 +771,10 @@ impl PluginManager {
             };
             let discovered = discover_plugin(&root, &locked.marketplace, &locked.plugin)?;
             ensure_snapshot_discovery_matches_lock(&discovered, locked)?;
+            if let Some(ids) = self.config.skill_subsets.get(&locked.key()) {
+                report.skills += ids.len();
+                continue;
+            }
             report.skills += discovered.skills.len();
             for (name, server) in
                 discovered.namespaced_mcp_servers(&locked.marketplace, &locked.plugin)?
@@ -858,14 +888,19 @@ impl PluginManager {
                 "plugin MCP declaration drift detected for {key}"
             );
             for (name, server) in plugin_mcp {
-                if allowed_mcp.contains(&name)
+                if !self.config.skill_subsets.contains_key(&key)
+                    && allowed_mcp.contains(&name)
                     && result.mcp_servers.insert(name.clone(), server).is_some()
                 {
                     bail!("duplicate plugin MCP server: {name}");
                 }
             }
 
+            let subset = self.config.skill_subsets.get(&key);
             for skill in &discovered.skills {
+                if subset.is_some_and(|ids| !ids.contains(&skill.id)) {
+                    continue;
+                }
                 let locked_skill = locked
                     .skills
                     .iter()
@@ -1072,7 +1107,11 @@ impl PluginManager {
             .with_context(|| format!("plugin is not locked: {key}"))?;
         let mut result = PluginApplyResult::default();
         if dry_run {
-            result.removed = locked.skills.len();
+            result.removed = self
+                .config
+                .skill_subsets
+                .get(&key)
+                .map_or(locked.skills.len(), Vec::len);
             return Ok(result);
         }
 
@@ -1095,6 +1134,15 @@ impl PluginManager {
                 .and_then(|skills| skills.get(&skill.id));
             let owners = entry.map(entry_plugin_owners).unwrap_or_default();
             let owned = owners.contains(&owner);
+            if !owned
+                && self
+                    .config
+                    .skill_subsets
+                    .get(&key)
+                    .is_some_and(|ids| !ids.contains(&skill.id))
+            {
+                continue;
+            }
             if let Some(metadata) = metadata {
                 ensure!(
                     owned,
@@ -2565,6 +2613,13 @@ fn remove_selection_from_config(config_path: &Path, selection: &PluginSelection)
         bail!("plugin selection not found: {}", selection.key());
     };
     selections.remove(index);
+    if let Some(subsets) = document
+        .get_mut("plugins")
+        .and_then(|plugins| plugins.get_mut("skill_subsets"))
+        .and_then(Item::as_table_like_mut)
+    {
+        subsets.remove(&selection.key());
+    }
 
     if let Some(allowed_mcp) = document
         .get_mut("plugins")
@@ -2627,6 +2682,9 @@ fn selected_lock_entries<'a>(
     config: &PluginsConfig,
     lock: &'a PluginLock,
 ) -> Result<BTreeMap<String, &'a LockedPlugin>> {
+    if !config.skill_subsets.is_empty() {
+        config.validate()?;
+    }
     config
         .selections
         .iter()
@@ -2636,6 +2694,13 @@ fn selected_lock_entries<'a>(
                 .plugins
                 .get(&key)
                 .with_context(|| format!("plugin selection is missing from lockfile: {key}"))?;
+            if let Some(ids) = config.skill_subsets.get(&key) {
+                ensure!(
+                    ids.iter()
+                        .all(|id| locked.skills.iter().any(|skill| skill.id == *id)),
+                    "unknown skill in plugin subset for {key}"
+                );
+            }
             Ok((key, locked))
         })
         .collect()
@@ -3443,6 +3508,7 @@ mod tests {
             lockfile: "plugins.lock.toml".to_string(),
             marketplaces: BTreeMap::new(),
             allowed_mcp: Vec::new(),
+            skill_subsets: BTreeMap::new(),
             selections: vec![selection.clone()],
         };
         let manager = PluginManager::new(temp.path().to_path_buf(), config_path, config);
@@ -3488,6 +3554,7 @@ mod tests {
             lockfile: "plugins.lock.toml".to_string(),
             marketplaces: BTreeMap::new(),
             allowed_mcp: Vec::new(),
+            skill_subsets: BTreeMap::new(),
             selections: vec![selection.clone()],
         };
         let manager = PluginManager::new(temp.path().to_path_buf(), config_path, config);
@@ -3586,6 +3653,7 @@ plugin = "engineering"
                 },
             )]),
             allowed_mcp: Vec::new(),
+            skill_subsets: BTreeMap::new(),
             selections: vec![selection.clone()],
         };
         let fixture = fetcher_root.clone();
@@ -3961,6 +4029,7 @@ plugin = "engineering"
                 },
             )]),
             allowed_mcp: Vec::new(),
+            skill_subsets: BTreeMap::new(),
             selections: vec![PluginSelection {
                 marketplace: "internal".to_string(),
                 plugin: "engineering".to_string(),
@@ -4006,6 +4075,7 @@ plugin = "engineering"
                 },
             )]),
             allowed_mcp: Vec::new(),
+            skill_subsets: BTreeMap::new(),
             selections: vec![selection.clone()],
         };
         let manager = PluginManager::new(project_root, config_path, config);
@@ -4607,6 +4677,7 @@ plugin = "engineering"
             lockfile: "plugins.lock.toml".to_string(),
             marketplaces: BTreeMap::new(),
             allowed_mcp: Vec::new(),
+            skill_subsets: BTreeMap::new(),
             selections: vec![selection.clone()],
         };
         let manager = PluginManager::new(temp.path().to_path_buf(), config_path, config);

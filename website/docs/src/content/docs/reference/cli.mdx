@@ -438,6 +438,15 @@ Resolve the configured marketplace reference, validate the selected plugin, writ
 agentsync plugin add <MARKETPLACE/PLUGIN> [--json]
 ```
 
+To install only selected skills, add this table to the existing plugin configuration before running `plugin add internal/engineering`.
+
+```toml
+[plugins.skill_subsets]
+"internal/engineering" = ["review"]
+```
+
+Keep the matching `[[plugins.selections]]` entry. Use unique, nonempty lists of exact skill IDs. Missing IDs, unmanaged collisions and MCP approvals for this plugin fail the operation. Hooks and commands remain unsupported. The plugin lock pins the entire source. The environment lock covers the selection and installed files. Run `plugin remove` before narrowing an existing selection, then configure it again, add the plugin and regenerate the environment lock. Shared files remain until their last owner is removed. Omit the table for full plugin behavior.
+
 **Options**:
 - `--json`: Output machine-readable JSON.
 

@@ -56,6 +56,80 @@ fn run_plugin(project: &TempDir, args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
+fn subset_project(ids: &str) -> TempDir {
+    let project = setup_project();
+    let skills = project
+        .path()
+        .join("marketplace/plugins/engineering/skills");
+    fs::create_dir(skills.join("second")).unwrap();
+    let source = fs::read_to_string(skills.join("review/SKILL.md")).unwrap();
+    fs::write(
+        skills.join("second/SKILL.md"),
+        source.replace("name: review", "name: second"),
+    )
+    .unwrap();
+    let path = project.path().join(".agents/agentsync.toml");
+    let config = fs::read_to_string(&path).unwrap().replace(
+        r#"allowed_mcp = ["plugin/internal/engineering/safe-fixture"]"#,
+        &format!(r#"skill_subsets."internal/engineering" = [{ids}]"#),
+    );
+    fs::write(path, config).unwrap();
+    project
+}
+
+#[test]
+fn subset_only_installs_selected_skills_and_preserves_unmanaged_files() {
+    let project = subset_project(r#""review""#);
+    let skills = project.path().join(".agents/skills");
+    for _ in 0..2 {
+        let out = run_plugin(&project, &["add", "internal/engineering"]);
+        assert!(out.status.success(), "{out:?}");
+        assert!(!skills.join("second").exists());
+        assert!(skills.join("review/SKILL.md").is_file());
+    }
+    let out = run_plugin(&project, &["status", "--json"]);
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["skills"], 1);
+    assert_eq!(report["servers"], serde_json::json!([]));
+    fs::create_dir(skills.join("second")).unwrap();
+    fs::write(skills.join("second/local"), "mine").unwrap();
+    assert!(
+        run_plugin(&project, &["remove", "internal/engineering"])
+            .status
+            .success()
+    );
+    assert!(!skills.join("review").exists());
+    assert_eq!(
+        fs::read_to_string(skills.join("second/local")).unwrap(),
+        "mine"
+    );
+    assert!(
+        !fs::read_to_string(project.path().join(".agents/agentsync.toml"))
+            .unwrap()
+            .contains("internal/engineering")
+    );
+}
+
+#[test]
+fn subset_rejects_missing_duplicate_empty_and_occupied_names() {
+    for ids in [r#""missing""#, r#""review","review""#, "", r#""review""#] {
+        let project = subset_project(ids);
+        let agents = project.path().join(".agents");
+        if ids == r#""review""# {
+            fs::create_dir_all(agents.join("skills/review")).unwrap();
+            fs::write(agents.join("skills/review/SKILL.md"), "mine").unwrap();
+        }
+        assert!(
+            !run_plugin(&project, &["add", "internal/engineering"])
+                .status
+                .success(),
+            "{ids}"
+        );
+        assert!(!agents.join("plugins.lock.toml").exists());
+        assert!(!agents.join("skills/registry.json").exists());
+    }
+}
+
 #[test]
 fn plugin_cli_add_status_list_and_remove_are_deterministic() {
     let project = setup_project();
@@ -408,6 +482,25 @@ mod frozen {
         std::os::unix::fs::symlink(original, market).unwrap();
         assert!(!install(&project).status.success());
         assert!(!project.path().join(".agents/skills").exists());
+        assert_eq!(locks(&project), before);
+    }
+
+    #[test]
+    fn subset_survives_frozen_restore() {
+        let project = subset_project(r#""second""#);
+        assert!(
+            run_plugin(&project, &["add", "internal/engineering"])
+                .status
+                .success()
+        );
+        assert!(run(&project, &["lock", "generate"]).status.success());
+        let before = locks(&project);
+        let skills = project.path().join(".agents/skills");
+        fs::rename(&skills, project.path().join("expected")).unwrap();
+        let out = install(&project);
+        assert!(out.status.success(), "{out:?}");
+        assert!(skills.join("second/SKILL.md").is_file());
+        assert!(!skills.join("review").exists());
         assert_eq!(locks(&project), before);
     }
 
