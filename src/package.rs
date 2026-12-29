@@ -68,7 +68,17 @@ fn native(root: &Path) -> Result<Graph> {
         &crate::apm::read_input(&dir, crate::lock::ENV_LOCK_FILE)?,
         &EnvLock::lockfile_path(root),
     )?;
-    let plugins: PluginLock = toml::from_str(&crate::apm::read_input(&dir, "plugins.lock.toml")?)?;
+    let has_selected_plugins = env
+        .entries
+        .get(&LockCategory::Plugin)
+        .into_iter()
+        .flatten()
+        .any(|receipt| receipt.path.starts_with("plugins/"));
+    let plugins = if has_selected_plugins {
+        toml::from_str(&crate::apm::read_input(&dir, "plugins.lock.toml")?)?
+    } else {
+        PluginLock::default()
+    };
     native_graph(&env, plugins)
 }
 
