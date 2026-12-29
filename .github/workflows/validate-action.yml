@@ -1,0 +1,42 @@
+name: Test downstream validation action
+on:
+  pull_request:
+    paths:
+      - ".github/actions/validate/**"
+      - ".github/workflows/validate-action.yml"
+permissions:
+  contents: read
+jobs:
+  clean-checkout:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Create a project without managed destinations
+        run: |
+          mkdir -p fixture/.agents
+          echo instructions > fixture/.agents/AGENTS.md
+          cat > fixture/.agents/agentsync.toml <<'TOML'
+          source_dir = "."
+          [agents.opencode]
+          enabled = true
+          [agents.opencode.targets.instructions]
+          source = "AGENTS.md"
+          destination = "AGENTS.md"
+          type = "symlink"
+          TOML
+      - uses: ./.github/actions/validate
+        with:
+          path: fixture
+          agent: opencode
+      - name: Exercise offline fixtures with the pinned archive
+        run: |
+          test ! -L fixture/AGENTS.md
+          cd .github/actions/validate
+          version=$(yq -r '.inputs.version.default' action.yml)
+          integrity=$(yq -r '.inputs.integrity.default' action.yml)
+          curl -q -fsS --max-time 60 -o "$RUNNER_TEMP/cli.tgz" \
+            "https://registry.npmjs.org/@dallay/agentsync-linux-x64/-/agentsync-linux-x64-$version.tgz"
+          bash test.sh "$RUNNER_TEMP/cli.tgz" "$version" "$integrity"

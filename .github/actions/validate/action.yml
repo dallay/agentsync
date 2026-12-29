@@ -1,0 +1,30 @@
+name: AgentSync configuration validation
+description: Inspect one configured agent without materializing managed files
+inputs:
+  agent:
+    description: Configured assistant ID
+    required: true
+  path:
+    description: Project directory relative to the workspace
+    default: "."
+  version:
+    description: Exact Linux x64 npm package version
+    default: "1.54.0"
+  integrity:
+    description: Trusted sha512 SRI of the platform tarball
+    default: "sha512-7FAjKLrbkRasxBFkBTaUbfKb0KWmnlQjuYOJuLhzjhbXt1CNXRl4HUblLeYHYWmCh2dc5Z+rFI8HXmQWpy6wJg=="
+  archive:
+    description: Absolute path to a preloaded tarball for fully offline use
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Verify AgentSync and inspect configuration
+      shell: bash
+      env:
+        AS_AGENT: ${{ inputs.agent }}
+        AS_PROJECT: ${{ inputs.path }}
+        AS_VERSION: ${{ inputs.version }}
+        AS_INTEGRITY: ${{ inputs.integrity }}
+        AS_ARCHIVE: ${{ inputs.archive }}
+      run: bash "$GITHUB_ACTION_PATH/validate.sh"
