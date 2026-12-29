@@ -139,7 +139,7 @@ jobs:
   # ==========================================================================
   test:
     name: Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runner }}
     env:
       AGENTSYNC_LOCAL_SKILLS_REPO: ${{ github.workspace }}/agents-skills
     strategy:
@@ -147,10 +147,17 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
+            runner: ubuntu-latest
             coverage_flag: linux
+          # macOS uses the Intel pool: the arm64 pool repeatedly abandoned
+          # queued jobs for lack of capacity, and these tests verify OS
+          # behavior rather than CPU architecture. Keep `os: macos-latest` so
+          # required check name `Test (macos-latest)` remains unchanged.
           - os: macos-latest
+            runner: macos-15-intel
             coverage_flag: macos
           - os: windows-latest
+            runner: windows-latest
             coverage_flag: windows
     steps:
       - name: Checkout repository
@@ -208,11 +215,19 @@ jobs:
   # ==========================================================================
   build:
     name: Build (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            runner: ubuntu-latest
+          # macOS uses the Intel pool to avoid arm64 runner capacity
+          # abandonment while keeping required check name `Build (macos-latest)`.
+          - os: macos-latest
+            runner: macos-15-intel
+          - os: windows-latest
+            runner: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -357,6 +372,9 @@ jobs:
 
       - name: Run Biome check
         run: pnpm run biome:check
+
+      - name: Test CI helper scripts
+        run: node --test .github/scripts/ci-runner-allocation-rerun.test.cjs
 
       - name: Typecheck npm wrapper
         run: pnpm --filter @dallay/agentsync run test

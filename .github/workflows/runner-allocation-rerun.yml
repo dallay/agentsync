@@ -1,0 +1,54 @@
+name: Runner Allocation Re-run
+
+# A job that no hosted runner acquires ends cancelled, and that check stays in
+# the pull request rollup for the whole run attempt. This workflow re-runs the
+# failed jobs of a CI run only when every failure is a confirmed hosted runner
+# allocation abandonment, so the new attempt supersedes the cancelled check.
+# Real failures are never re-run.
+#
+# workflow_run always executes the default-branch version of this file, and
+# only default-branch code is checked out here; the triggering run's code is
+# never executed.
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: runner-allocation-rerun-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+env:
+  # Force JavaScript actions to use Node.js 24 (Node.js 20 is deprecated)
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  rerun:
+    name: Re-run jobs abandoned by runner allocation
+    if: github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: '.nvmrc'
+
+      - name: Re-run failed jobs after a runner allocation abandonment
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          MAX_ATTEMPTS: '3'
+        run: node .github/scripts/ci-runner-allocation-rerun.cjs
