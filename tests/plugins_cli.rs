@@ -356,3 +356,143 @@ fn policy_checks_approved_plugin_servers_without_materializing_or_fetching() {
     assert!(!root.join("marketplace").exists());
     assert!(!root.join(".mcp.json").exists());
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod frozen {
+    use super::*;
+
+    fn run(project: &TempDir, args: &[&str]) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_agentsync"))
+            .current_dir(project.path())
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn clean() -> TempDir {
+        let project = setup_project();
+        let added = run_plugin(&project, &["add", "internal/engineering"]);
+        assert!(added.status.success(), "{added:?}");
+        let locked = run(&project, &["lock", "generate"]);
+        assert!(locked.status.success(), "{locked:?}");
+        fs::rename(
+            project.path().join(".agents/skills"),
+            project.path().join("expected"),
+        )
+        .unwrap();
+        project
+    }
+
+    fn locks(project: &TempDir) -> [Vec<u8>; 2] {
+        ["agentsync.lock.json", "plugins.lock.toml"]
+            .map(|file| fs::read(project.path().join(".agents").join(file)).unwrap())
+    }
+
+    fn install(project: &TempDir) -> std::process::Output {
+        run(project, &["package", "install", "--frozen"])
+    }
+
+    #[test]
+    fn requires_explicit_native_mode_and_rejects_linked_marketplace() {
+        let project = clean();
+        let before = locks(&project);
+        assert!(!run(&project, &["package", "install"]).status.success());
+        assert!(
+            !run(&project, &["package", "install", "--apm", "--frozen"])
+                .status
+                .success()
+        );
+        let market = project.path().join("marketplace");
+        let original = project.path().join("original");
+        fs::rename(&market, &original).unwrap();
+        std::os::unix::fs::symlink(original, market).unwrap();
+        assert!(!install(&project).status.success());
+        assert!(!project.path().join(".agents/skills").exists());
+        assert_eq!(locks(&project), before);
+    }
+
+    #[test]
+    fn restores_clean_checkout_offline_and_keeps_locks_identical() {
+        let project = clean();
+        let before = locks(&project);
+        let out = install(&project);
+        assert!(out.status.success(), "{out:?}");
+        let root = project.path();
+        assert_eq!(
+            fs::read(root.join("expected/review/SKILL.md")).unwrap(),
+            fs::read(root.join(".agents/skills/review/SKILL.md")).unwrap()
+        );
+        assert!(
+            run(
+                &project,
+                &["lock", "verify", "--offline", "--fail-on-drift"]
+            )
+            .status
+            .success()
+        );
+        assert_eq!(locks(&project), before);
+        assert!(!root.join(".mcp.json").exists());
+        assert_eq!(install(&project).status.code(), Some(1));
+        assert_eq!(locks(&project), before);
+    }
+
+    #[test]
+    fn missing_lock_source_and_drift_do_not_publish_anything() {
+        for name in [
+            ".agents/plugins.lock.toml",
+            ".agents/agentsync.lock.json",
+            "marketplace",
+        ] {
+            let project = clean();
+            fs::rename(project.path().join(name), project.path().join("missing")).unwrap();
+            assert_eq!(install(&project).status.code(), Some(1));
+            assert!(!project.path().join(name).exists());
+            assert!(!project.path().join(".agents/skills").exists());
+        }
+        for name in ["marketplace/revision.txt", ".agents/agentsync.toml"] {
+            let project = clean();
+            let before = locks(&project);
+            fs::write(project.path().join(name), "CANARY").unwrap();
+            let result = install(&project);
+            assert_eq!(result.status.code(), Some(1));
+            assert!(!String::from_utf8_lossy(&result.stderr).contains("CANARY"));
+            assert_eq!(locks(&project), before);
+            assert!(!project.path().join(".agents/skills").exists());
+        }
+    }
+
+    #[test]
+    fn staged_receipt_mismatch_rolls_back_without_publication() {
+        use agentsync::lock::{EnvLock, LockCategory};
+        let project = clean();
+        let mut lock = EnvLock::load(project.path()).unwrap();
+        lock.entries.get_mut(&LockCategory::Skill).unwrap()[0].hash = "0".repeat(64);
+        lock.save(project.path()).unwrap();
+        let before = locks(&project);
+        let result = install(&project);
+        assert_eq!(result.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&result.stderr).contains("staged"));
+        assert_eq!(locks(&project), before);
+        assert!(!project.path().join(".agents/skills").exists());
+    }
+
+    #[test]
+    fn existing_and_symlinked_destinations_are_untouched() {
+        let project = clean();
+        let skills = project.path().join(".agents/skills");
+        let outside = TempDir::new().unwrap();
+        std::os::unix::fs::symlink(outside.path(), &skills).unwrap();
+        assert_eq!(install(&project).status.code(), Some(1));
+        assert!(skills.is_symlink());
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+        fs::remove_file(&skills).unwrap();
+        fs::create_dir(&skills).unwrap();
+        fs::write(skills.join("unmanaged"), "original").unwrap();
+        assert_eq!(install(&project).status.code(), Some(1));
+        assert_eq!(
+            fs::read_to_string(skills.join("unmanaged")).unwrap(),
+            "original"
+        );
+        assert_eq!(fs::read_dir(skills).unwrap().count(), 1);
+    }
+}

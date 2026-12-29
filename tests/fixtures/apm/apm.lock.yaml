@@ -1,0 +1,12 @@
+lockfile_version: "4"
+dependencies:
+  - repo_url: https://github.com/example/tools
+    resolved_ref: main
+    resolved_commit: "1111111111111111111111111111111111111111"
+    skill_subset: [review]
+    content_hash: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  - repo_url: example/shared
+    depth: 2
+    resolved_by: example/tools
+    resolved_commit: "2222222222222222222222222222222222222222"
+mcp_servers: [io.example/review]

@@ -784,7 +784,33 @@ impl PluginManager {
                 lock_path.display()
             )
         })?;
-        let selected = selected_lock_entries(&self.config, &lock)?;
+        self.apply_locked(mode, &lock, &self.project_root)
+    }
+
+    /// Keep source resolution on the original project and direct all output to private staging.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn stage_frozen(
+        &self,
+        lock: &PluginLock,
+        stage: &Path,
+    ) -> Result<PluginApplyResult> {
+        self.apply_locked(
+            PluginApplyMode {
+                offline: true,
+                dry_run: false,
+            },
+            lock,
+            stage,
+        )
+    }
+
+    fn apply_locked(
+        &self,
+        mode: PluginApplyMode,
+        lock: &PluginLock,
+        output_root: &Path,
+    ) -> Result<PluginApplyResult> {
+        let selected = selected_lock_entries(&self.config, lock)?;
         validate_allowed_mcp_against_lock(&self.config.allowed_mcp, &selected)?;
         let allowed_mcp = self.config.allowed_mcp.iter().collect::<BTreeSet<_>>();
         let mut result = PluginApplyResult::default();
@@ -852,7 +878,7 @@ impl PluginManager {
                     "skill content drift detected for {key}/{}",
                     skill.id
                 );
-                validate_skill_for_materialization(&self.project_root, locked, skill)?;
+                validate_skill_for_materialization(output_root, locked, skill)?;
                 if mode.dry_run {
                     result.updated += 1;
                 } else {
@@ -872,10 +898,9 @@ impl PluginManager {
             .iter()
             .map(|(_, skill)| skill.clone())
             .collect::<Vec<_>>();
-        let transaction = ApplyTransaction::begin(&self.project_root, &skills)?;
+        let transaction = ApplyTransaction::begin(output_root, &skills)?;
         for (locked, skill) in pending_skills {
-            if let Err(error) = materialize_skill(&self.project_root, &locked, &skill, &mut result)
-            {
+            if let Err(error) = materialize_skill(output_root, &locked, &skill, &mut result) {
                 let rollback = transaction.rollback();
                 return match rollback {
                     Ok(()) => Err(error),
