@@ -28,6 +28,8 @@ struct Entry {
     resolved_commit: Option<String>,
     resolved_ref: Option<String>,
     resolved_by: Option<String>,
+    constraint: Option<String>,
+    version: Option<String>,
     depth: Option<u32>,
     #[serde(default)]
     is_dev: bool,
@@ -452,6 +454,8 @@ pub(crate) fn packages(root: &Path) -> Result<crate::package::Graph> {
                 host: row.host,
                 path: row.local_path.or(row.virtual_path),
                 development: row.is_dev,
+                constraint: row.constraint,
+                package_version: row.version,
             },
         });
     }

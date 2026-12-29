@@ -1,8 +1,10 @@
 //! Read-only package evidence. Raw provenance stays internal and conveys no ownership.
+mod resolver;
 use crate::diagnostics::open_root_directory;
 use crate::lock::{EnvLock, LockCategory, fingerprint};
 use crate::plugins::{LockedPlugin, LockedSourceKind, PluginLock};
 use anyhow::{Result, anyhow, ensure};
+pub use resolver::{Plan, plan};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
@@ -24,6 +26,8 @@ pub(crate) enum Provenance {
         host: Option<String>,
         path: Option<String>,
         development: bool,
+        constraint: Option<String>,
+        package_version: Option<String>,
     },
 }
 

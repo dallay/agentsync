@@ -178,6 +178,8 @@ struct PackageArgs {
 enum PackageCommand {
     /// Inspect dependency identities, selections and provenance offline.
     Inspect(PackageArgs),
+    /// Order pinned dependencies offline without installing them.
+    Plan(PackageArgs),
 }
 
 #[derive(Subcommand)]
@@ -416,6 +418,17 @@ fn main() {
     }
 }
 
+fn print_package(report: &(impl serde::Serialize + std::fmt::Display), json: bool) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    if json {
+        serde_json::to_writer(&mut out, report)?;
+        writeln!(out)?;
+    } else {
+        write!(out, "{report}")?;
+    }
+    Ok(())
+}
+
 fn run(cli: Cli) -> Result<()> {
     // Initialize tracing subscriber for structured logging. Respects RUST_LOG env var.
     agentsync::logging::init_logging(cli.log_format, cli.log_level);
@@ -424,18 +437,15 @@ fn run(cli: Cli) -> Result<()> {
     }
 
     match cli.command {
-        Commands::Package {
-            cmd: PackageCommand::Inspect(args),
-        } => run_in_root_span("package", || {
-            let report = agentsync::package::inspect(&args.project_root, args.apm)?;
-            let mut out = std::io::stdout().lock();
-            if args.json {
-                serde_json::to_writer(&mut out, &report)?;
-                writeln!(out)?;
-            } else {
-                write!(out, "{report}")?;
-            }
-            Ok(())
+        Commands::Package { cmd } => run_in_root_span("package", || match cmd {
+            PackageCommand::Inspect(args) => print_package(
+                &agentsync::package::inspect(&args.project_root, args.apm)?,
+                args.json,
+            ),
+            PackageCommand::Plan(args) => print_package(
+                &agentsync::package::plan(&args.project_root, args.apm)?,
+                args.json,
+            ),
         }),
         Commands::Apm {
             cmd:
@@ -1538,7 +1548,7 @@ mod tests {
     #[test]
     fn update_check_decision_matches_command_contract() {
         // Offline, read-only, and dry-run commands must avoid the background update check.
-        let cases: [(&[&str], bool); 62] = [
+        let cases: [(&[&str], bool); 63] = [
             (&["agentsync", "mcp", "search", "github", "--json"], false),
             (&["agentsync", "apply"], true),
             (&["agentsync", "apply", "--offline"], false),
@@ -1553,6 +1563,7 @@ mod tests {
             (&["agentsync", "doctor"], true),
             (&["agentsync", "doctor", "--mcp", "--json"], false),
             (&["agentsync", "package", "inspect"], false),
+            (&["agentsync", "package", "plan", "--apm"], false),
             (&["agentsync", "apm", "inspect"], false),
             (&["agentsync", "inspect", "--agent", "claude"], false),
             (&["agentsync", "lock", "generate"], false),
