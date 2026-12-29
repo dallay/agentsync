@@ -587,6 +587,35 @@ agentsync audit --skill my-skill --fail-on warning
 agentsync audit --plugin internal/example --format json
 ```
 
+### `mcp search`
+
+```bash
+agentsync mcp search filesystem
+agentsync mcp search github --pages 2 --json
+agentsync mcp search io.example/demo --propose demo
+```
+
+Busca por nombre en el [registro oficial de MCP](https://registry.modelcontextprotocol.io/docs).
+Usa una consulta pública de 3 a 128 caracteres. El registro recibe la consulta. Evita incluir secretos.
+El resultado muestra el espacio de nombres del publicador, la última versión, identificadores de
+paquetes y transportes remotos. Figurar en el registro no certifica el software.
+
+`--pages` admite de 1 a 5 páginas y usa 1 por defecto. Se solicitan 25 entradas por página con un
+límite total de 10 segundos y 1 MiB descomprimido por página. Los cursores solo se envían al registro
+oficial. El cliente no sigue redirecciones, reintenta consultas, instala paquetes ni prueba servidores.
+
+Para `--propose NOMBRE_LOCAL`, usa el identificador exacto. Revisa el fragmento TOML desactivado y
+comprueba el nombre en los servidores globales y por agente antes de añadirlo manualmente al proyecto.
+El comando no lee ni modifica la configuración. Solo admite un destino HTTPS sin credenciales,
+cabeceras, consulta, fragmento ni puerto personalizado, con ruta raíz, `/mcp` o `/sse`.
+Los paquetes, destinos ambiguos y otras rutas requieren configuración manual.
+
+`--json` devuelve el esquema 1 con `servers`, `skipped`, `truncated`, `notice`, `source` y la propuesta
+opcional `proposal`. Las entradas inválidas o inactivas se contabilizan en `skipped`. El código 0
+incluye búsquedas sin resultados. El código 1 informa en `error` de fallos de consulta, red,
+respuesta o propuesta. Los errores de sintaxis de la CLI devuelven 2. Los demás comandos no
+inician búsquedas en el registro.
+
 ### `doctor`
 
 Ejecuta diagnósticos y comprobaciones de salud del entorno de sincronización.
