@@ -116,7 +116,7 @@
 		font-weight: 700;
 	}
 
-	.diagram-engine-cmd {
+	.hero-diagram .diagram-engine-cmd {
 		fill: var(--as-primary, #00e5c4);
 		font-size: 12px;
 	}
@@ -131,18 +131,5 @@
 		font-size: 0.85rem;
 		color: var(--as-text-muted, #858e9a);
 		text-align: center;
-	}
-
-	/* Light mode: violet is the system accent; cyan strokes on paper fail contrast. */
-	:global([data-theme="light"]) .diagram-engine {
-		stroke: var(--as-secondary, #7c4dff);
-	}
-
-	:global([data-theme="light"]) .diagram-links line {
-		stroke: var(--as-secondary, #7c4dff);
-	}
-
-	:global([data-theme="light"]) .diagram-engine-cmd {
-		fill: var(--as-secondary, #7c4dff);
 	}
 </style>

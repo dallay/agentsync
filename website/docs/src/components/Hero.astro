@@ -210,8 +210,8 @@ const actions = (
     align-items: center;
     gap: var(--as-space-sm, 8px);
     padding: var(--as-space-xs, 4px) var(--as-space-md, 16px);
-    background: rgba(0, 229, 196, 0.08);
-    border: 1px solid rgba(0, 229, 196, 0.2);
+    background: var(--as-badge-bg, rgba(0, 229, 196, 0.08));
+    border: 1px solid var(--as-badge-border, rgba(0, 229, 196, 0.2));
     border-radius: 999px;
     font-size: 0.8rem;
     color: var(--as-primary, #00e5c4);
@@ -277,12 +277,15 @@ const actions = (
   }
 
   .btn.primary {
-    background: linear-gradient(
-      135deg,
-      var(--as-primary, #00e5c4),
-      var(--as-secondary, #7c4dff)
+    background: var(
+      --as-btn-primary-bg,
+      linear-gradient(
+        135deg,
+        var(--as-primary, #00e5c4),
+        var(--as-secondary, #7c4dff)
+      )
     );
-    color: #07070a;
+    color: var(--as-btn-primary-text, #07070a);
     box-shadow: 0 8px 24px rgba(0, 229, 196, 0.2);
   }
 

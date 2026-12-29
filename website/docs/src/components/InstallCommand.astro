@@ -144,16 +144,6 @@ document.querySelectorAll(".install-copy").forEach(function (btn) {
 		border-color: #ff6b6b;
 	}
 
-	/* Light mode — violet is the system accent; cyan on paper fails AA. */
-	:global([data-theme="light"]) .install-prompt,
-	:global([data-theme="light"]) .install-copy.is-copied {
-		color: var(--as-secondary, #7c4dff);
-	}
-
-	:global([data-theme="light"]) .install-copy.is-copied {
-		border-color: var(--as-secondary, #7c4dff);
-	}
-
 	:global([data-theme="light"]) .install-copy.is-failed {
 		color: #c0392b;
 		border-color: #c0392b;
