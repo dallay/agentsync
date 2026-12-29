@@ -3298,6 +3298,7 @@ impl McpGenerator {
 
         let mut total_result = McpSyncResult::default();
         let mut handled_paths: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut preview_errors = Vec::new();
 
         for (entry, generator) in &prepared {
             let agent = entry.agent;
@@ -3362,13 +3363,19 @@ impl McpGenerator {
                     );
                     span.record("outcome", "error");
                     if ownership_store.is_some() && e.downcast_ref::<FatalMcpError>().is_some() {
-                        return Err(e);
+                        if !dry_run {
+                            return Err(e);
+                        }
+                        preview_errors.push(e.to_string());
                     }
                     total_result.errors += 1;
                 }
             }
         }
 
+        if !preview_errors.is_empty() {
+            return Err(FatalMcpError(anyhow::anyhow!("{}", preview_errors.join("\n"))).into());
+        }
         Ok(total_result)
     }
 
