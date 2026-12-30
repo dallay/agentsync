@@ -55,8 +55,8 @@ El workspace de JS actúa como wrapper y facilita la instalación mediante `pnpm
 
 ### Herramientas y versiones
 
-- **Node.js**: >=18 (requisito de `npm/agentsync`).
-- **Node.js para desarrollo**: v24.14.0 o posterior (recomendado; consulta `.nvmrc`).
+- **Node.js**: >=18 (requisito de ejecución de `npm/agentsync`).
+- **Node.js para desarrollo**: usa la versión fijada en `.nvmrc` (`26.15.1`).
 - **Administrador de paquetes**: `pnpm` 10 o posterior.
 - **Ubicación**: `npm/agentsync/`.
 
@@ -65,8 +65,8 @@ El workspace de JS actúa como wrapper y facilita la instalación mediante `pnpm
 ```bash
 pnpm install        # Instala dependencias
 pnpm run             # Muestra los scripts disponibles
-pnpm --filter agentsync run build
-pnpm --filter agentsync run typecheck
+pnpm --filter @dallay/agentsync run build
+pnpm --filter @dallay/agentsync run typecheck
 ```
 
 ### Pruebas y calidad
@@ -77,7 +77,7 @@ Desde la raíz del repositorio, ejecuta las comprobaciones relevantes para tu ca
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-features
-pnpm --filter agentsync run test
+pnpm --filter @dallay/agentsync run test
 pnpm --filter agentsync-docs run build
 ```
 

@@ -41,8 +41,8 @@ The JS workspace acts as a wrapper to provide an easy installation path via `pnp
 - **Key Commands**:
 
   ```bash
-  pnpm run typecheck  # Verify types
-  pnpm run build      # Compile TypeScript to JS
+  pnpm --filter @dallay/agentsync run typecheck  # Verify types (tsc --noEmit)
+  pnpm --filter @dallay/agentsync run build      # Compile TypeScript to JS (tsc)
   ```
 
 - **Strictness**: We enforce strict TypeScript configurations. Avoid `any` at all costs.
