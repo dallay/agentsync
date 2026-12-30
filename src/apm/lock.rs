@@ -121,6 +121,18 @@ fn hex(s: &str, n: usize) -> bool {
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }
 
+fn commit_selector(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+fn same_selector(a: &str, b: &str) -> bool {
+    if commit_selector(a) && commit_selector(b) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
 fn valid_hash(value: &str) -> bool {
     match value.split_once(':') {
         Some(("sha256", s)) => hex(s, 64),
@@ -140,8 +152,8 @@ struct Repo<'a> {
 }
 
 fn repo<'a>(raw: &'a str, default_host: &'a str) -> Repo<'a> {
-    let (host, path) = if let Some(path) = raw.strip_prefix("git@github.com:") {
-        ("github.com", path)
+    let (host, path) = if let Some(source) = raw.strip_prefix("git@") {
+        source.split_once(':').unwrap_or((default_host, raw))
     } else if let Some(url) = raw.strip_prefix("https://") {
         url.split_once('/').unwrap_or((url, ""))
     } else if let Some((host, path)) = raw.split_once('/')
@@ -158,6 +170,43 @@ fn repo<'a>(raw: &'a str, default_host: &'a str) -> Repo<'a> {
     }
 }
 
+fn package_key(repository: Repo<'_>, virtual_path: Option<&str>) -> (String, String) {
+    let path = match virtual_path {
+        Some(virtual_path) => format!("{}/{virtual_path}", repository.path),
+        None => repository.path.to_owned(),
+    };
+    (repository.host.to_owned(), path)
+}
+
+fn repo_with_virtual_path<'a>(raw: &'a str, default_host: &'a str) -> (Repo<'a>, Option<&'a str>) {
+    let repository = repo(raw, default_host);
+    if raw.starts_with("git@") || raw.starts_with("https://") {
+        return (repository, None);
+    }
+    let Some(first_slash) = repository.path.find('/') else {
+        return (repository, None);
+    };
+    let remainder = &repository.path[first_slash + 1..];
+    let Some(second_slash) = remainder.find('/') else {
+        return (repository, None);
+    };
+    let split = first_slash + 1 + second_slash;
+    let repository_path = repository.path[..split]
+        .strip_suffix(".git")
+        .unwrap_or(&repository.path[..split]);
+    let virtual_path = &repository.path[split + 1..];
+    if virtual_path.is_empty() {
+        return (repository, None);
+    }
+    (
+        Repo {
+            host: repository.host,
+            path: repository_path,
+        },
+        Some(virtual_path),
+    )
+}
+
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Key<'a> {
     Git(Repo<'a>, Option<&'a str>, bool),
@@ -172,22 +221,28 @@ fn declaration<'a>(
     entry: &'a Value,
     default_host: &'a str,
     dev: bool,
-) -> Option<(Key<'a>, Option<&'a str>)> {
+) -> Option<(Key<'a>, Option<&'a str>, bool)> {
     if let Some(path) = entry.as_str().filter(|s| s.starts_with("./")) {
-        return Some((local_key(path, dev), None));
+        return Some((local_key(path, dev), None, false));
     }
     let Some(source) = entry.as_str().or_else(|| entry["git"].as_str()) else {
         return entry["path"]
             .as_str()
             .filter(|_| entry.get("id").is_none())
-            .map(|path| (local_key(path, dev), None));
+            .map(|path| (local_key(path, dev), None, false));
     };
     let (name, inline_ref) = source
         .split_once('#')
         .map_or((source, None), |(n, r)| (n, Some(r)));
+    let explicit_ref = entry["ref"].as_str();
+    let conflicting_ref = explicit_ref
+        .zip(inline_ref)
+        .is_some_and(|(explicit, inline)| !same_selector(explicit, inline));
+    let (repository, inline_path) = repo_with_virtual_path(name, default_host);
     Some((
-        Key::Git(repo(name, default_host), entry["path"].as_str(), dev),
-        entry["ref"].as_str().or(inline_ref),
+        Key::Git(repository, entry["path"].as_str().or(inline_path), dev),
+        explicit_ref.or(inline_ref),
+        conflicting_ref,
     ))
 }
 
@@ -224,7 +279,7 @@ fn compare_manifest(value: &Value, lock: &Lock, report: &mut LockReport) {
         }
         for (index, entry) in block["apm"].as_array().into_iter().flatten().enumerate() {
             let field = format!("{group}.apm[{index}]");
-            let Some((key, requested)) =
+            let Some((key, requested, conflicting_ref)) =
                 declaration(entry, default_host, group == "devDependencies")
             else {
                 report.flag(&field, "unsupported-source");
@@ -247,15 +302,17 @@ fn compare_manifest(value: &Value, lock: &Lock, report: &mut LockReport) {
             }
             report.dependencies[*i].declaration = Some(field.clone());
             let row = &lock.dependencies[*i];
+            let mut ref_mismatch = conflicting_ref;
             if let Some(requested) = requested {
-                let actual = if hex(requested, 40) {
+                let actual = if commit_selector(requested) {
                     row.resolved_commit.as_deref()
                 } else {
                     row.resolved_ref.as_deref()
                 };
-                if actual != Some(requested) {
-                    report.flag(&field, "ref-mismatch");
-                }
+                ref_mismatch |= !actual.is_some_and(|actual| same_selector(actual, requested));
+            }
+            if ref_mismatch {
+                report.flag(&field, "ref-mismatch");
             }
             // The lock contains the union across all declaring edges. Empty means all.
             let skills = entry["skills"]
@@ -322,13 +379,24 @@ fn snapshot(root: &Path, expected: Option<&str>) -> Result<(LockReport, Lock)> {
     let mut parents = BTreeMap::new();
     for (i, row) in lock.dependencies.iter().enumerate() {
         ensure!(!row.repo_url.trim().is_empty(), "Missing lock repository");
+        let key = package_key(
+            repo(&row.repo_url, row.host.as_deref().unwrap_or("github.com")),
+            row.virtual_path.as_deref(),
+        );
         parents
-            .entry(repo(
-                &row.repo_url,
-                row.host.as_deref().unwrap_or("github.com"),
-            ))
+            .entry(key)
             .and_modify(|p| *p = None)
             .or_insert(Some(i));
+        if row.virtual_path.is_some() {
+            let key = package_key(
+                repo(&row.repo_url, row.host.as_deref().unwrap_or("github.com")),
+                None,
+            );
+            parents
+                .entry(key)
+                .and_modify(|p| *p = None)
+                .or_insert(Some(i));
+        }
     }
     for (i, row) in lock.dependencies.iter().enumerate() {
         let field = format!("dependencies[{i}]");
@@ -341,7 +409,12 @@ fn snapshot(root: &Path, expected: Option<&str>) -> Result<(LockReport, Lock)> {
         let parent = row
             .resolved_by
             .as_deref()
-            .and_then(|name| parents.get(&repo(name, "github.com")).copied().flatten())
+            .and_then(|name| {
+                parents
+                    .get(&package_key(repo(name, "github.com"), None))
+                    .copied()
+                    .flatten()
+            })
             .filter(|&p| lock.dependencies[p].depth.unwrap_or(1) < depth);
         if depth > 1 && parent.is_none() {
             report.flag(&field, "unknown-parent");
@@ -417,6 +490,7 @@ pub(crate) fn packages(root: &Path) -> Result<crate::package::Graph> {
                 name.path,
                 &row.virtual_path,
                 &row.local_path,
+                row.is_dev,
             ))
         })
         .collect::<Result<Vec<_>>>()?;
