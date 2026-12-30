@@ -609,6 +609,13 @@ fn resolve_mcp(
             || config.mcp_servers.clone(),
             |settings| config.project_servers(settings),
         );
+    }
+    // Apply compares declarations before a provider rewrites the command or transport.
+    let plugin_declarations = (config.mcp.secret_mode != crate::secrets::McpSecretMode::Legacy
+        && config.plugins.enabled
+        && !config.plugins.selections.is_empty())
+    .then(|| projected_servers.clone());
+    if enabled {
         config
             .mcp
             .secret_mode
@@ -689,6 +696,7 @@ fn resolve_mcp(
         append_plugin_mcp_servers(
             PluginMcpContext {
                 config,
+                declarations: plugin_declarations.as_ref().unwrap_or(&projected_servers),
                 config_path,
                 agent,
                 root,
@@ -734,6 +742,7 @@ fn resolve_mcp(
 }
 
 struct PluginMcpContext<'a> {
+    declarations: &'a BTreeMap<String, McpServerConfig>,
     config: &'a Config,
     config_path: &'a Path,
     agent: McpAgent,
@@ -748,6 +757,7 @@ fn append_plugin_mcp_servers(
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<()> {
     let PluginMcpContext {
+        declarations,
         config,
         config_path,
         agent,
@@ -770,14 +780,9 @@ fn append_plugin_mcp_servers(
         Ok(report) => {
             for item in report.servers {
                 let approved = matches!(item.approval, crate::plugins::PluginMcpApproval::Allowed);
-                let collision = config
-                    .mcp_servers
-                    .get(&item.name)
-                    .is_some_and(|explicit| explicit != &item.server);
-                let identical_explicit = config
-                    .mcp_servers
-                    .get(&item.name)
-                    .is_some_and(|explicit| explicit == &item.server);
+                let explicit = declarations.get(&item.name);
+                let collision = explicit.is_some_and(|server| server != &item.server);
+                let identical_explicit = explicit == Some(&item.server);
                 if collision {
                     diagnostics.push(Diagnostic { code: DiagnosticCode::McpNameCollision, severity: DiagnosticSeverity::Error, target: Some("mcp".into()), path: Some(dest.into()), message: format!("Explicit MCP declaration and plugin contribution collide at {}; apply rejects differing definitions.", item.name) });
                 }
