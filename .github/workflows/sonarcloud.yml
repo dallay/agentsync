@@ -77,6 +77,30 @@ jobs:
           cargo llvm-cov --workspace --all-features --lcov --output-path target/coverage/rust.lcov.info
           cargo llvm-cov report --cobertura --output-path target/coverage/rust-cobertura.xml
 
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'pnpm'
+
+      - name: Install JS/TS dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Generate npm wrapper coverage report
+        run: |
+          mkdir -p target/coverage
+          pnpm --filter @dallay/agentsync run build
+          node --enable-source-maps --test --experimental-test-coverage \
+            --test-coverage-exclude="npm/agentsync/test/**" \
+            --test-reporter=spec --test-reporter-destination=stdout \
+            --test-reporter=lcov --test-reporter-destination=target/coverage/npm.lcov.info \
+            npm/agentsync/test/*.test.js
+
       - name: Analyze with SonarCloud
         if: ${{ env.SONAR_TOKEN != '' && (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork) }}
         uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9.0.0

@@ -104,40 +104,50 @@ export function getExePath(): string {
  * Rejects with an `AgentSyncError` if the binary fails to spawn, is terminated
  * by a signal, or exits with a non-zero exit code.
  */
-export async function main(
-	args: string[] = process.argv.slice(2),
-): Promise<void> {
-	const binaryPath = getExePath();
+export function main(args: string[] = process.argv.slice(2)): Promise<void> {
+	try {
+		const binaryPath = getExePath();
 
-	const result = spawnSync(binaryPath, args, {
-		stdio: "inherit",
-		env: process.env,
-	});
+		const result = spawnSync(binaryPath, args, {
+			stdio: "inherit",
+			env: process.env,
+		});
 
-	if (result.error) {
-		throw new AgentSyncError(
-			`Failed to execute agentsync: ${result.error.message}`,
-			1,
-			null,
-			{ cause: result.error },
-		);
-	}
+		if (result.error) {
+			return Promise.reject(
+				new AgentSyncError(
+					`Failed to execute agentsync: ${result.error.message}`,
+					1,
+					null,
+					{ cause: result.error },
+				),
+			);
+		}
 
-	if (result.status === null) {
-		const signalDetail = result.signal
-			? `signal ${result.signal}`
-			: "an unknown signal";
-		throw new AgentSyncError(
-			`agentsync terminated by ${signalDetail}`,
-			1,
-			result.signal,
-		);
-	}
+		if (result.status === null) {
+			const signalDetail = result.signal
+				? `signal ${result.signal}`
+				: "an unknown signal";
+			return Promise.reject(
+				new AgentSyncError(
+					`agentsync terminated by ${signalDetail}`,
+					1,
+					result.signal,
+				),
+			);
+		}
 
-	if (result.status !== 0) {
-		throw new AgentSyncError(
-			`agentsync exited with code ${result.status}`,
-			result.status,
-		);
+		if (result.status !== 0) {
+			return Promise.reject(
+				new AgentSyncError(
+					`agentsync exited with code ${result.status}`,
+					result.status,
+				),
+			);
+		}
+
+		return Promise.resolve();
+	} catch (error) {
+		return Promise.reject(error);
 	}
 }

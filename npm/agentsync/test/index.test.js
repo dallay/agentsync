@@ -161,6 +161,36 @@ describe("@dallay/agentsync programmatic and CLI entry points", () => {
 		assert.equal(result.stdout, "REJECTED_BY_SIGNAL");
 	});
 
+	it("rejects cleanly with AgentSyncError when spawning the binary fails", {
+		skip: isWindows || !platformPackage,
+	}, () => {
+		const mockDir = fs.mkdtempSync(path.join(tempRoot, "spawn-err-"));
+		const binaryPath = createMockPlatformBinary(mockDir, "process.exit(0);");
+		fs.chmodSync(binaryPath, 0o644);
+
+		const result = runNodeScript(
+			`
+			const assert = require("node:assert/strict");
+			const { AgentSyncError, main } = require(${JSON.stringify(INDEX_PATH)});
+			main([]).then(
+				() => { process.exit(99); },
+				(err) => {
+					assert.ok(err instanceof AgentSyncError);
+					assert.equal(err.exitCode, 1);
+					assert.equal(err.signal, null);
+					assert.ok(err.cause instanceof Error);
+					assert.match(err.message, /Failed to execute agentsync/);
+					process.stdout.write("REJECTED_SPAWN_ERROR");
+				}
+			);
+			`,
+			{ NODE_PATH: mockDir },
+		);
+
+		assert.equal(result.status, 0, result.stderr);
+		assert.equal(result.stdout, "REJECTED_SPAWN_ERROR");
+	});
+
 	it("CLI entry point forwards exit codes and handles missing binary", {
 		skip: isWindows || !platformPackage,
 	}, () => {
