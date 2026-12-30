@@ -6,19 +6,19 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Perform a dry run (build/verify without publishing)"
+        description: "Perform a dry run (build/verify without publishing; required when release_tag is set)"
         type: boolean
         default: true
       release_tag:
-        description: "Published release tag (e.g. v1.57.0) to dry-run or recover; leave empty for normal Release Please or branch dry-run"
+        description: "Published release tag (e.g. v1.56.0) for read-only dry-run verification; live historical recovery is disabled"
         type: string
         required: false
       source_run_id:
-        description: "Optional prior Release workflow run ID (e.g. 52565359934) for the same tag commit to reuse verified artifacts and build only missing target(s)"
+        description: "Optional prior Release workflow run ID for the same tag commit to reuse verified artifacts in read-only dry-run"
         type: string
         required: false
       expected_artifact_digests:
-        description: "Optional JSON object or name=sha256:<hex> lines pinning expected SHA-256 digests of reused artifacts"
+        description: "Required when source_run_id is set: JSON object or name=sha256:<hex> lines pinning ALL reused artifacts"
         type: string
         required: false
 
@@ -26,7 +26,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && format('{0}-{1}', inputs.dry_run && 'dry-run' || 'recovery', inputs.release_tag) || github.ref }}
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && format('dry-run-{0}', inputs.release_tag) || github.ref }}
   cancel-in-progress: false
 
 env:
@@ -34,11 +34,15 @@ env:
 
 jobs:
   # ==========================================================================
-  # Release Please / Tag Recovery Context Resolution
+  # Release Please / Read-Only Tag Recovery Context Resolution
   # ==========================================================================
   release-please:
     name: Release Please
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      checks: read
     outputs:
       new_release_created: ${{ steps.context.outputs.new_release_created }}
       pipeline_requested: ${{ steps.context.outputs.pipeline_requested }}
@@ -55,7 +59,7 @@ jobs:
     steps:
       - name: Generate GitHub App Token
         id: app-token
-        if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.dry_run && inputs.release_tag == '' && inputs.source_run_id == '') }}
+        if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.dry_run && inputs.release_tag == '' && inputs.source_run_id == '' && inputs.expected_artifact_digests == '') }}
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
         with:
           client-id: ${{ secrets.APP_ID }}
@@ -71,7 +75,7 @@ jobs:
 
       - name: Release Please
         id: release
-        if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.dry_run && inputs.release_tag == '' && inputs.source_run_id == '') }}
+        if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.dry_run && inputs.release_tag == '' && inputs.source_run_id == '' && inputs.expected_artifact_digests == '') }}
         uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
         with:
           token: ${{ steps.app-token.outputs.token }}
@@ -95,13 +99,16 @@ jobs:
         run: python3 .github/scripts/release_recovery.py resolve
 
   # ==========================================================================
-  # Recover Verified Original Artifacts (Partial-Artifact Recovery)
+  # Recover Verified Original Artifacts (Read-Only Dry-Run)
   # ==========================================================================
   recover-artifacts:
     name: Recover Verified Artifacts
     needs: release-please
-    if: needs.release-please.outputs.pipeline_requested == 'true' && needs.release-please.outputs.has_reused_targets == 'true'
+    if: needs.release-please.outputs.pipeline_requested == 'true' && needs.release-please.outputs.publish_requested == 'false' && needs.release-please.outputs.has_reused_targets == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     steps:
       - name: Checkout workflow tooling
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -297,20 +304,35 @@ jobs:
         run: |
           set -euo pipefail
           rustc -vV
+          if [ "$RELEASE_VERSION" = "dry-run" ]; then
+            EXPECTED_CLI_VERSION="$(python3 -c 'import pathlib, re; text = pathlib.Path("Cargo.toml").read_text(encoding="utf-8"); m = re.search(r"(?ms)^\[package\]\s.*?\nversion\s*=\s*\"([^\"]+)\"", text); assert m, "missing [package] version"; print(m.group(1))')"
+          else
+            EXPECTED_CLI_VERSION="$RELEASE_VERSION"
+          fi
           IFS=',' read -r -a TARGET_LIST <<< "$MACOS_TARGETS"
           for target in "${TARGET_LIST[@]}"; do
             echo "::group::Build and smoke-test ${target}"
-            cargo build --release --target "$target"
+            cargo build --release --locked --target "$target"
             bin="target/${target}/release/agentsync"
             file "$bin"
             if [ "$target" = "aarch64-apple-darwin" ]; then
               file "$bin" | grep -q "arm64"
-              "$bin" --version
+              actual_version="$("$bin" --version)"
+              echo "$actual_version"
+              if [ "$actual_version" != "agentsync ${EXPECTED_CLI_VERSION}" ]; then
+                echo "Version mismatch for ${target}: expected 'agentsync ${EXPECTED_CLI_VERSION}', got '${actual_version}'" >&2
+                exit 1
+              fi
               "$bin" --help >/dev/null
             elif [ "$target" = "x86_64-apple-darwin" ]; then
               file "$bin" | grep -q "x86_64"
               # Fail closed if Rosetta / x86_64 execution is unavailable (no file-only fallback)
-              arch -x86_64 "$bin" --version
+              actual_version="$(arch -x86_64 "$bin" --version)"
+              echo "$actual_version"
+              if [ "$actual_version" != "agentsync ${EXPECTED_CLI_VERSION}" ]; then
+                echo "Version mismatch for ${target}: expected 'agentsync ${EXPECTED_CLI_VERSION}', got '${actual_version}'" >&2
+                exit 1
+              fi
               arch -x86_64 "$bin" --help >/dev/null
             else
               echo "Unexpected macOS target: $target" >&2
@@ -416,20 +438,14 @@ jobs:
           if-no-files-found: error
 
   # ==========================================================================
-  # Upload Release Assets (No-Clobber)
+  # Upload Release Assets
   # ==========================================================================
   upload-assets:
     name: Upload Release Assets
-    needs: [release-please, recover-artifacts, build-binaries]
-    if: ${{ always() && !cancelled() && needs.release-please.result == 'success' && needs.release-please.outputs.publish_requested == 'true' && ((needs.release-please.outputs.has_reused_targets == 'true' && needs.recover-artifacts.result == 'success') || (needs.release-please.outputs.has_reused_targets != 'true' && needs.recover-artifacts.result == 'skipped')) && ((needs.release-please.outputs.has_missing_targets == 'true' && needs.build-binaries.result == 'success') || (needs.release-please.outputs.has_missing_targets != 'true' && needs.build-binaries.result == 'skipped')) }}
+    needs: [release-please, build-binaries]
+    if: needs.release-please.outputs.new_release_created == 'true' && needs.release-please.outputs.publish_requested == 'true' && !(github.event_name == 'workflow_dispatch' && (inputs.dry_run || inputs.release_tag != '' || inputs.source_run_id != '' || inputs.expected_artifact_digests != ''))
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout workflow tooling
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ github.workflow_sha }}
-          persist-credentials: false
-
       - name: Generate GitHub App Token
         id: app-token
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
@@ -447,26 +463,20 @@ jobs:
       - name: List artifacts
         run: ls -la artifacts/
 
-      - name: Upload missing assets to GitHub Release (no-clobber)
-        env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
-          PUBLISH_REQUESTED: ${{ needs.release-please.outputs.publish_requested }}
-          RELEASE_TAG: ${{ needs.release-please.outputs.release_git_tag }}
-          RELEASE_VERSION: ${{ needs.release-please.outputs.release_version }}
-        run: |
-          python3 .github/scripts/release_recovery.py upload-release-assets \
-            --tag "$RELEASE_TAG" \
-            --version "$RELEASE_VERSION" \
-            --artifact-dir artifacts
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
+        with:
+          tag_name: ${{ needs.release-please.outputs.release_git_tag }}
+          files: artifacts/*
+          token: ${{ steps.app-token.outputs.token }}
 
   # ==========================================================================
   # Publish NPM Platform-Specific Packages
   # ==========================================================================
   publish-npm-binaries:
     name: Publish NPM (${{ matrix.config.name }})
-    needs: [release-please, recover-artifacts, build-binaries]
-    if: ${{ always() && !cancelled() && needs.release-please.result == 'success' && needs.release-please.outputs.publish_requested == 'true' && ((needs.release-please.outputs.has_reused_targets == 'true' && needs.recover-artifacts.result == 'success') || (needs.release-please.outputs.has_reused_targets != 'true' && needs.recover-artifacts.result == 'skipped')) && ((needs.release-please.outputs.has_missing_targets == 'true' && needs.build-binaries.result == 'success') || (needs.release-please.outputs.has_missing_targets != 'true' && needs.build-binaries.result == 'skipped')) }}
+    needs: [release-please, build-binaries]
+    if: needs.release-please.outputs.new_release_created == 'true' && needs.release-please.outputs.publish_requested == 'true' && !(github.event_name == 'workflow_dispatch' && (inputs.dry_run || inputs.release_tag != '' || inputs.source_run_id != '' || inputs.expected_artifact_digests != ''))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -672,20 +682,9 @@ jobs:
           fi
           popd > /dev/null
 
-          # Publish the package (tolerate already-published version on recovery reruns)
+          # Publish the package
           cd "../npm/${node_pkg}"
           cat package.json
-          if PUBLISHED_VERSION="$(npm view "@dallay/${node_pkg}@${node_version}" version 2>&1)"; then
-            if [ "$PUBLISHED_VERSION" = "$node_version" ]; then
-              echo "@dallay/${node_pkg}@${node_version} is already published on npm; skipping publish."
-              exit 0
-            fi
-            echo "Unexpected npm view output for @dallay/${node_pkg}@${node_version}: ${PUBLISHED_VERSION}" >&2
-            exit 1
-          elif ! grep -Eiq 'E404|404 Not Found|is not in this registry' <<< "$PUBLISHED_VERSION"; then
-            echo "Failed to check existing npm package @dallay/${node_pkg}@${node_version}: ${PUBLISHED_VERSION}" >&2
-            exit 1
-          fi
           echo "Publishing @dallay/${node_pkg}@${node_version}..."
           pnpm publish --provenance --access public --no-git-checks
         env:
@@ -697,7 +696,7 @@ jobs:
   publish-npm-base:
     name: Publish NPM Base Package
     needs: [release-please, publish-npm-binaries]
-    if: ${{ always() && !cancelled() && needs.release-please.result == 'success' && needs.release-please.outputs.publish_requested == 'true' && needs.publish-npm-binaries.result == 'success' }}
+    if: needs.release-please.outputs.new_release_created == 'true' && needs.release-please.outputs.publish_requested == 'true' && !(github.event_name == 'workflow_dispatch' && (inputs.dry_run || inputs.release_tag != '' || inputs.source_run_id != '' || inputs.expected_artifact_digests != ''))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -786,32 +785,19 @@ jobs:
           pnpm run build
 
       - name: Publish base package to NPM
-        shell: bash
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          VERSION: ${{ needs.release-please.outputs.release_version }}
         run: |
           cd npm/agentsync
-          if PUBLISHED_VERSION="$(npm view "@dallay/agentsync@${VERSION}" version 2>&1)"; then
-            if [ "$PUBLISHED_VERSION" = "$VERSION" ]; then
-              echo "@dallay/agentsync@${VERSION} is already published on npm; skipping publish."
-              exit 0
-            fi
-            echo "Unexpected npm view output for @dallay/agentsync@${VERSION}: ${PUBLISHED_VERSION}" >&2
-            exit 1
-          elif ! grep -Eiq 'E404|404 Not Found|is not in this registry' <<< "$PUBLISHED_VERSION"; then
-            echo "Failed to check existing npm package @dallay/agentsync@${VERSION}: ${PUBLISHED_VERSION}" >&2
-            exit 1
-          fi
           pnpm publish --provenance --access public --no-git-checks
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
   # ==========================================================================
   # Publish to crates.io
   # ==========================================================================
   publish-crates:
     name: Publish to crates.io
-    needs: [release-please, recover-artifacts, build-binaries]
-    if: ${{ always() && !cancelled() && needs.release-please.result == 'success' && needs.release-please.outputs.publish_requested == 'true' && ((needs.release-please.outputs.has_reused_targets == 'true' && needs.recover-artifacts.result == 'success') || (needs.release-please.outputs.has_reused_targets != 'true' && needs.recover-artifacts.result == 'skipped')) && ((needs.release-please.outputs.has_missing_targets == 'true' && needs.build-binaries.result == 'success') || (needs.release-please.outputs.has_missing_targets != 'true' && needs.build-binaries.result == 'skipped')) }}
+    needs: [release-please, build-binaries]
+    if: needs.release-please.outputs.new_release_created == 'true' && needs.release-please.outputs.publish_requested == 'true' && !(github.event_name == 'workflow_dispatch' && (inputs.dry_run || inputs.release_tag != '' || inputs.source_run_id != '' || inputs.expected_artifact_digests != ''))
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -844,51 +830,17 @@ jobs:
           toolchain: stable
 
       - name: Publish to crates.io
-        shell: bash
+        run: cargo publish --locked
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-          RELEASE_VERSION: ${{ needs.release-please.outputs.release_version }}
-        run: |
-          set -euo pipefail
-          STATUS="$(python3 - "$RELEASE_VERSION" <<'PY'
-          import json
-          import sys
-          import urllib.error
-          import urllib.request
-
-          version = sys.argv[1]
-          url = f"https://crates.io/api/v1/crates/agentsync/{version}"
-          request = urllib.request.Request(url, headers={"User-Agent": "dallay-agentsync-release-workflow"})
-          try:
-              with urllib.request.urlopen(request, timeout=30) as response:
-                  payload = json.loads(response.read().decode("utf-8"))
-              info = payload.get("version", {})
-              if info.get("num") == version and info.get("yanked") is False:
-                  print("published")
-              else:
-                  print(f"unexpected crates.io version metadata: {info}", file=sys.stderr)
-                  sys.exit(1)
-          except urllib.error.HTTPError as err:
-              if err.code == 404:
-                  print("missing")
-              else:
-                  print(f"crates.io lookup failed with HTTP {err.code}", file=sys.stderr)
-                  sys.exit(1)
-          PY
-          )"
-          if [ "$STATUS" = "published" ]; then
-            echo "agentsync ${RELEASE_VERSION} is already published on crates.io; skipping cargo publish."
-            exit 0
-          fi
-          cargo publish --locked
 
   # ==========================================================================
   # Publish Docker Image - Docker Hub & GitHub Container Registry
   # ==========================================================================
   publish-docker:
     name: Publish Docker Image
-    needs: [release-please, recover-artifacts, build-binaries]
-    if: ${{ always() && !cancelled() && needs.release-please.result == 'success' && needs.release-please.outputs.publish_requested == 'true' && ((needs.release-please.outputs.has_reused_targets == 'true' && needs.recover-artifacts.result == 'success') || (needs.release-please.outputs.has_reused_targets != 'true' && needs.recover-artifacts.result == 'skipped')) && ((needs.release-please.outputs.has_missing_targets == 'true' && needs.build-binaries.result == 'success') || (needs.release-please.outputs.has_missing_targets != 'true' && needs.build-binaries.result == 'skipped')) }}
+    needs: [release-please, build-binaries]
+    if: needs.release-please.outputs.new_release_created == 'true' && needs.release-please.outputs.publish_requested == 'true' && !(github.event_name == 'workflow_dispatch' && (inputs.dry_run || inputs.release_tag != '' || inputs.source_run_id != '' || inputs.expected_artifact_digests != ''))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1030,6 +982,19 @@ jobs:
               echo "::error::Build Binaries did not succeed (${BUILD_RESULT})."
               failed=1
             fi
+            for pair in \
+              "Upload Assets:${UPLOAD_ASSETS_RESULT}" \
+              "Publish NPM Platform Packages:${PUBLISH_NPM_BINARIES_RESULT}" \
+              "Publish NPM Base Package:${PUBLISH_NPM_BASE_RESULT}" \
+              "Publish to crates.io:${PUBLISH_CRATES_RESULT}" \
+              "Publish Docker Image:${PUBLISH_DOCKER_RESULT}"; do
+              label="${pair%%:*}"
+              result="${pair#*:}"
+              if [ "$result" != "skipped" ]; then
+                echo "::error::Dry-run safety violation: '${label}' must be skipped, got (${result})."
+                failed=1
+              fi
+            done
             if [ "$failed" -ne 0 ]; then
               exit 1
             fi

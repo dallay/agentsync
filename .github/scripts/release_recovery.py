@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Safe tag-scoped dry-run, partial-artifact recovery, and no-clobber release upload."""
+"""Read-only tag dry-run, partial-artifact recovery, and release context helper."""
 
 from __future__ import annotations
 
@@ -20,10 +20,28 @@ import zipfile
 CANONICAL_REPO = "dallay/agentsync"
 CANONICAL_BRANCH_REF = "refs/heads/main"
 RELEASE_WORKFLOW_PATH = ".github/workflows/release.yml"
+GITHUB_ACTIONS_APP_ID = 15368
 TAG_PATTERN = re.compile(r"^v((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))$")
 SHA_PATTERN = re.compile(r"^[0-9a-f]{40}$")
 DIGEST_PATTERN = re.compile(r"^sha256:([0-9a-f]{64})$")
 RUN_ID_PATTERN = re.compile(r"^[1-9][0-9]*$")
+
+# Mirrors .github/rulesets/main.json required native/security CI checks.
+REQUIRED_CI_CHECKS: tuple[str, ...] = (
+    "Check",
+    "Rustfmt",
+    "Clippy",
+    "Build (macos-latest)",
+    "Build (ubuntu-latest)",
+    "Build (windows-latest)",
+    "Test (macos-latest)",
+    "Test (ubuntu-latest)",
+    "Test (windows-latest)",
+    "Security Audit",
+    "E2E Tests (alpine)",
+    "E2E Tests (arch)",
+    "E2E Tests (ubuntu)",
+)
 
 TARGET_SPECS: tuple[dict[str, str], ...] = (
     {"target": "x86_64-unknown-linux-gnu", "os": "ubuntu-latest", "archive": "tar.gz"},
@@ -41,7 +59,7 @@ MACOS_TARGETS: tuple[str, ...] = ("aarch64-apple-darwin", "x86_64-apple-darwin")
 
 
 class ReleaseError(RuntimeError):
-    """Fail-closed error for release validation, recovery, or upload."""
+    """Fail-closed error for release validation or read-only artifact recovery."""
 
 
 def require(condition: bool, message: str) -> None:
@@ -71,13 +89,18 @@ def run_cmd(command: list[str], *, cwd: Path | None = None, stdout_file=None) ->
     return result.stdout if stdout_file is None else ""
 
 
-def gh_api_json(endpoint: str, *, repo: str = CANONICAL_REPO) -> dict:
-    raw = run_cmd(["gh", "api", "--method", "GET", f"repos/{repo}/{endpoint}"])
+def gh_api_json(endpoint: str, *, paginate: bool = False, repo: str = CANONICAL_REPO):
+    cmd = ["gh", "api", "--method", "GET"]
+    if paginate:
+        cmd.extend(["--paginate", "--slurp"])
+    cmd.append(f"repos/{repo}/{endpoint}")
+    raw = run_cmd(cmd)
     try:
         data = json.loads(raw)
     except json.JSONDecodeError as error:
         raise ReleaseError(f"invalid JSON from gh api {endpoint}: {error}") from error
-    require(isinstance(data, dict), f"unexpected JSON payload from gh api {endpoint}")
+    expected_type = list if paginate else dict
+    require(isinstance(data, expected_type), f"unexpected JSON payload from gh api {endpoint}")
     return data
 
 
@@ -168,11 +191,54 @@ def validate_release_metadata(release: dict, tag: str) -> str | None:
     return None
 
 
+def validate_required_ci_checks(sha: str, check_runs_payload: dict | list[dict]) -> None:
+    pages = check_runs_payload if isinstance(check_runs_payload, list) else [check_runs_payload]
+    runs: list[dict] = []
+    for page in pages:
+        require(isinstance(page, dict) and isinstance(page.get("check_runs"), list), "invalid check-runs payload")
+        runs.extend(page["check_runs"])
+
+    latest_by_name: dict[str, dict] = {}
+    for run in runs:
+        if not isinstance(run, dict):
+            continue
+        name = run.get("name")
+        if name not in REQUIRED_CI_CHECKS:
+            continue
+        app = run.get("app")
+        if not isinstance(app, dict) or app.get("id") != GITHUB_ACTIONS_APP_ID:
+            continue
+        head_sha = run.get("head_sha")
+        if head_sha is not None and head_sha != sha:
+            continue
+        run_id = run.get("id")
+        if not isinstance(run_id, int):
+            continue
+        previous = latest_by_name.get(name)
+        if previous is None or run_id > previous["id"]:
+            latest_by_name[name] = run
+
+    failures: list[str] = []
+    for check_name in REQUIRED_CI_CHECKS:
+        run = latest_by_name.get(check_name)
+        if run is None:
+            failures.append(f"{check_name}=missing")
+            continue
+        if run.get("status") != "completed" or run.get("conclusion") != "success":
+            failures.append(f"{check_name}={run.get('status')}/{run.get('conclusion')}")
+
+    require(
+        not failures,
+        f"required native/security CI checks did not all succeed for {sha}: {', '.join(failures)}",
+    )
+
+
 def resolve_verified_tag(
     tag: str,
     *,
     repo_dir: Path | None = None,
     fetch_release=None,
+    fetch_check_runs=None,
 ) -> dict[str, str]:
     safe_tag, version = sanitize_release_tag(tag)
     encoded_tag = quote(safe_tag, safe="")
@@ -202,6 +268,13 @@ def resolve_verified_tag(
         manifest_version == version,
         f"tag version ({version}) does not match Cargo.toml version ({manifest_version}) at {safe_sha}",
     )
+
+    check_runs_payload = (
+        fetch_check_runs(safe_sha)
+        if fetch_check_runs is not None
+        else gh_api_json(f"commits/{safe_sha}/check-runs?per_page=100", paginate=True)
+    )
+    validate_required_ci_checks(safe_sha, check_runs_payload)
     return {"tag": safe_tag, "version": version, "sha": safe_sha}
 
 
@@ -246,13 +319,16 @@ def validate_source_run_artifacts(
     run_data: dict,
     artifacts_payload: dict,
     *,
-    expected_digests: dict[str, str] | None = None,
+    expected_digests: dict[str, str],
     canonical_repo: str = CANONICAL_REPO,
 ) -> dict[str, dict]:
     require(RUN_ID_PATTERN.fullmatch(run_id) is not None, f"invalid source_run_id: {run_id}")
+    require(bool(expected_digests), "expected_artifact_digests must pin all reused artifacts for source_run_id")
     require(str(run_data.get("id")) == run_id, "source run ID mismatch")
     require(run_data.get("path") == RELEASE_WORKFLOW_PATH, f"source run must be {RELEASE_WORKFLOW_PATH}")
     require(run_data.get("status") == "completed", "source run must be completed")
+    require(run_data.get("head_branch") == "main", "source run must originate from main")
+    require(run_data.get("event") in ("push", "workflow_dispatch"), "source run must be push or workflow_dispatch")
     require(
         run_data.get("repository", {}).get("full_name") == canonical_repo
         and run_data.get("head_repository", {}).get("full_name") == canonical_repo,
@@ -288,29 +364,31 @@ def validate_source_run_artifacts(
             isinstance(digest, str) and DIGEST_PATTERN.fullmatch(digest.lower()) is not None,
             f"missing or invalid SHA-256 digest for source artifact {name}",
         )
-        normalized_digest = digest.lower()
         reusable[target] = {
             "id": artifact_id,
             "name": name,
             "target": target,
             "size_in_bytes": size,
-            "digest": normalized_digest,
+            "digest": digest.lower(),
         }
 
     require(len(reusable) > 0, f"source run {run_id} has no reusable agentsync-* target artifacts")
 
-    if expected_digests:
-        for artifact_name, expected_digest in expected_digests.items():
-            target = artifact_name[len("agentsync-"):]
-            require(
-                target in reusable,
-                f"expected pinned artifact {artifact_name} not found in source run {run_id}",
-            )
-            actual_digest = reusable[target]["digest"]
-            require(
-                actual_digest == expected_digest,
-                f"digest mismatch for {artifact_name}: expected {expected_digest}, got {actual_digest}",
-            )
+    reusable_names = {meta["name"] for meta in reusable.values()}
+    pinned_names = set(expected_digests.keys())
+    missing_pins = sorted(reusable_names - pinned_names)
+    extra_pins = sorted(pinned_names - reusable_names)
+    require(
+        not missing_pins and not extra_pins,
+        "expected_artifact_digests must pin every reused artifact exactly "
+        f"(missing pins: {missing_pins}, unexpected pins: {extra_pins})",
+    )
+    for target, meta in reusable.items():
+        expected_digest = expected_digests[meta["name"]]
+        require(
+            meta["digest"] == expected_digest,
+            f"digest mismatch for {meta['name']}: expected {expected_digest}, got {meta['digest']}",
+        )
 
     return reusable
 
@@ -340,11 +418,7 @@ def build_matrix_for_targets(targets: list[str]) -> list[dict[str, str]]:
             )
 
     if macos_selected:
-        macos_name = (
-            "macos-arm64+x64"
-            if len(macos_selected) == len(MACOS_TARGETS)
-            else macos_selected[0]
-        )
+        macos_name = "macos-arm64+x64" if len(macos_selected) == len(MACOS_TARGETS) else macos_selected[0]
         matrix.append(
             {
                 "name": macos_name,
@@ -354,7 +428,6 @@ def build_matrix_for_targets(targets: list[str]) -> list[dict[str, str]]:
                 "archive": "tar.gz",
             }
         )
-
     return matrix
 
 
@@ -370,11 +443,10 @@ def extract_verified_artifact_zip(
     require(archive_zip.stat().st_size == expected_size, f"artifact size mismatch for {target}")
     match = DIGEST_PATTERN.fullmatch(expected_digest.lower())
     require(match is not None, f"invalid expected digest for {target}: {expected_digest}")
-    expected_hex = match.group(1)
     actual_hex = sha256_file(archive_zip)
     require(
-        actual_hex == expected_hex,
-        f"artifact zip SHA-256 mismatch for {target}: expected {expected_hex}, got {actual_hex}",
+        actual_hex == match.group(1),
+        f"artifact zip SHA-256 mismatch for {target}: expected {match.group(1)}, got {actual_hex}",
     )
 
     ext = TARGET_BY_NAME[target]["archive"]
@@ -413,6 +485,7 @@ def resolve_release_context(
     *,
     repo_dir: Path | None = None,
     fetch_release=None,
+    fetch_check_runs=None,
     fetch_run=None,
     fetch_artifacts=None,
 ) -> dict[str, str]:
@@ -420,17 +493,72 @@ def resolve_release_context(
     dry_run = parse_bool(env.get("DRY_RUN"))
     input_release_tag = (env.get("INPUT_RELEASE_TAG") or "").strip()
     source_run_id = (env.get("SOURCE_RUN_ID") or "").strip()
-    expected_digests_raw = env.get("EXPECTED_ARTIFACT_DIGESTS") or ""
+    expected_digests_raw = (env.get("EXPECTED_ARTIFACT_DIGESTS") or "").strip()
     repository = env.get("GITHUB_REPOSITORY", "")
     git_ref = env.get("GITHUB_REF", "")
     github_sha = env.get("GITHUB_SHA", "")
 
-    if source_run_id:
-        require(bool(input_release_tag), "source_run_id requires release_tag to be set")
+    has_recovery_input = bool(input_release_tag or source_run_id or expected_digests_raw)
+    if has_recovery_input:
+        require(event_name == "workflow_dispatch", f"unsupported event for tag recovery: {event_name}")
+        require(
+            dry_run,
+            "live historical tag recovery is disabled; run with dry_run=true (read-only) "
+            "until per-registry digest and provenance verification is implemented",
+        )
+        require(bool(input_release_tag), "source_run_id and expected_artifact_digests require release_tag")
+        if expected_digests_raw:
+            require(bool(source_run_id), "expected_artifact_digests requires source_run_id")
 
-    if event_name == "workflow_dispatch" and not input_release_tag:
+        verified = resolve_verified_tag(
+            input_release_tag,
+            repo_dir=repo_dir,
+            fetch_release=fetch_release,
+            fetch_check_runs=fetch_check_runs,
+        )
+        reused_targets: list[str] = []
+        missing_targets: list[str] = list(ALL_TARGETS)
+        safe_source_run_id = ""
+        if source_run_id:
+            safe_source_run_id = sanitize_identifier(source_run_id, RUN_ID_PATTERN, "source_run_id")
+            expected_digests = parse_expected_digests(expected_digests_raw)
+            run_data = (
+                fetch_run(safe_source_run_id)
+                if fetch_run is not None
+                else gh_api_json(f"actions/runs/{safe_source_run_id}")
+            )
+            artifacts_payload = (
+                fetch_artifacts(safe_source_run_id)
+                if fetch_artifacts is not None
+                else gh_api_json(f"actions/runs/{safe_source_run_id}/artifacts?per_page=100")
+            )
+            reusable = validate_source_run_artifacts(
+                safe_source_run_id,
+                verified["sha"],
+                run_data,
+                artifacts_payload,
+                expected_digests=expected_digests,
+            )
+            reused_targets = [target for target in ALL_TARGETS if target in reusable]
+            missing_targets = [target for target in ALL_TARGETS if target not in reusable]
+
+        return {
+            "new_release_created": "false",
+            "pipeline_requested": "true",
+            "publish_requested": "false",
+            "release_version": verified["version"],
+            "release_git_tag": verified["tag"],
+            "release_sha": verified["sha"],
+            "source_run_id": safe_source_run_id,
+            "reused_targets": json.dumps(reused_targets),
+            "has_reused_targets": "true" if reused_targets else "false",
+            "missing_targets": json.dumps(missing_targets),
+            "has_missing_targets": "true" if missing_targets else "false",
+            "build_matrix": json.dumps(build_matrix_for_targets(missing_targets)),
+        }
+
+    if event_name == "workflow_dispatch":
         if dry_run:
-            matrix = build_matrix_for_targets(list(ALL_TARGETS))
             return {
                 "new_release_created": "false",
                 "pipeline_requested": "true",
@@ -443,165 +571,55 @@ def resolve_release_context(
                 "has_reused_targets": "false",
                 "missing_targets": json.dumps(list(ALL_TARGETS)),
                 "has_missing_targets": "true",
-                "build_matrix": json.dumps(matrix),
+                "build_matrix": json.dumps(build_matrix_for_targets(list(ALL_TARGETS))),
             }
         require(
             repository == CANONICAL_REPO and git_ref == CANONICAL_BRANCH_REF,
             "non-dry-run release dispatch is restricted to refs/heads/main in dallay/agentsync",
         )
 
-    if event_name == "push" or (event_name == "workflow_dispatch" and not input_release_tag):
-        created = parse_bool(env.get("RP_RELEASE_CREATED"))
-        if not created:
-            return {
-                "new_release_created": "false",
-                "pipeline_requested": "false",
-                "publish_requested": "false",
-                "release_version": "",
-                "release_git_tag": "",
-                "release_sha": "",
-                "source_run_id": "",
-                "reused_targets": "[]",
-                "has_reused_targets": "false",
-                "missing_targets": "[]",
-                "has_missing_targets": "false",
-                "build_matrix": "[]",
-            }
-        version = (env.get("RP_VERSION") or "").strip()
-        tag = (env.get("RP_TAG_NAME") or "").strip()
-        sha = (env.get("RP_SHA") or "").strip()
-        require(bool(version) and bool(tag), "release-please outputs are incomplete")
-        safe_tag, expected_version = sanitize_release_tag(tag)
-        require(
-            version == expected_version,
-            f"release-please version ({version}) does not match tag ({safe_tag})",
-        )
-        if not sha:
-            sha = run_cmd(["git", "rev-parse", "--verify", f"refs/tags/{safe_tag}^{{commit}}"], cwd=repo_dir).strip()
-        if not sha:
-            sha = github_sha
-        safe_sha = sanitize_identifier(sha, SHA_PATTERN, "release SHA")
-        matrix = build_matrix_for_targets(list(ALL_TARGETS))
+    require(event_name in ("push", "workflow_dispatch"), f"unsupported event: {event_name}")
+    if not parse_bool(env.get("RP_RELEASE_CREATED")):
         return {
-            "new_release_created": "true",
-            "pipeline_requested": "true",
-            "publish_requested": "true",
-            "release_version": expected_version,
-            "release_git_tag": safe_tag,
-            "release_sha": safe_sha,
+            "new_release_created": "false",
+            "pipeline_requested": "false",
+            "publish_requested": "false",
+            "release_version": "",
+            "release_git_tag": "",
+            "release_sha": "",
             "source_run_id": "",
             "reused_targets": "[]",
             "has_reused_targets": "false",
-            "missing_targets": json.dumps(list(ALL_TARGETS)),
-            "has_missing_targets": "true",
-            "build_matrix": json.dumps(matrix),
+            "missing_targets": "[]",
+            "has_missing_targets": "false",
+            "build_matrix": "[]",
         }
 
-    require(event_name == "workflow_dispatch", f"unsupported event for tag resolution: {event_name}")
-    publish_requested = not dry_run
-    if publish_requested:
-        require(
-            repository == CANONICAL_REPO and git_ref == CANONICAL_BRANCH_REF,
-            "non-dry-run tag recovery is restricted to refs/heads/main in dallay/agentsync",
-        )
-
-    verified = resolve_verified_tag(input_release_tag, repo_dir=repo_dir, fetch_release=fetch_release)
-    reused_targets: list[str] = []
-    missing_targets: list[str] = list(ALL_TARGETS)
-
-    safe_source_run_id = ""
-    if source_run_id:
-        safe_source_run_id = sanitize_identifier(source_run_id, RUN_ID_PATTERN, "source_run_id")
-        expected_digests = parse_expected_digests(expected_digests_raw)
-        run_data = (
-            fetch_run(safe_source_run_id)
-            if fetch_run is not None
-            else gh_api_json(f"actions/runs/{safe_source_run_id}")
-        )
-        artifacts_payload = (
-            fetch_artifacts(safe_source_run_id)
-            if fetch_artifacts is not None
-            else gh_api_json(f"actions/runs/{safe_source_run_id}/artifacts?per_page=100")
-        )
-        reusable = validate_source_run_artifacts(
-            safe_source_run_id,
-            verified["sha"],
-            run_data,
-            artifacts_payload,
-            expected_digests=expected_digests,
-        )
-        reused_targets = [target for target in ALL_TARGETS if target in reusable]
-        missing_targets = [target for target in ALL_TARGETS if target not in reusable]
-
-    matrix = build_matrix_for_targets(missing_targets)
+    version = (env.get("RP_VERSION") or "").strip()
+    tag = (env.get("RP_TAG_NAME") or "").strip()
+    sha = (env.get("RP_SHA") or "").strip()
+    require(bool(version) and bool(tag), "release-please outputs are incomplete")
+    safe_tag, expected_version = sanitize_release_tag(tag)
+    require(version == expected_version, f"release-please version ({version}) does not match tag ({safe_tag})")
+    if not sha:
+        sha = run_cmd(["git", "rev-parse", "--verify", f"refs/tags/{safe_tag}^{{commit}}"], cwd=repo_dir).strip()
+    if not sha:
+        sha = github_sha
+    safe_sha = sanitize_identifier(sha, SHA_PATTERN, "release SHA")
     return {
         "new_release_created": "true",
         "pipeline_requested": "true",
-        "publish_requested": "true" if publish_requested else "false",
-        "release_version": verified["version"],
-        "release_git_tag": verified["tag"],
-        "release_sha": verified["sha"],
-        "source_run_id": safe_source_run_id,
-        "reused_targets": json.dumps(reused_targets),
-        "has_reused_targets": "true" if reused_targets else "false",
-        "missing_targets": json.dumps(missing_targets),
-        "has_missing_targets": "true" if missing_targets else "false",
-        "build_matrix": json.dumps(matrix),
+        "publish_requested": "true",
+        "release_version": expected_version,
+        "release_git_tag": safe_tag,
+        "release_sha": safe_sha,
+        "source_run_id": "",
+        "reused_targets": "[]",
+        "has_reused_targets": "false",
+        "missing_targets": json.dumps(list(ALL_TARGETS)),
+        "has_missing_targets": "true",
+        "build_matrix": json.dumps(build_matrix_for_targets(list(ALL_TARGETS))),
     }
-
-
-def plan_no_clobber_release_upload(
-    artifact_dir: Path,
-    *,
-    version: str,
-    remote_asset_names: set[str],
-    download_remote_asset,
-) -> tuple[list[Path], list[str]]:
-    expected_files: list[tuple[Path, Path]] = []
-    for spec in TARGET_SPECS:
-        archive_name = f"agentsync-{version}-{spec['target']}.{spec['archive']}"
-        archive_path = artifact_dir / archive_name
-        sidecar_path = artifact_dir / f"{archive_name}.sha256"
-        require(archive_path.is_file(), f"missing release archive: {archive_name}")
-        require(sidecar_path.is_file(), f"missing release checksum sidecar: {sidecar_path.name}")
-        verify_archive_checksum(archive_path, sidecar_path)
-        expected_files.append((archive_path, sidecar_path))
-
-    to_upload: list[Path] = []
-    already_present: list[str] = []
-
-    with tempfile.TemporaryDirectory(prefix="agentsync-release-verify-") as temp_root:
-        verify_dir = Path(temp_root)
-        for archive_path, sidecar_path in expected_files:
-            archive_exists = archive_path.name in remote_asset_names
-            sidecar_exists = sidecar_path.name in remote_asset_names
-
-            if not archive_exists and not sidecar_exists:
-                to_upload.extend([archive_path, sidecar_path])
-                continue
-
-            require(
-                archive_exists,
-                f"release asset conflict: checksum sidecar {sidecar_path.name} exists without {archive_path.name}",
-            )
-            existing_archive = download_remote_asset(archive_path.name, verify_dir)
-            local_digest = sha256_file(archive_path)
-            remote_digest = sha256_file(existing_archive)
-            require(
-                remote_digest == local_digest,
-                f"release asset conflict (no-clobber): existing {archive_path.name} digest "
-                f"({remote_digest}) differs from candidate ({local_digest})",
-            )
-            already_present.append(archive_path.name)
-
-            if sidecar_exists:
-                existing_sidecar = download_remote_asset(sidecar_path.name, verify_dir)
-                verify_archive_checksum(existing_archive, existing_sidecar)
-                already_present.append(sidecar_path.name)
-            else:
-                to_upload.append(sidecar_path)
-
-    return to_upload, already_present
 
 
 def write_github_outputs(outputs: dict[str, str], output_file: Path | None) -> None:
@@ -656,82 +674,19 @@ def cmd_recover(args: argparse.Namespace) -> None:
             print(f"Verified recovered artifact {meta['name']} (id={meta['id']}, {meta['digest']})")
 
 
-def cmd_upload_release_assets(args: argparse.Namespace) -> None:
-    require(not parse_bool(os.environ.get("DRY_RUN")), "refusing to upload GitHub Release assets during dry_run")
-    require(
-        parse_bool(os.environ.get("PUBLISH_REQUESTED")),
-        "refusing to upload GitHub Release assets when publish_requested is not true",
-    )
-
-    safe_tag, version = sanitize_release_tag(args.tag.strip())
-    require(version == args.version.strip(), f"version ({args.version}) does not match tag ({safe_tag})")
-    encoded_tag = quote(safe_tag, safe="")
-    release = gh_api_json(f"releases/tags/{encoded_tag}")
-    validate_release_metadata(release, safe_tag)
-    assets = release.get("assets")
-    require(isinstance(assets, list), "GitHub Release response missing assets list")
-    remote_names = {asset["name"] for asset in assets if isinstance(asset, dict) and isinstance(asset.get("name"), str)}
-
-    def download_remote(name: str, directory: Path) -> Path:
-        safe_name = shlex.quote(name)
-        require(safe_name == name, f"unsafe release asset name: {name}")
-        run_cmd(
-            [
-                "gh",
-                "release",
-                "download",
-                safe_tag,
-                "--repo",
-                CANONICAL_REPO,
-                "--dir",
-                str(directory),
-                "--pattern",
-                safe_name,
-            ]
-        )
-        downloaded = directory / name
-        require(downloaded.is_file(), f"failed to download existing release asset: {name}")
-        return downloaded
-
-    to_upload, already_present = plan_no_clobber_release_upload(
-        Path(args.artifact_dir),
-        version=version,
-        remote_asset_names=remote_names,
-        download_remote_asset=download_remote,
-    )
-
-    if already_present:
-        print(f"Verified {len(already_present)} existing release asset(s) without overwriting: {', '.join(already_present)}")
-
-    if not to_upload:
-        print(f"All 16 release assets for {safe_tag} are already present and verified; nothing to upload.")
-        return
-
-    print(f"Uploading {len(to_upload)} missing release asset(s) to {safe_tag} (no-clobber)...")
-    run_cmd(
-        ["gh", "release", "upload", safe_tag, "--repo", CANONICAL_REPO, *[str(path) for path in to_upload]]
-    )
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    resolve_parser = subparsers.add_parser("resolve", help="Resolve release/recovery context and build matrix")
+    resolve_parser = subparsers.add_parser("resolve", help="Resolve release or read-only dry-run recovery context")
     resolve_parser.set_defaults(func=cmd_resolve)
 
-    recover_parser = subparsers.add_parser("recover", help="Download and verify original artifacts from a prior run")
+    recover_parser = subparsers.add_parser("recover", help="Download and verify original artifacts (read-only dry-run)")
     recover_parser.add_argument("--source-run-id", required=True)
     recover_parser.add_argument("--release-sha", required=True)
     recover_parser.add_argument("--release-version", required=True)
     recover_parser.add_argument("--output-dir", required=True)
     recover_parser.set_defaults(func=cmd_recover)
-
-    upload_parser = subparsers.add_parser("upload-release-assets", help="Upload missing GitHub Release assets without clobbering")
-    upload_parser.add_argument("--tag", required=True)
-    upload_parser.add_argument("--version", required=True)
-    upload_parser.add_argument("--artifact-dir", required=True)
-    upload_parser.set_defaults(func=cmd_upload_release_assets)
 
     args = parser.parse_args(argv)
     try:

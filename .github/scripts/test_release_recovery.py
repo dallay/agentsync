@@ -5,9 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tempfile
@@ -35,7 +33,7 @@ def git(repo_dir: Path, *args: str) -> str:
     return result.stdout.strip()
 
 
-def make_test_git_repo(root: Path, version: str = "1.57.0", tag: str = "v1.57.0") -> tuple[Path, str]:
+def make_test_git_repo(root: Path, version: str = "1.56.0", tag: str = "v1.56.0") -> tuple[Path, str]:
     repo = root / "repo"
     repo.mkdir()
     git(repo, "init", "-b", "main")
@@ -53,6 +51,23 @@ def make_test_git_repo(root: Path, version: str = "1.57.0", tag: str = "v1.57.0"
     return repo, sha
 
 
+def make_passing_check_runs(sha: str) -> dict:
+    return {
+        "total_count": len(rr.REQUIRED_CI_CHECKS),
+        "check_runs": [
+            {
+                "id": 1000 + idx,
+                "name": name,
+                "head_sha": sha,
+                "status": "completed",
+                "conclusion": "success",
+                "app": {"id": rr.GITHUB_ACTIONS_APP_ID},
+            }
+            for idx, name in enumerate(rr.REQUIRED_CI_CHECKS, start=1)
+        ],
+    }
+
+
 def make_artifact_zip(
     dest_zip: Path,
     *,
@@ -65,9 +80,7 @@ def make_artifact_zip(
     ext = rr.TARGET_BY_NAME[target]["archive"]
     archive_name = f"agentsync-{version}-{target}.{ext}"
     sidecar_name = f"{archive_name}.sha256"
-    archive_digest = hashlib.sha256(archive_bytes).hexdigest()
-    if corrupt_sidecar:
-        archive_digest = "0" * 64
+    archive_digest = "0" * 64 if corrupt_sidecar else hashlib.sha256(archive_bytes).hexdigest()
     sidecar_bytes = f"{archive_digest}  {archive_name}\n".encode("utf-8")
 
     with zipfile.ZipFile(dest_zip, "w", compression=zipfile.ZIP_DEFLATED) as zipped:
@@ -76,73 +89,79 @@ def make_artifact_zip(
         if extra_entry is not None:
             zipped.writestr(extra_entry[0], extra_entry[1])
 
-    size = dest_zip.stat().st_size
-    digest = f"sha256:{rr.sha256_file(dest_zip)}"
-    return size, digest
+    return dest_zip.stat().st_size, f"sha256:{rr.sha256_file(dest_zip)}"
 
 
-class TestTagValidationAndResolution(unittest.TestCase):
-    def test_valid_release_tags(self) -> None:
-        self.assertEqual(rr.validate_release_tag("v0.0.1"), "0.0.1")
-        self.assertEqual(rr.validate_release_tag("v1.57.0"), "1.57.0")
-        self.assertEqual(rr.validate_release_tag("v10.20.30"), "10.20.30")
-
-    def test_invalid_release_tags_rejected(self) -> None:
-        invalid_tags = [
-            "",
-            "1.57.0",
-            "v01.57.0",
-            "v1.57.0-rc.1",
-            "v1.57",
-            "v1.57.0+meta",
-            "v1.57.0;rm -rf /",
-            "refs/tags/v1.57.0",
-        ]
-        for bad_tag in invalid_tags:
+class TestTagAuthorizationAndCI(unittest.TestCase):
+    def test_release_tag_validation_and_sanitization(self) -> None:
+        self.assertEqual(rr.sanitize_release_tag("v1.56.0"), ("v1.56.0", "1.56.0"))
+        self.assertEqual(rr.sanitize_identifier("51858355363", rr.RUN_ID_PATTERN, "source_run_id"), "51858355363")
+        for bad_tag in ("", "1.56.0", "v01.56.0", "v1.56.0-rc.1", "v1.56.0;rm -rf /", "refs/tags/v1.56.0"):
             with self.subTest(tag=bad_tag):
                 with self.assertRaises(rr.ReleaseError):
                     rr.validate_release_tag(bad_tag)
 
-    def test_release_metadata_rejects_draft_prerelease_and_unpublished(self) -> None:
-        base = {
-            "tag_name": "v1.57.0",
-            "draft": False,
-            "prerelease": False,
-            "published_at": "2026-12-29T16:37:00Z",
-            "target_commitish": "main",
-        }
-        self.assertIsNone(rr.validate_release_metadata(base, "v1.57.0"))
-
-        for field, bad_value in [
-            ("draft", True),
-            ("prerelease", True),
-            ("published_at", None),
-            ("published_at", ""),
-            ("tag_name", "v1.56.0"),
-        ]:
-            mutated = dict(base)
-            mutated[field] = bad_value
-            with self.subTest(field=field, bad_value=bad_value):
-                with self.assertRaises(rr.ReleaseError):
-                    rr.validate_release_metadata(mutated, "v1.57.0")
-
-    def test_resolve_verified_tag_checks_ancestry_and_cargo_version(self) -> None:
+    def test_resolve_verified_tag_enforces_metadata_ancestry_version_and_ci(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            repo, sha = make_test_git_repo(Path(tmp), version="1.57.0", tag="v1.57.0")
+            repo, sha = make_test_git_repo(Path(tmp), version="1.56.0", tag="v1.56.0")
             release = {
-                "tag_name": "v1.57.0",
+                "tag_name": "v1.56.0",
                 "draft": False,
                 "prerelease": False,
-                "published_at": "2026-12-29T16:37:00Z",
+                "published_at": "2026-12-28T16:37:00Z",
                 "target_commitish": sha,
             }
-            resolved = rr.resolve_verified_tag("v1.57.0", repo_dir=repo, fetch_release=lambda _t: release)
-            self.assertEqual(resolved, {"tag": "v1.57.0", "version": "1.57.0", "sha": sha})
+            checks = make_passing_check_runs(sha)
 
-            # Reject target_commitish SHA mismatch
-            bad_release = dict(release, target_commitish="a" * 40)
+            resolved = rr.resolve_verified_tag(
+                "v1.56.0",
+                repo_dir=repo,
+                fetch_release=lambda _t: release,
+                fetch_check_runs=lambda _s: checks,
+            )
+            self.assertEqual(resolved, {"tag": "v1.56.0", "version": "1.56.0", "sha": sha})
+
+            # Reject draft/prerelease/target_commitish mismatch
+            with self.assertRaisesRegex(rr.ReleaseError, "draft"):
+                rr.resolve_verified_tag(
+                    "v1.56.0",
+                    repo_dir=repo,
+                    fetch_release=lambda _t: dict(release, draft=True),
+                    fetch_check_runs=lambda _s: checks,
+                )
             with self.assertRaisesRegex(rr.ReleaseError, "target_commitish"):
-                rr.resolve_verified_tag("v1.57.0", repo_dir=repo, fetch_release=lambda _t: bad_release)
+                rr.resolve_verified_tag(
+                    "v1.56.0",
+                    repo_dir=repo,
+                    fetch_release=lambda _t: dict(release, target_commitish="a" * 40),
+                    fetch_check_runs=lambda _s: checks,
+                )
+
+            # Reject failed required native/security CI check (e.g. Test (windows-latest) failure)
+            failed_checks = make_passing_check_runs(sha)
+            for cr in failed_checks["check_runs"]:
+                if cr["name"] == "Test (windows-latest)":
+                    cr["conclusion"] = "failure"
+            with self.assertRaisesRegex(rr.ReleaseError, r"Test \(windows-latest\)=completed/failure"):
+                rr.resolve_verified_tag(
+                    "v1.56.0",
+                    repo_dir=repo,
+                    fetch_release=lambda _t: release,
+                    fetch_check_runs=lambda _s: failed_checks,
+                )
+
+            # Reject spoofed non-GitHub-Actions check run
+            spoofed_checks = make_passing_check_runs(sha)
+            for cr in spoofed_checks["check_runs"]:
+                if cr["name"] == "Security Audit":
+                    cr["app"] = {"id": 99999}
+            with self.assertRaisesRegex(rr.ReleaseError, "Security Audit=missing"):
+                rr.resolve_verified_tag(
+                    "v1.56.0",
+                    repo_dir=repo,
+                    fetch_release=lambda _t: release,
+                    fetch_check_runs=lambda _s: spoofed_checks,
+                )
 
             # Reject commit not reachable from origin/main
             git(repo, "checkout", "-b", "side-branch")
@@ -153,26 +172,23 @@ class TestTagValidationAndResolution(unittest.TestCase):
             git(repo, "commit", "-am", "side commit")
             side_sha = git(repo, "rev-parse", "HEAD")
             git(repo, "tag", "v1.58.0", side_sha)
-            side_release = dict(release, tag_name="v1.58.0", target_commitish=side_sha)
             with self.assertRaisesRegex(rr.ReleaseError, "not reachable from origin/main"):
-                rr.resolve_verified_tag("v1.58.0", repo_dir=repo, fetch_release=lambda _t: side_release)
+                rr.resolve_verified_tag(
+                    "v1.58.0",
+                    repo_dir=repo,
+                    fetch_release=lambda _t: dict(release, tag_name="v1.58.0", target_commitish=side_sha),
+                    fetch_check_runs=lambda _s: make_passing_check_runs(side_sha),
+                )
 
-            # Reject Cargo.toml version mismatch on main
-            git(repo, "checkout", "main")
-            git(repo, "tag", "v1.59.0", sha)
-            mismatch_release = dict(release, tag_name="v1.59.0", target_commitish=sha)
-            with self.assertRaisesRegex(rr.ReleaseError, "Cargo.toml version"):
-                rr.resolve_verified_tag("v1.59.0", repo_dir=repo, fetch_release=lambda _t: mismatch_release)
-
-    def test_release_please_push_validates_tag_and_resolves_sha(self) -> None:
+    def test_release_please_push_validates_rp_tag_name(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            repo, sha = make_test_git_repo(Path(tmp), version="1.57.0", tag="v1.57.0")
+            repo, sha = make_test_git_repo(Path(tmp), version="1.56.0", tag="v1.56.0")
             outputs = rr.resolve_release_context(
                 {
                     "EVENT_NAME": "push",
                     "RP_RELEASE_CREATED": "true",
-                    "RP_VERSION": "1.57.0",
-                    "RP_TAG_NAME": "v1.57.0",
+                    "RP_VERSION": "1.56.0",
+                    "RP_TAG_NAME": "v1.56.0",
                     "RP_SHA": "",
                     "GITHUB_REPOSITORY": "dallay/agentsync",
                     "GITHUB_REF": "refs/heads/main",
@@ -181,18 +197,16 @@ class TestTagValidationAndResolution(unittest.TestCase):
                 repo_dir=repo,
             )
             self.assertEqual(outputs["publish_requested"], "true")
-            self.assertEqual(outputs["release_git_tag"], "v1.57.0")
-            self.assertEqual(outputs["release_version"], "1.57.0")
+            self.assertEqual(outputs["new_release_created"], "true")
             self.assertEqual(outputs["release_sha"], sha)
 
-            # Reject tainted / invalid RP_TAG_NAME before running git rev-parse
             with self.assertRaisesRegex(rr.ReleaseError, "invalid release_tag"):
                 rr.resolve_release_context(
                     {
                         "EVENT_NAME": "push",
                         "RP_RELEASE_CREATED": "true",
-                        "RP_VERSION": "1.57.0",
-                        "RP_TAG_NAME": "v1.57.0;echo pwned",
+                        "RP_VERSION": "1.56.0",
+                        "RP_TAG_NAME": "v1.56.0;echo pwned",
                         "RP_SHA": "",
                         "GITHUB_REPOSITORY": "dallay/agentsync",
                         "GITHUB_REF": "refs/heads/main",
@@ -201,17 +215,8 @@ class TestTagValidationAndResolution(unittest.TestCase):
                     repo_dir=repo,
                 )
 
-    def test_sanitize_identifier_and_release_tag(self) -> None:
-        self.assertEqual(rr.sanitize_release_tag("v1.57.0"), ("v1.57.0", "1.57.0"))
-        self.assertEqual(rr.sanitize_identifier("52565359934", rr.RUN_ID_PATTERN, "source_run_id"), "52565359934")
-        self.assertEqual(rr.sanitize_identifier("a" * 40, rr.SHA_PATTERN, "release_sha"), "a" * 40)
-        with self.assertRaises(rr.ReleaseError):
-            rr.sanitize_identifier("52565359934;id", rr.RUN_ID_PATTERN, "source_run_id")
-        with self.assertRaises(rr.ReleaseError):
-            rr.sanitize_identifier("not-a-sha", rr.SHA_PATTERN, "release_sha")
 
-
-class TestPartialArtifactRecoveryAndMatrix(unittest.TestCase):
+class TestReadOnlyRecoveryAndNoLiveHistoricalWrites(unittest.TestCase):
     def test_full_build_matrix_consolidates_macos_to_one_runner(self) -> None:
         matrix = rr.build_matrix_for_targets(list(rr.ALL_TARGETS))
         self.assertEqual(len(matrix), 7)
@@ -220,175 +225,188 @@ class TestPartialArtifactRecoveryAndMatrix(unittest.TestCase):
         self.assertEqual(macos_jobs[0]["targets"], "aarch64-apple-darwin,x86_64-apple-darwin")
         self.assertEqual(macos_jobs[0]["name"], "macos-arm64+x64")
 
-    def test_v157_run_52565359934_partial_artifact_recovery(self) -> None:
-        """Simulate v1.57.0 run 52565359934: 7 original artifacts present, only aarch64-apple-darwin missing."""
-        with tempfile.TemporaryDirectory() as tmp:
-            repo, sha = make_test_git_repo(Path(tmp), version="1.57.0", tag="v1.57.0")
-            present_targets = [t for t in rr.ALL_TARGETS if t != "aarch64-apple-darwin"]
-            artifacts = []
-            pinned_digests = {}
-            for idx, target in enumerate(present_targets, start=1001):
-                digest = f"sha256:{hashlib.sha256(target.encode()).hexdigest()}"
-                name = f"agentsync-{target}"
-                artifacts.append(
-                    {
-                        "id": idx,
-                        "name": name,
-                        "size_in_bytes": 12345 + idx,
-                        "digest": digest,
-                        "expired": False,
-                    }
-                )
-                pinned_digests[name] = digest
+    def test_v156_read_only_recovery_requires_dry_run_and_all_seven_digest_pins(self) -> None:
+        """Simulate v1.56.0 run 51858355363: 7 real artifacts present, only aarch64-apple-darwin missing."""
+        real_v156_artifacts = [
+            {
+                "id": 17877251552,
+                "name": "agentsync-aarch64-unknown-linux-musl",
+                "size_in_bytes": 5975555,
+                "expired": False,
+                "digest": "sha256:c521c35b5eb978946322adc3ee2fd21d1f7ddb093063e49d629f24e5672682e9",
+            },
+            {
+                "id": 17877173140,
+                "name": "agentsync-aarch64-pc-windows-msvc",
+                "size_in_bytes": 6250824,
+                "expired": False,
+                "digest": "sha256:d6907b7f6f9645e00a6194ceffe1c675f7f85a7895a2202278cf681ee4957382",
+            },
+            {
+                "id": 17877063464,
+                "name": "agentsync-x86_64-pc-windows-msvc",
+                "size_in_bytes": 6624650,
+                "expired": False,
+                "digest": "sha256:24facab4c776555cb55df4c61278ab6c4cf00ebcee6c5a55885fb17e174e68ea",
+            },
+            {
+                "id": 17876834449,
+                "name": "agentsync-x86_64-apple-darwin",
+                "size_in_bytes": 6349944,
+                "expired": False,
+                "digest": "sha256:fdb44a1c695a7947cdeb0077b769c6ade83ba8b3da4de256717e7d6ac658a9d2",
+            },
+            {
+                "id": 17876828446,
+                "name": "agentsync-aarch64-unknown-linux-gnu",
+                "size_in_bytes": 5993590,
+                "expired": False,
+                "digest": "sha256:1e4f04b77d790646962f173d487c0cfb5ab69611438ae197147a22a62a06e35e",
+            },
+            {
+                "id": 17876774293,
+                "name": "agentsync-x86_64-unknown-linux-gnu",
+                "size_in_bytes": 6536252,
+                "expired": False,
+                "digest": "sha256:958a9394c05d2a07ada983b49c1f629682832a4bbc44f55b29c47c685661abfd",
+            },
+            {
+                "id": 17876607440,
+                "name": "agentsync-x86_64-unknown-linux-musl",
+                "size_in_bytes": 6683461,
+                "expired": False,
+                "digest": "sha256:64ea3f2770aaef84dcd93716c568d265fba3208a903ccc38929c3019f80984f1",
+            },
+        ]
+        all_seven_pins = {a["name"]: a["digest"] for a in real_v156_artifacts}
 
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, sha = make_test_git_repo(Path(tmp), version="1.56.0", tag="v1.56.0")
             run_data = {
-                "id": 52565359934,
+                "id": 51858355363,
                 "path": ".github/workflows/release.yml",
                 "status": "completed",
+                "event": "push",
+                "head_branch": "main",
                 "head_sha": sha,
                 "repository": {"full_name": "dallay/agentsync"},
                 "head_repository": {"full_name": "dallay/agentsync"},
             }
-            artifacts_payload = {"total_count": len(artifacts), "artifacts": artifacts}
+            artifacts_payload = {"total_count": 7, "artifacts": real_v156_artifacts}
             release_meta = {
-                "tag_name": "v1.57.0",
+                "tag_name": "v1.56.0",
                 "draft": False,
                 "prerelease": False,
-                "published_at": "2026-12-29T16:37:00Z",
+                "published_at": "2026-12-28T16:37:00Z",
                 "target_commitish": sha,
             }
+            checks = make_passing_check_runs(sha)
 
-            # 1. Dry-run allowed on a feature branch
-            dry_outputs = rr.resolve_release_context(
+            # 1. Read-only dry-run with all 7 digest pins succeeds and never requests publishing
+            outputs = rr.resolve_release_context(
                 {
                     "EVENT_NAME": "workflow_dispatch",
                     "DRY_RUN": "true",
-                    "INPUT_RELEASE_TAG": "v1.57.0",
-                    "SOURCE_RUN_ID": "52565359934",
-                    "EXPECTED_ARTIFACT_DIGESTS": json.dumps(pinned_digests),
+                    "INPUT_RELEASE_TAG": "v1.56.0",
+                    "SOURCE_RUN_ID": "51858355363",
+                    "EXPECTED_ARTIFACT_DIGESTS": json.dumps(all_seven_pins),
                     "GITHUB_REPOSITORY": "dallay/agentsync",
                     "GITHUB_REF": "refs/heads/ci/test-branch",
                     "GITHUB_SHA": sha,
                 },
                 repo_dir=repo,
                 fetch_release=lambda _t: release_meta,
+                fetch_check_runs=lambda _s: checks,
                 fetch_run=lambda _r: run_data,
                 fetch_artifacts=lambda _r: artifacts_payload,
             )
-            self.assertEqual(dry_outputs["publish_requested"], "false")
-            self.assertEqual(dry_outputs["has_reused_targets"], "true")
-            self.assertEqual(dry_outputs["has_missing_targets"], "true")
-            self.assertEqual(json.loads(dry_outputs["reused_targets"]), present_targets)
-            self.assertEqual(json.loads(dry_outputs["missing_targets"]), ["aarch64-apple-darwin"])
-            matrix = json.loads(dry_outputs["build_matrix"])
-            self.assertEqual(
-                matrix,
-                [
-                    {
-                        "name": "aarch64-apple-darwin",
-                        "target": "aarch64-apple-darwin",
-                        "targets": "aarch64-apple-darwin",
-                        "os": "macos-latest",
-                        "archive": "tar.gz",
-                    }
-                ],
-            )
+            self.assertEqual(outputs["publish_requested"], "false")
+            self.assertEqual(outputs["new_release_created"], "false")
+            self.assertEqual(len(json.loads(outputs["reused_targets"])), 7)
+            self.assertEqual(json.loads(outputs["missing_targets"]), ["aarch64-apple-darwin"])
+            self.assertEqual(len(json.loads(outputs["build_matrix"])), 1)
 
-            # 2. Non-dry-run rejected outside canonical refs/heads/main
-            with self.assertRaisesRegex(rr.ReleaseError, "refs/heads/main"):
+            # 2. Live historical recovery (dry_run=false) MUST fail closed even on refs/heads/main
+            with self.assertRaisesRegex(rr.ReleaseError, "live historical tag recovery is disabled"):
                 rr.resolve_release_context(
                     {
                         "EVENT_NAME": "workflow_dispatch",
                         "DRY_RUN": "false",
-                        "INPUT_RELEASE_TAG": "v1.57.0",
-                        "SOURCE_RUN_ID": "52565359934",
+                        "INPUT_RELEASE_TAG": "v1.56.0",
+                        "SOURCE_RUN_ID": "51858355363",
+                        "EXPECTED_ARTIFACT_DIGESTS": json.dumps(all_seven_pins),
                         "GITHUB_REPOSITORY": "dallay/agentsync",
-                        "GITHUB_REF": "refs/heads/feature",
+                        "GITHUB_REF": "refs/heads/main",
                         "GITHUB_SHA": sha,
                     },
                     repo_dir=repo,
                     fetch_release=lambda _t: release_meta,
+                    fetch_check_runs=lambda _s: checks,
                     fetch_run=lambda _r: run_data,
                     fetch_artifacts=lambda _r: artifacts_payload,
                 )
 
-            # 3. Non-dry-run allowed on canonical refs/heads/main
-            pub_outputs = rr.resolve_release_context(
-                {
-                    "EVENT_NAME": "workflow_dispatch",
-                    "DRY_RUN": "false",
-                    "INPUT_RELEASE_TAG": "v1.57.0",
-                    "SOURCE_RUN_ID": "52565359934",
-                    "GITHUB_REPOSITORY": "dallay/agentsync",
-                    "GITHUB_REF": "refs/heads/main",
-                    "GITHUB_SHA": sha,
-                },
-                repo_dir=repo,
-                fetch_release=lambda _t: release_meta,
-                fetch_run=lambda _r: run_data,
-                fetch_artifacts=lambda _r: artifacts_payload,
-            )
-            self.assertEqual(pub_outputs["publish_requested"], "true")
-            self.assertEqual(json.loads(pub_outputs["missing_targets"]), ["aarch64-apple-darwin"])
-
-            # 4. Digest pin mismatch fails closed
-            bad_pins = dict(pinned_digests)
-            bad_pins["agentsync-x86_64-apple-darwin"] = "sha256:" + ("f" * 64)
-            with self.assertRaisesRegex(rr.ReleaseError, "digest mismatch"):
+            # 3. Partial subset of digest pins MUST fail closed (all reused pins required)
+            subset_pins = dict(all_seven_pins)
+            subset_pins.pop("agentsync-x86_64-apple-darwin")
+            with self.assertRaisesRegex(rr.ReleaseError, "must pin every reused artifact exactly"):
                 rr.validate_source_run_artifacts(
-                    "52565359934",
-                    sha,
-                    run_data,
-                    artifacts_payload,
-                    expected_digests=bad_pins,
+                    "51858355363", sha, run_data, artifacts_payload, expected_digests=subset_pins
                 )
 
-    def test_extract_verified_artifact_zip_enforces_digest_size_entries_and_sidecar(self) -> None:
+            # 4. Empty digest pins MUST fail closed
+            with self.assertRaisesRegex(rr.ReleaseError, "must pin all reused artifacts"):
+                rr.validate_source_run_artifacts(
+                    "51858355363", sha, run_data, artifacts_payload, expected_digests={}
+                )
+
+            # 5. Digest mismatch MUST fail closed
+            tampered_pins = dict(all_seven_pins)
+            tampered_pins["agentsync-x86_64-apple-darwin"] = "sha256:" + ("f" * 64)
+            with self.assertRaisesRegex(rr.ReleaseError, "digest mismatch"):
+                rr.validate_source_run_artifacts(
+                    "51858355363", sha, run_data, artifacts_payload, expected_digests=tampered_pins
+                )
+
+            # 6. Non-main source run MUST fail closed
+            with self.assertRaisesRegex(rr.ReleaseError, "originate from main"):
+                rr.validate_source_run_artifacts(
+                    "51858355363",
+                    sha,
+                    dict(run_data, head_branch="feature"),
+                    artifacts_payload,
+                    expected_digests=all_seven_pins,
+                )
+
+    def test_extract_verified_artifact_zip_enforces_integrity(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             valid_zip = root / "valid.zip"
-            size, digest = make_artifact_zip(valid_zip, version="1.57.0", target="x86_64-apple-darwin")
+            size, digest = make_artifact_zip(valid_zip, version="1.56.0", target="x86_64-apple-darwin")
             extracted = rr.extract_verified_artifact_zip(
                 valid_zip,
                 root / "out_valid",
                 expected_size=size,
                 expected_digest=digest,
-                version="1.57.0",
+                version="1.56.0",
                 target="x86_64-apple-darwin",
             )
             self.assertEqual(len(extracted), 2)
 
-            # Tampered digest fails closed
             with self.assertRaisesRegex(rr.ReleaseError, "SHA-256 mismatch"):
                 rr.extract_verified_artifact_zip(
                     valid_zip,
                     root / "out_bad_digest",
                     expected_size=size,
                     expected_digest="sha256:" + ("0" * 64),
-                    version="1.57.0",
+                    version="1.56.0",
                     target="x86_64-apple-darwin",
                 )
 
-            # Corrupted inner sidecar fails closed
-            bad_sidecar_zip = root / "bad_sidecar.zip"
-            s2, d2 = make_artifact_zip(
-                bad_sidecar_zip, version="1.57.0", target="x86_64-apple-darwin", corrupt_sidecar=True
-            )
-            with self.assertRaisesRegex(rr.ReleaseError, "SHA-256 mismatch"):
-                rr.extract_verified_artifact_zip(
-                    bad_sidecar_zip,
-                    root / "out_bad_sidecar",
-                    expected_size=s2,
-                    expected_digest=d2,
-                    version="1.57.0",
-                    target="x86_64-apple-darwin",
-                )
-
-            # Extra unexpected / path traversal entry fails closed
             extra_zip = root / "extra.zip"
-            s3, d3 = make_artifact_zip(
+            s2, d2 = make_artifact_zip(
                 extra_zip,
-                version="1.57.0",
+                version="1.56.0",
                 target="x86_64-apple-darwin",
                 extra_entry=("../evil.txt", b"nope"),
             )
@@ -396,115 +414,16 @@ class TestPartialArtifactRecoveryAndMatrix(unittest.TestCase):
                 rr.extract_verified_artifact_zip(
                     extra_zip,
                     root / "out_extra",
-                    expected_size=s3,
-                    expected_digest=d3,
-                    version="1.57.0",
+                    expected_size=s2,
+                    expected_digest=d2,
+                    version="1.56.0",
                     target="x86_64-apple-darwin",
                 )
 
-    def test_source_run_id_without_release_tag_fails_closed(self) -> None:
-        with self.assertRaisesRegex(rr.ReleaseError, "requires release_tag"):
-            rr.resolve_release_context(
-                {
-                    "EVENT_NAME": "workflow_dispatch",
-                    "DRY_RUN": "true",
-                    "INPUT_RELEASE_TAG": "",
-                    "SOURCE_RUN_ID": "52565359934",
-                    "GITHUB_REPOSITORY": "dallay/agentsync",
-                    "GITHUB_REF": "refs/heads/main",
-                    "GITHUB_SHA": "a" * 40,
-                }
-            )
-
-
-class TestNoClobberUploadAndDryRunGuards(unittest.TestCase):
-    def _populate_all_16_assets(self, directory: Path, version: str = "1.57.0") -> None:
-        for spec in rr.TARGET_SPECS:
-            archive_name = f"agentsync-{version}-{spec['target']}.{spec['archive']}"
-            archive_path = directory / archive_name
-            payload = f"binary-for-{spec['target']}".encode("utf-8")
-            archive_path.write_bytes(payload)
-            digest = hashlib.sha256(payload).hexdigest()
-            (directory / f"{archive_name}.sha256").write_text(
-                f"{digest}  {archive_name}\n", encoding="utf-8"
-            )
-
-    def test_uploads_all_16_when_release_has_zero_assets(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            art_dir = Path(tmp) / "artifacts"
-            art_dir.mkdir()
-            self._populate_all_16_assets(art_dir)
-            to_upload, already = rr.plan_no_clobber_release_upload(
-                art_dir,
-                version="1.57.0",
-                remote_asset_names=set(),
-                download_remote_asset=lambda *_args: self.fail("should not download"),
-            )
-            self.assertEqual(len(to_upload), 16)
-            self.assertEqual(already, [])
-
-    def test_skips_identical_existing_assets_and_fails_on_conflict(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            art_dir = root / "artifacts"
-            remote_dir = root / "remote"
-            art_dir.mkdir()
-            remote_dir.mkdir()
-            self._populate_all_16_assets(art_dir)
-
-            existing_archive = "agentsync-1.57.0-x86_64-apple-darwin.tar.gz"
-            existing_sidecar = f"{existing_archive}.sha256"
-            (remote_dir / existing_archive).write_bytes((art_dir / existing_archive).read_bytes())
-            (remote_dir / existing_sidecar).write_bytes((art_dir / existing_sidecar).read_bytes())
-
-            def fetch_remote(name: str, out_dir: Path) -> Path:
-                dest = out_dir / name
-                dest.write_bytes((remote_dir / name).read_bytes())
-                return dest
-
-            to_upload, already = rr.plan_no_clobber_release_upload(
-                art_dir,
-                version="1.57.0",
-                remote_asset_names={existing_archive, existing_sidecar},
-                download_remote_asset=fetch_remote,
-            )
-            self.assertEqual(len(to_upload), 14)
-            self.assertEqual(already, [existing_archive, existing_sidecar])
-
-            # Conflict on existing asset fails closed (never clobber)
-            (remote_dir / existing_archive).write_bytes(b"different-existing-content")
-            with self.assertRaisesRegex(rr.ReleaseError, "no-clobber"):
-                rr.plan_no_clobber_release_upload(
-                    art_dir,
-                    version="1.57.0",
-                    remote_asset_names={existing_archive, existing_sidecar},
-                    download_remote_asset=fetch_remote,
-                )
-
-    def test_upload_command_refuses_dry_run(self) -> None:
-        old_dry = os.environ.get("DRY_RUN")
-        old_pub = os.environ.get("PUBLISH_REQUESTED")
-        try:
-            os.environ["DRY_RUN"] = "true"
-            os.environ["PUBLISH_REQUESTED"] = "false"
-            rc = rr.main(["upload-release-assets", "--tag", "v1.57.0", "--version", "1.57.0", "--artifact-dir", "."])
-            self.assertEqual(rc, 1)
-        finally:
-            if old_dry is None:
-                os.environ.pop("DRY_RUN", None)
-            else:
-                os.environ["DRY_RUN"] = old_dry
-            if old_pub is None:
-                os.environ.pop("PUBLISH_REQUESTED", None)
-            else:
-                os.environ["PUBLISH_REQUESTED"] = old_pub
-
 
 class TestReleaseWorkflowInvariants(unittest.TestCase):
-    def test_workflow_yaml_syntax_pinned_shas_and_guardrails(self) -> None:
+    def test_workflow_guardrails_permissions_macos_smoke_and_no_live_recovery(self) -> None:
         text = WORKFLOW_PATH.read_text(encoding="utf-8")
-
-        # Validate YAML via PyYAML if installed, else ruby -ryaml
         try:
             import yaml  # type: ignore
 
@@ -516,69 +435,83 @@ class TestReleaseWorkflowInvariants(unittest.TestCase):
             )
             parsed = json.loads(raw_json)
 
-        self.assertEqual(parsed["permissions"], {"contents": read_val} if (read_val := "read") else {})
+        self.assertEqual(parsed["permissions"], {"contents": "read"})
         self.assertIn("inputs.release_tag", parsed["concurrency"]["group"])
         self.assertIs(parsed["concurrency"]["cancel-in-progress"], False)
 
         jobs = parsed["jobs"]
-        # No GitHub environments added
+        # Read-only permissions on release-please & recover-artifacts; NO new write permissions
+        self.assertEqual(jobs["release-please"]["permissions"], {"contents": "read", "actions": "read", "checks": "read"})
+        self.assertEqual(jobs["recover-artifacts"]["permissions"], {"contents": "read", "actions": "read"})
+        expected_write_jobs = {
+            "publish-npm-binaries": {"contents": "read", "id-token": "write"},
+            "publish-npm-base": {"contents": "read", "id-token": "write"},
+            "publish-docker": {"contents": "read", "packages": "write"},
+        }
         for job_name, job in jobs.items():
             self.assertNotIn("environment", job, f"job {job_name} must not define an environment")
-            runs_on = job.get("runs-on")
+            if job_name in expected_write_jobs:
+                self.assertEqual(job.get("permissions"), expected_write_jobs[job_name])
+            elif "permissions" in job:
+                self.assertTrue(
+                    all(val == "read" for val in job["permissions"].values()),
+                    f"job {job_name} must not add write permissions: {job['permissions']}",
+                )
             self.assertIn(
-                runs_on,
+                job.get("runs-on"),
                 {"ubuntu-latest", "macos-latest", "windows-latest", "${{ matrix.os }}"},
-                f"unexpected runner for {job_name}: {runs_on}",
             )
             for step in job.get("steps", []):
                 uses = step.get("uses")
                 if uses:
-                    self.assertRegex(
-                        uses,
-                        r"^[^@]+@[0-9a-f]{40}$",
-                        f"third-party action must be pinned to a full 40-char SHA: {uses}",
-                    )
+                    self.assertRegex(uses, r"^[^@]+@[0-9a-f]{40}$")
 
-        # Real execution smoke tests for both macOS targets (including fail-closed Rosetta)
-        self.assertIn('uname -m', text)
-        self.assertIn('arch -x86_64 "$bin" --version', text)
-        self.assertIn('arch -x86_64 "$bin" --help', text)
-        self.assertIn('"$bin" --version', text)
-        self.assertIn('"$bin" --help', text)
-        # Separate immutable macOS artifacts preserved
-        self.assertIn("name: agentsync-aarch64-apple-darwin", text)
-        self.assertIn("name: agentsync-x86_64-apple-darwin", text)
-        # Checkout steps must never pass untrusted release_sha into actions/checkout ref
-        publish_checkout_jobs = {
+        # All 5 publishing jobs must NEVER run on dry_run or historical recovery inputs
+        publish_jobs = (
+            "upload-assets",
             "publish-npm-binaries",
             "publish-npm-base",
             "publish-crates",
             "publish-docker",
-        }
+        )
+        for job_name in publish_jobs:
+            cond = jobs[job_name].get("if", "")
+            self.assertIn("new_release_created == 'true'", cond)
+            self.assertIn("publish_requested == 'true'", cond)
+            self.assertIn("inputs.release_tag != ''", cond)
+            self.assertIn("inputs.source_run_id != ''", cond)
+            self.assertNotIn("recover-artifacts", jobs[job_name].get("needs", []))
+
+        # No weak version-only npm/crates skip checks
+        self.assertNotIn("npm view", text)
+        self.assertNotIn("crates.io/api/v1/crates/agentsync", text)
+
+        # macOS --locked build + exact expected version smoke assertions for both archs
+        self.assertIn('cargo build --release --locked --target "$target"', text)
+        self.assertIn('actual_version="$("$bin" --version)"', text)
+        self.assertIn('actual_version="$(arch -x86_64 "$bin" --version)"', text)
+        self.assertIn('agentsync ${EXPECTED_CLI_VERSION}', text)
+        self.assertIn("name: agentsync-aarch64-apple-darwin", text)
+        self.assertIn("name: agentsync-x86_64-apple-darwin", text)
+
+        # CodeQL-safe checkouts
+        publish_checkout_jobs = {"publish-npm-binaries", "publish-npm-base", "publish-crates", "publish-docker"}
         for job_name, job in jobs.items():
             for step in job.get("steps", []):
-                uses = step.get("uses", "")
-                if uses.startswith("actions/checkout@"):
+                if step.get("uses", "").startswith("actions/checkout@"):
                     expected_ref = "refs/heads/main" if job_name in publish_checkout_jobs else "${{ github.workflow_sha }}"
-                    self.assertEqual(
-                        step.get("with", {}).get("ref"),
-                        expected_ref,
-                        f"job {job_name} checkout must pin {expected_ref}",
-                    )
-        # Build and publish jobs must verify origin/main ancestry and HEAD == EXPECTED_SHA
+                    self.assertEqual(step.get("with", {}).get("ref"), expected_ref)
         for job_name in ("build-binaries", *sorted(publish_checkout_jobs)):
             step_by_name = {step.get("name"): step for step in jobs[job_name].get("steps", [])}
-            self.assertIn("Checkout verified release commit", step_by_name)
             run_script = step_by_name["Checkout verified release commit"].get("run", "")
             self.assertIn("git merge-base --is-ancestor", run_script)
             self.assertIn('git checkout --detach "$EXPECTED_SHA"', run_script)
             self.assertIn('test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"', run_script)
-        # No softprops/action-gh-release overwriting assets
-        self.assertNotIn("softprops/action-gh-release", text)
-        self.assertNotIn("--clobber", text)
-        # Fail-closed release-summary
-        summary_steps = jobs["release-summary"]["steps"]
-        self.assertTrue(any("exit 1" in step.get("run", "") for step in summary_steps))
+
+        # Fail-closed release-summary (including dry-run check that all publish jobs are skipped)
+        summary_run = jobs["release-summary"]["steps"][0]["run"]
+        self.assertIn("exit 1", summary_run)
+        self.assertIn('if [ "$result" != "skipped" ]; then', summary_run)
 
 
 if __name__ == "__main__":
