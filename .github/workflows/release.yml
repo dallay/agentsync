@@ -6,15 +6,27 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Perform a dry run (no actual release)"
+        description: "Perform a dry run (build/verify without publishing)"
         type: boolean
-        default: false
+        default: true
+      release_tag:
+        description: "Published release tag (e.g. v1.57.0) to dry-run or recover; leave empty for normal Release Please or branch dry-run"
+        type: string
+        required: false
+      source_run_id:
+        description: "Optional prior Release workflow run ID (e.g. 52565359934) for the same tag commit to reuse verified artifacts and build only missing target(s)"
+        type: string
+        required: false
+      expected_artifact_digests:
+        description: "Optional JSON object or name=sha256:<hex> lines pinning expected SHA-256 digests of reused artifacts"
+        type: string
+        required: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && format('{0}-{1}', inputs.dry_run && 'dry-run' || 'recovery', inputs.release_tag) || github.ref }}
   cancel-in-progress: false
 
 env:
@@ -22,35 +34,44 @@ env:
 
 jobs:
   # ==========================================================================
-  # Release Please - Determine version
+  # Release Please / Tag Recovery Context Resolution
   # ==========================================================================
   release-please:
     name: Release Please
     runs-on: ubuntu-latest
     outputs:
-      new_release_created: ${{ steps.release.outputs.release_created || 'false' }}
-      release_version: ${{ steps.release.outputs.version || steps.dry-run.outputs.version }}
-      release_git_tag: ${{ steps.release.outputs.tag_name || steps.dry-run.outputs.tag_name }}
+      new_release_created: ${{ steps.context.outputs.new_release_created }}
+      pipeline_requested: ${{ steps.context.outputs.pipeline_requested }}
+      publish_requested: ${{ steps.context.outputs.publish_requested }}
+      release_version: ${{ steps.context.outputs.release_version }}
+      release_git_tag: ${{ steps.context.outputs.release_git_tag }}
+      release_sha: ${{ steps.context.outputs.release_sha }}
+      source_run_id: ${{ steps.context.outputs.source_run_id }}
+      reused_targets: ${{ steps.context.outputs.reused_targets }}
+      has_reused_targets: ${{ steps.context.outputs.has_reused_targets }}
+      missing_targets: ${{ steps.context.outputs.missing_targets }}
+      has_missing_targets: ${{ steps.context.outputs.has_missing_targets }}
+      build_matrix: ${{ steps.context.outputs.build_matrix }}
     steps:
       - name: Generate GitHub App Token
         id: app-token
-        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.dry_run && inputs.release_tag == '' && inputs.source_run_id == '') }}
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
         with:
           client-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
 
       - name: Checkout repository
-        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.workflow_sha }}
           fetch-depth: 0
           persist-credentials: false
-          token: ${{ steps.app-token.outputs.token }}
+          token: ${{ steps.app-token.outputs.token || github.token }}
 
       - name: Release Please
         id: release
-        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.dry_run && inputs.release_tag == '' && inputs.source_run_id == '') }}
         uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
         with:
           token: ${{ steps.app-token.outputs.token }}
@@ -58,63 +79,142 @@ jobs:
           target-branch: main
           fork: false
 
-      - name: Set dry-run outputs
-        id: dry-run
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+      - name: Resolve release or recovery context
+        id: context
         env:
-          DRY_RUN_TAG: ${{ github.sha }}
-        run: |
-          echo "version=dry-run" >> "$GITHUB_OUTPUT"
-          echo "tag_name=${DRY_RUN_TAG}" >> "$GITHUB_OUTPUT"
+          EVENT_NAME: ${{ github.event_name }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag || '' }}
+          SOURCE_RUN_ID: ${{ inputs.source_run_id || '' }}
+          EXPECTED_ARTIFACT_DIGESTS: ${{ inputs.expected_artifact_digests || '' }}
+          GH_TOKEN: ${{ github.token }}
+          RP_RELEASE_CREATED: ${{ steps.release.outputs.release_created || 'false' }}
+          RP_VERSION: ${{ steps.release.outputs.version || '' }}
+          RP_TAG_NAME: ${{ steps.release.outputs.tag_name || '' }}
+          RP_SHA: ${{ steps.release.outputs.sha || '' }}
+        run: python3 .github/scripts/release_recovery.py resolve
 
   # ==========================================================================
-  # Build Release Binaries - Cross-platform
+  # Recover Verified Original Artifacts (Partial-Artifact Recovery)
+  # ==========================================================================
+  recover-artifacts:
+    name: Recover Verified Artifacts
+    needs: release-please
+    if: needs.release-please.outputs.pipeline_requested == 'true' && needs.release-please.outputs.has_reused_targets == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout workflow tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+
+      - name: Download and verify original artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_ARTIFACT_DIGESTS: ${{ inputs.expected_artifact_digests || '' }}
+          SOURCE_RUN_ID: ${{ needs.release-please.outputs.source_run_id }}
+          RELEASE_SHA: ${{ needs.release-please.outputs.release_sha }}
+          RELEASE_VERSION: ${{ needs.release-please.outputs.release_version }}
+        run: |
+          python3 .github/scripts/release_recovery.py recover \
+            --source-run-id "$SOURCE_RUN_ID" \
+            --release-sha "$RELEASE_SHA" \
+            --release-version "$RELEASE_VERSION" \
+            --output-dir recovered
+
+      - name: Upload recovered artifact (x86_64-unknown-linux-gnu)
+        if: contains(needs.release-please.outputs.reused_targets, '"x86_64-unknown-linux-gnu"')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agentsync-x86_64-unknown-linux-gnu
+          path: recovered/x86_64-unknown-linux-gnu/*
+          if-no-files-found: error
+
+      - name: Upload recovered artifact (x86_64-unknown-linux-musl)
+        if: contains(needs.release-please.outputs.reused_targets, '"x86_64-unknown-linux-musl"')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agentsync-x86_64-unknown-linux-musl
+          path: recovered/x86_64-unknown-linux-musl/*
+          if-no-files-found: error
+
+      - name: Upload recovered artifact (aarch64-unknown-linux-gnu)
+        if: contains(needs.release-please.outputs.reused_targets, '"aarch64-unknown-linux-gnu"')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agentsync-aarch64-unknown-linux-gnu
+          path: recovered/aarch64-unknown-linux-gnu/*
+          if-no-files-found: error
+
+      - name: Upload recovered artifact (aarch64-unknown-linux-musl)
+        if: contains(needs.release-please.outputs.reused_targets, '"aarch64-unknown-linux-musl"')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agentsync-aarch64-unknown-linux-musl
+          path: recovered/aarch64-unknown-linux-musl/*
+          if-no-files-found: error
+
+      - name: Upload recovered artifact (aarch64-apple-darwin)
+        if: contains(needs.release-please.outputs.reused_targets, '"aarch64-apple-darwin"')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agentsync-aarch64-apple-darwin
+          path: recovered/aarch64-apple-darwin/*
+          if-no-files-found: error
+
+      - name: Upload recovered artifact (x86_64-apple-darwin)
+        if: contains(needs.release-please.outputs.reused_targets, '"x86_64-apple-darwin"')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agentsync-x86_64-apple-darwin
+          path: recovered/x86_64-apple-darwin/*
+          if-no-files-found: error
+
+      - name: Upload recovered artifact (x86_64-pc-windows-msvc)
+        if: contains(needs.release-please.outputs.reused_targets, '"x86_64-pc-windows-msvc"')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agentsync-x86_64-pc-windows-msvc
+          path: recovered/x86_64-pc-windows-msvc/*
+          if-no-files-found: error
+
+      - name: Upload recovered artifact (aarch64-pc-windows-msvc)
+        if: contains(needs.release-please.outputs.reused_targets, '"aarch64-pc-windows-msvc"')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agentsync-aarch64-pc-windows-msvc
+          path: recovered/aarch64-pc-windows-msvc/*
+          if-no-files-found: error
+
+  # ==========================================================================
+  # Build Release Binaries - Cross-platform (Single ARM64 macOS Runner)
   # ==========================================================================
   build-binaries:
-    name: Build (${{ matrix.target }})
+    name: Build (${{ matrix.name }})
     needs: release-please
-    if: needs.release-please.outputs.new_release_created == 'true' || (github.event_name == 'workflow_dispatch' && inputs.dry_run)
+    if: needs.release-please.outputs.pipeline_requested == 'true' && needs.release-please.outputs.has_missing_targets == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # Linux
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-            archive: tar.gz
-          - target: x86_64-unknown-linux-musl
-            os: ubuntu-latest
-            archive: tar.gz
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
-            archive: tar.gz
-          - target: aarch64-unknown-linux-musl
-            os: ubuntu-latest
-            archive: tar.gz
-
-          # macOS
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            archive: tar.gz
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            archive: tar.gz
-
-          # Windows
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
-            archive: zip
-          - target: aarch64-pc-windows-msvc
-            os: windows-latest
-            archive: zip
+        include: ${{ fromJson(needs.release-please.outputs.build_matrix) }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-          ref: ${{ needs.release-please.outputs.release_git_tag }}
+          ref: ${{ needs.release-please.outputs.release_sha }}
+
+      - name: Verify native macOS ARM64 host
+        if: runner.os == 'macOS'
+        run: |
+          uname -sm
+          if [ "$(uname -m)" != "arm64" ]; then
+            echo "Expected native arm64 macOS runner, got $(uname -m)" >&2
+            exit 1
+          fi
 
       - name: Install and configure gcc-12 (Linux)
         if: runner.os == 'Linux'
@@ -133,7 +233,7 @@ jobs:
         uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
         with:
           toolchain: stable
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
 
       - name: Install cross-compilation tools (Linux)
         if: runner.os == 'Linux'
@@ -165,29 +265,75 @@ jobs:
         if: runner.os == 'Linux' && matrix.target != 'x86_64-unknown-linux-gnu'
         run: cross build --release --target ${{ matrix.target }}
 
-      - name: Build binary (macOS/Windows)
-        if: runner.os != 'Linux'
+      - name: Build, smoke-test, and package macOS binaries
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          MACOS_TARGETS: ${{ matrix.targets }}
+          RELEASE_VERSION: ${{ needs.release-please.outputs.release_version }}
+        run: |
+          set -euo pipefail
+          rustc -vV
+          IFS=',' read -r -a TARGET_LIST <<< "$MACOS_TARGETS"
+          for target in "${TARGET_LIST[@]}"; do
+            echo "::group::Build and smoke-test ${target}"
+            cargo build --release --target "$target"
+            bin="target/${target}/release/agentsync"
+            file "$bin"
+            if [ "$target" = "aarch64-apple-darwin" ]; then
+              file "$bin" | grep -q "arm64"
+              "$bin" --version
+              "$bin" --help >/dev/null
+            elif [ "$target" = "x86_64-apple-darwin" ]; then
+              file "$bin" | grep -q "x86_64"
+              # Fail closed if Rosetta / x86_64 execution is unavailable (no file-only fallback)
+              arch -x86_64 "$bin" --version
+              arch -x86_64 "$bin" --help >/dev/null
+            else
+              echo "Unexpected macOS target: $target" >&2
+              exit 1
+            fi
+
+            archive_name="agentsync-${RELEASE_VERSION}-${target}"
+            out_dir="dist/${target}"
+            stage_dir="$(mktemp -d)"
+            mkdir -p "$out_dir" "${stage_dir}/${archive_name}"
+            cp "$bin" "${stage_dir}/${archive_name}/agentsync"
+            cp README.md "${stage_dir}/${archive_name}/" 2>/dev/null || true
+            cp LICENSE "${stage_dir}/${archive_name}/" 2>/dev/null || true
+
+            tar -C "$stage_dir" -czvf "${out_dir}/${archive_name}.tar.gz" "$archive_name"
+            (
+              cd "$out_dir"
+              shasum -a 256 "${archive_name}.tar.gz" > "${archive_name}.tar.gz.sha256"
+            )
+            rm -rf "$stage_dir"
+            echo "::endgroup::"
+          done
+
+      - name: Build binary (Windows)
+        if: runner.os == 'Windows'
         run: cargo build --release --target ${{ matrix.target }}
 
-      - name: Prepare artifact (Unix)
-        if: runner.os != 'Windows'
+      - name: Prepare artifact (Linux)
+        if: runner.os == 'Linux'
         run: |
           cd target/${{ matrix.target }}/release
           BINARY_NAME="agentsync"
           ARCHIVE_NAME="agentsync-${{ needs.release-please.outputs.release_version }}-${{ matrix.target }}"
-          
+
           # Create archive directory
           mkdir -p "$ARCHIVE_NAME"
           cp "$BINARY_NAME" "$ARCHIVE_NAME/"
           cp ../../../README.md "$ARCHIVE_NAME/" 2>/dev/null || true
           cp ../../../LICENSE "$ARCHIVE_NAME/" 2>/dev/null || true
-          
+
           # Create tarball
           tar -czvf "$ARCHIVE_NAME.tar.gz" "$ARCHIVE_NAME"
-          
+
           # Create checksum
           shasum -a 256 "$ARCHIVE_NAME.tar.gz" > "$ARCHIVE_NAME.tar.gz.sha256"
-          
+
           # Move to workspace root for upload
           mv "$ARCHIVE_NAME.tar.gz" ../../../
           mv "$ARCHIVE_NAME.tar.gz.sha256" ../../../
@@ -199,24 +345,45 @@ jobs:
           cd target/${{ matrix.target }}/release
           $BINARY_NAME = "agentsync.exe"
           $ARCHIVE_NAME = "agentsync-${{ needs.release-please.outputs.release_version }}-${{ matrix.target }}"
-          
+
           # Create archive directory
           New-Item -ItemType Directory -Force -Path $ARCHIVE_NAME
           Copy-Item $BINARY_NAME -Destination "$ARCHIVE_NAME/"
           Copy-Item ../../../README.md -Destination "$ARCHIVE_NAME/" -ErrorAction SilentlyContinue
           Copy-Item ../../../LICENSE -Destination "$ARCHIVE_NAME/" -ErrorAction SilentlyContinue
-          
+
           # Create zip
           Compress-Archive -Path $ARCHIVE_NAME -DestinationPath "$ARCHIVE_NAME.zip"
-          
+
           # Create checksum
           (Get-FileHash "$ARCHIVE_NAME.zip" -Algorithm SHA256).Hash.ToLower() + "  $ARCHIVE_NAME.zip" | Out-File -FilePath "$ARCHIVE_NAME.zip.sha256" -Encoding ascii
-          
+
           # Move to workspace root
           Move-Item "$ARCHIVE_NAME.zip" ../../../
           Move-Item "$ARCHIVE_NAME.zip.sha256" ../../..
 
+      - name: Upload artifact (aarch64-apple-darwin)
+        if: runner.os == 'macOS' && contains(matrix.targets, 'aarch64-apple-darwin')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agentsync-aarch64-apple-darwin
+          path: |
+            dist/aarch64-apple-darwin/agentsync-*.tar.gz
+            dist/aarch64-apple-darwin/agentsync-*.tar.gz.sha256
+          if-no-files-found: error
+
+      - name: Upload artifact (x86_64-apple-darwin)
+        if: runner.os == 'macOS' && contains(matrix.targets, 'x86_64-apple-darwin')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agentsync-x86_64-apple-darwin
+          path: |
+            dist/x86_64-apple-darwin/agentsync-*.tar.gz
+            dist/x86_64-apple-darwin/agentsync-*.tar.gz.sha256
+          if-no-files-found: error
+
       - name: Upload artifact
+        if: runner.os != 'macOS'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: agentsync-${{ matrix.target }}
@@ -226,14 +393,20 @@ jobs:
           if-no-files-found: error
 
   # ==========================================================================
-  # Upload Release Assets
+  # Upload Release Assets (No-Clobber)
   # ==========================================================================
   upload-assets:
     name: Upload Release Assets
-    needs: [release-please, build-binaries]
-    if: needs.release-please.outputs.new_release_created == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.dry_run)
+    needs: [release-please, recover-artifacts, build-binaries]
+    if: ${{ always() && !cancelled() && needs.release-please.result == 'success' && needs.release-please.outputs.publish_requested == 'true' && ((needs.release-please.outputs.has_reused_targets == 'true' && needs.recover-artifacts.result == 'success') || (needs.release-please.outputs.has_reused_targets != 'true' && needs.recover-artifacts.result == 'skipped')) && ((needs.release-please.outputs.has_missing_targets == 'true' && needs.build-binaries.result == 'success') || (needs.release-please.outputs.has_missing_targets != 'true' && needs.build-binaries.result == 'skipped')) }}
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout workflow tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+
       - name: Generate GitHub App Token
         id: app-token
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
@@ -251,20 +424,26 @@ jobs:
       - name: List artifacts
         run: ls -la artifacts/
 
-      - name: Upload to GitHub Release
-        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
-        with:
-          tag_name: ${{ needs.release-please.outputs.release_git_tag }}
-          files: artifacts/*
-          token: ${{ steps.app-token.outputs.token }}
+      - name: Upload missing assets to GitHub Release (no-clobber)
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          PUBLISH_REQUESTED: ${{ needs.release-please.outputs.publish_requested }}
+          RELEASE_TAG: ${{ needs.release-please.outputs.release_git_tag }}
+          RELEASE_VERSION: ${{ needs.release-please.outputs.release_version }}
+        run: |
+          python3 .github/scripts/release_recovery.py upload-release-assets \
+            --tag "$RELEASE_TAG" \
+            --version "$RELEASE_VERSION" \
+            --artifact-dir artifacts
 
   # ==========================================================================
   # Publish NPM Platform-Specific Packages
   # ==========================================================================
   publish-npm-binaries:
     name: Publish NPM (${{ matrix.config.name }})
-    needs: [release-please, build-binaries]
-    if: needs.release-please.outputs.new_release_created == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.dry_run)
+    needs: [release-please, recover-artifacts, build-binaries]
+    if: ${{ always() && !cancelled() && needs.release-please.result == 'success' && needs.release-please.outputs.publish_requested == 'true' && ((needs.release-please.outputs.has_reused_targets == 'true' && needs.recover-artifacts.result == 'success') || (needs.release-please.outputs.has_reused_targets != 'true' && needs.recover-artifacts.result == 'skipped')) && ((needs.release-please.outputs.has_missing_targets == 'true' && needs.build-binaries.result == 'success') || (needs.release-please.outputs.has_missing_targets != 'true' && needs.build-binaries.result == 'skipped')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -302,7 +481,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-          ref: ${{ needs.release-please.outputs.release_git_tag }}
+          ref: ${{ needs.release-please.outputs.release_sha }}
 
       - name: Install and configure gcc-12 (Linux)
         if: runner.os == 'Linux'
@@ -346,7 +525,7 @@ jobs:
         shell: bash
         run: |
           cd npm
-          
+
           # Set version from release-please
           export node_version="${{ needs.release-please.outputs.release_version }}"
           export node_os="${{ matrix.config.os }}"
@@ -357,16 +536,16 @@ jobs:
           else
             export node_bin="agentsync"
           fi
-          
+
           # Create package directory
           mkdir -p "${node_pkg}/bin"
-          
+
           # Generate package.json from template
           envsubst < package.json.tmpl > "${node_pkg}/package.json"
-          
+
           # Extract binary from artifact
           cd ../artifacts
-          
+
           # Find and validate the archive
           if [[ "${{ matrix.config.os }}" == "win32" ]]; then
             # Windows - look for .zip
@@ -379,7 +558,7 @@ jobs:
             BINARY_NAME="agentsync"
             EXTRACT_CMD="tar -xzvf"
           fi
-          
+
           # Validate exactly one archive exists
           if [ ! -e "${matches[0]}" ]; then
             echo "Error: No matching archive found"
@@ -388,25 +567,25 @@ jobs:
             ls -la
             exit 1
           fi
-          
+
           if [ ${#matches[@]} -gt 1 ]; then
             echo "Error: Multiple matching archives found (ambiguous):"
             printf '%s\n' "${matches[@]}"
             exit 1
           fi
-          
+
           ARCHIVE="${matches[0]}"
           echo "Found archive: $ARCHIVE"
-          
+
           # Extract and verify success
           if ! $EXTRACT_CMD "$ARCHIVE"; then
             echo "Error: Failed to extract $ARCHIVE"
             exit 1
           fi
-          
+
           # Find the extracted binary
           BINARY_PATH=$(find . -name "$BINARY_NAME" -type f | head -1)
-          
+
           if [ -z "$BINARY_PATH" ] || [ ! -f "$BINARY_PATH" ]; then
             echo "Error: Could not find binary $BINARY_NAME after extraction"
             echo "Archive used: $ARCHIVE"
@@ -414,9 +593,9 @@ jobs:
             ls -laR
             exit 1
           fi
-          
+
           echo "Found binary at: $BINARY_PATH"
-          
+
           # Copy binary to package
           cp "$BINARY_PATH" "../npm/${node_pkg}/bin/"
           # Ensure binary is executable before publishing
@@ -437,11 +616,6 @@ jobs:
             tar -tzvf "$PKG_TGZ" | grep -F "bin/$BINARY_NAME" || true
           fi
           # Fail if the binary inside the tarball is not executable for owner
-          # Use a regex matching standard tar permission strings (10 chars) and require
-          # only the owner execute bit. Example line: -rwxr-xr-x 0/0 123 2026-01-22 00:00 bin/agentsync
-          # The pattern below matches: ^-.{2}x.{6}\s+.*bin/<name>$
-          # Use double quotes and escape the trailing $ so the shell redirect works correctly.
-          # Prefer rg if available, otherwise fall back to grep -E
           PATTERN="^-..x.{6}[[:space:]]+.*bin/${BINARY_NAME}\$"
 
           if command -v rg >/dev/null 2>&1; then
@@ -456,11 +630,22 @@ jobs:
             exit 1
           fi
           popd > /dev/null
-          
-          # Publish the package
+
+          # Publish the package (tolerate already-published version on recovery reruns)
           cd "../npm/${node_pkg}"
-          echo "Publishing ${node_pkg}@${node_version}..."
           cat package.json
+          if PUBLISHED_VERSION="$(npm view "@dallay/${node_pkg}@${node_version}" version 2>&1)"; then
+            if [ "$PUBLISHED_VERSION" = "$node_version" ]; then
+              echo "@dallay/${node_pkg}@${node_version} is already published on npm; skipping publish."
+              exit 0
+            fi
+            echo "Unexpected npm view output for @dallay/${node_pkg}@${node_version}: ${PUBLISHED_VERSION}" >&2
+            exit 1
+          elif ! grep -Eiq 'E404|404 Not Found|is not in this registry' <<< "$PUBLISHED_VERSION"; then
+            echo "Failed to check existing npm package @dallay/${node_pkg}@${node_version}: ${PUBLISHED_VERSION}" >&2
+            exit 1
+          fi
+          echo "Publishing @dallay/${node_pkg}@${node_version}..."
           pnpm publish --provenance --access public --no-git-checks
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -471,7 +656,7 @@ jobs:
   publish-npm-base:
     name: Publish NPM Base Package
     needs: [release-please, publish-npm-binaries]
-    if: needs.publish-npm-binaries.result == 'success' && !(github.event_name == 'workflow_dispatch' && inputs.dry_run)
+    if: ${{ always() && !cancelled() && needs.release-please.result == 'success' && needs.release-please.outputs.publish_requested == 'true' && needs.publish-npm-binaries.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -481,7 +666,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-          ref: ${{ needs.release-please.outputs.release_git_tag }}
+          ref: ${{ needs.release-please.outputs.release_sha }}
 
       - name: Install and configure gcc-12 (Linux)
         if: runner.os == 'Linux'
@@ -520,7 +705,7 @@ jobs:
           cd npm/agentsync
           # Update version in package.json
           VERSION="${{ needs.release-please.outputs.release_version }}"
-          
+
           # Update main package version and all optionalDependencies versions
           node -e "
             const fs = require('fs');
@@ -531,7 +716,7 @@ jobs:
             }
             fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
           "
-          
+
           echo "Updated package.json:"
           cat package.json
 
@@ -542,26 +727,39 @@ jobs:
           pnpm run build
 
       - name: Publish base package to NPM
-        run: |
-          cd npm/agentsync
-          pnpm publish --provenance --access public --no-git-checks
+        shell: bash
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          VERSION: ${{ needs.release-please.outputs.release_version }}
+        run: |
+          cd npm/agentsync
+          if PUBLISHED_VERSION="$(npm view "@dallay/agentsync@${VERSION}" version 2>&1)"; then
+            if [ "$PUBLISHED_VERSION" = "$VERSION" ]; then
+              echo "@dallay/agentsync@${VERSION} is already published on npm; skipping publish."
+              exit 0
+            fi
+            echo "Unexpected npm view output for @dallay/agentsync@${VERSION}: ${PUBLISHED_VERSION}" >&2
+            exit 1
+          elif ! grep -Eiq 'E404|404 Not Found|is not in this registry' <<< "$PUBLISHED_VERSION"; then
+            echo "Failed to check existing npm package @dallay/agentsync@${VERSION}: ${PUBLISHED_VERSION}" >&2
+            exit 1
+          fi
+          pnpm publish --provenance --access public --no-git-checks
 
   # ==========================================================================
   # Publish to crates.io
   # ==========================================================================
   publish-crates:
     name: Publish to crates.io
-    needs: [release-please, build-binaries]
-    if: needs.release-please.outputs.new_release_created == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.dry_run)
+    needs: [release-please, recover-artifacts, build-binaries]
+    if: ${{ always() && !cancelled() && needs.release-please.result == 'success' && needs.release-please.outputs.publish_requested == 'true' && ((needs.release-please.outputs.has_reused_targets == 'true' && needs.recover-artifacts.result == 'success') || (needs.release-please.outputs.has_reused_targets != 'true' && needs.recover-artifacts.result == 'skipped')) && ((needs.release-please.outputs.has_missing_targets == 'true' && needs.build-binaries.result == 'success') || (needs.release-please.outputs.has_missing_targets != 'true' && needs.build-binaries.result == 'skipped')) }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-          ref: ${{ needs.release-please.outputs.release_git_tag }}
+          ref: ${{ needs.release-please.outputs.release_sha }}
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
@@ -569,17 +767,51 @@ jobs:
           toolchain: stable
 
       - name: Publish to crates.io
-        run: cargo publish --locked
+        shell: bash
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          RELEASE_VERSION: ${{ needs.release-please.outputs.release_version }}
+        run: |
+          set -euo pipefail
+          STATUS="$(python3 - "$RELEASE_VERSION" <<'PY'
+          import json
+          import sys
+          import urllib.error
+          import urllib.request
+
+          version = sys.argv[1]
+          url = f"https://crates.io/api/v1/crates/agentsync/{version}"
+          request = urllib.request.Request(url, headers={"User-Agent": "dallay-agentsync-release-workflow"})
+          try:
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  payload = json.loads(response.read().decode("utf-8"))
+              info = payload.get("version", {})
+              if info.get("num") == version and info.get("yanked") is False:
+                  print("published")
+              else:
+                  print(f"unexpected crates.io version metadata: {info}", file=sys.stderr)
+                  sys.exit(1)
+          except urllib.error.HTTPError as err:
+              if err.code == 404:
+                  print("missing")
+              else:
+                  print(f"crates.io lookup failed with HTTP {err.code}", file=sys.stderr)
+                  sys.exit(1)
+          PY
+          )"
+          if [ "$STATUS" = "published" ]; then
+            echo "agentsync ${RELEASE_VERSION} is already published on crates.io; skipping cargo publish."
+            exit 0
+          fi
+          cargo publish --locked
 
   # ==========================================================================
   # Publish Docker Image - Docker Hub & GitHub Container Registry
   # ==========================================================================
   publish-docker:
     name: Publish Docker Image
-    needs: [release-please, build-binaries]
-    if: needs.release-please.outputs.new_release_created == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.dry_run)
+    needs: [release-please, recover-artifacts, build-binaries]
+    if: ${{ always() && !cancelled() && needs.release-please.result == 'success' && needs.release-please.outputs.publish_requested == 'true' && ((needs.release-please.outputs.has_reused_targets == 'true' && needs.recover-artifacts.result == 'success') || (needs.release-please.outputs.has_reused_targets != 'true' && needs.recover-artifacts.result == 'skipped')) && ((needs.release-please.outputs.has_missing_targets == 'true' && needs.build-binaries.result == 'success') || (needs.release-please.outputs.has_missing_targets != 'true' && needs.build-binaries.result == 'skipped')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -589,7 +821,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-          ref: ${{ needs.release-please.outputs.release_git_tag }}
+          ref: ${{ needs.release-please.outputs.release_sha }}
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
@@ -635,77 +867,154 @@ jobs:
           platforms: linux/amd64,linux/arm64
 
   # ==========================================================================
-  # Release Summary
+  # Release Summary (Fail-Closed)
   # ==========================================================================
   release-summary:
     name: Release Summary
-    needs: [release-please, build-binaries, upload-assets, publish-crates, publish-docker, publish-npm-base]
+    needs: [release-please, recover-artifacts, build-binaries, upload-assets, publish-npm-binaries, publish-npm-base, publish-crates, publish-docker]
     runs-on: ubuntu-latest
-    if: always() && (needs.release-please.outputs.new_release_created == 'true' || (github.event_name == 'workflow_dispatch' && inputs.dry_run))
+    if: always() && needs.release-please.outputs.pipeline_requested == 'true'
     steps:
-      - name: Generate Summary
+      - name: Generate Summary and Enforce Release Gate
+        shell: bash
         env:
-          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          PUBLISH_REQUESTED: ${{ needs.release-please.outputs.publish_requested }}
+          HAS_REUSED_TARGETS: ${{ needs.release-please.outputs.has_reused_targets }}
+          HAS_MISSING_TARGETS: ${{ needs.release-please.outputs.has_missing_targets }}
+          RELEASE_VERSION: ${{ needs.release-please.outputs.release_version }}
+          RELEASE_TAG: ${{ needs.release-please.outputs.release_git_tag }}
+          RELEASE_SHA: ${{ needs.release-please.outputs.release_sha }}
+          SOURCE_RUN_ID: ${{ needs.release-please.outputs.source_run_id }}
+          RELEASE_PLEASE_RESULT: ${{ needs.release-please.result }}
+          RECOVER_RESULT: ${{ needs.recover-artifacts.result }}
+          BUILD_RESULT: ${{ needs.build-binaries.result }}
+          UPLOAD_ASSETS_RESULT: ${{ needs.upload-assets.result }}
+          PUBLISH_NPM_BINARIES_RESULT: ${{ needs.publish-npm-binaries.result }}
+          PUBLISH_NPM_BASE_RESULT: ${{ needs.publish-npm-base.result }}
+          PUBLISH_CRATES_RESULT: ${{ needs.publish-crates.result }}
+          PUBLISH_DOCKER_RESULT: ${{ needs.publish-docker.result }}
         run: |
-          if [ "$DRY_RUN" = "true" ]; then
+          set -euo pipefail
+          if [ "$PUBLISH_REQUESTED" != "true" ]; then
             {
               echo "# 🧪 AgentSync Release Dry Run Summary"
               echo ""
               echo "Dry run enabled — release creation and external publishing were skipped."
               echo ""
-              echo "## Ref: ${{ needs.release-please.outputs.release_git_tag }}"
+              echo "- **Version:** \`${RELEASE_VERSION}\`"
+              echo "- **Tag / Ref:** \`${RELEASE_TAG}\`"
+              echo "- **Commit SHA:** \`${RELEASE_SHA}\`"
+              if [ -n "$SOURCE_RUN_ID" ]; then
+                echo "- **Source Run ID:** \`${SOURCE_RUN_ID}\`"
+              fi
               echo ""
-              echo "### Build Status"
+              echo "### Status"
               echo ""
               echo "| Component | Status |"
               echo "|-----------|--------|"
-              echo "| Release Please | ⏭️ skipped (dry run) |"
-              echo "| Build Binaries | ${{ needs.build-binaries.result == 'success' && '✅' || '❌' }} ${{ needs.build-binaries.result }} |"
-              echo "| Upload Assets | ${{ needs.upload-assets.result == 'skipped' && '⏭️' || '❌' }} ${{ needs.upload-assets.result }} |"
-              echo "| Publish to crates.io | ${{ needs.publish-crates.result == 'skipped' && '⏭️' || '❌' }} ${{ needs.publish-crates.result }} |"
-              echo "| Publish to NPM | ${{ needs.publish-npm-base.result == 'skipped' && '⏭️' || '❌' }} ${{ needs.publish-npm-base.result }} |"
-              echo "| Docker Image | ${{ needs.publish-docker.result == 'skipped' && '⏭️' || '❌' }} ${{ needs.publish-docker.result }} |"
+              echo "| Resolve Context | ${RELEASE_PLEASE_RESULT} |"
+              echo "| Recover Verified Artifacts | ${RECOVER_RESULT} |"
+              echo "| Build Binaries | ${BUILD_RESULT} |"
+              echo "| Upload Assets | ${UPLOAD_ASSETS_RESULT} |"
+              echo "| Publish NPM Platform Packages | ${PUBLISH_NPM_BINARIES_RESULT} |"
+              echo "| Publish NPM Base Package | ${PUBLISH_NPM_BASE_RESULT} |"
+              echo "| Publish to crates.io | ${PUBLISH_CRATES_RESULT} |"
+              echo "| Docker Image | ${PUBLISH_DOCKER_RESULT} |"
             } >> "$GITHUB_STEP_SUMMARY"
+
+            failed=0
+            if [ "$RELEASE_PLEASE_RESULT" != "success" ]; then
+              echo "::error::Release context resolution did not succeed (${RELEASE_PLEASE_RESULT})."
+              failed=1
+            fi
+            if [ "$HAS_REUSED_TARGETS" = "true" ] && [ "$RECOVER_RESULT" != "success" ]; then
+              echo "::error::Artifact recovery did not succeed (${RECOVER_RESULT})."
+              failed=1
+            fi
+            if [ "$HAS_MISSING_TARGETS" = "true" ] && [ "$BUILD_RESULT" != "success" ]; then
+              echo "::error::Build Binaries did not succeed (${BUILD_RESULT})."
+              failed=1
+            fi
+            if [ "$failed" -ne 0 ]; then
+              exit 1
+            fi
           else
             {
               echo "# 🎉 AgentSync Release Summary"
               echo ""
-              echo "## Version: ${{ needs.release-please.outputs.release_version }}"
+              echo "- **Version:** \`${RELEASE_VERSION}\`"
+              echo "- **Tag:** \`${RELEASE_TAG}\`"
+              echo "- **Commit SHA:** \`${RELEASE_SHA}\`"
+              if [ -n "$SOURCE_RUN_ID" ]; then
+                echo "- **Source Run ID:** \`${SOURCE_RUN_ID}\`"
+              fi
               echo ""
-              echo "### Build Status"
+              echo "### Build & Publish Status"
               echo ""
               echo "| Component | Status |"
               echo "|-----------|--------|"
-              echo "| Release Please | ✅ ${{ needs.release-please.result }} |"
-              echo "| Build Binaries | ${{ needs.build-binaries.result == 'success' && '✅' || '❌' }} ${{ needs.build-binaries.result }} |"
-              echo "| Upload Assets | ${{ needs.upload-assets.result == 'success' && '✅' || '❌' }} ${{ needs.upload-assets.result }} |"
-              echo "| Publish to crates.io | ${{ needs.publish-crates.result == 'success' && '✅' || '❌' }} ${{ needs.publish-crates.result }} |"
-              echo "| Publish to NPM | ${{ needs.publish-npm-base.result == 'success' && '✅' || '❌' }} ${{ needs.publish-npm-base.result }} |"
-              echo "| Docker Image | ${{ needs.publish-docker.result == 'success' && '✅' || '❌' }} ${{ needs.publish-docker.result }} |"
+              echo "| Release Please / Context | ${RELEASE_PLEASE_RESULT} |"
+              echo "| Recover Verified Artifacts | ${RECOVER_RESULT} |"
+              echo "| Build Binaries | ${BUILD_RESULT} |"
+              echo "| Upload Assets | ${UPLOAD_ASSETS_RESULT} |"
+              echo "| Publish NPM Platform Packages | ${PUBLISH_NPM_BINARIES_RESULT} |"
+              echo "| Publish NPM Base Package | ${PUBLISH_NPM_BASE_RESULT} |"
+              echo "| Publish to crates.io | ${PUBLISH_CRATES_RESULT} |"
+              echo "| Docker Image | ${PUBLISH_DOCKER_RESULT} |"
               echo ""
               echo "### Installation"
               echo ""
               echo '```bash'
               echo "# NPM / npx (easiest!)"
-              echo "npx agentsync@${{ needs.release-please.outputs.release_version }} --help"
+              echo "npx @dallay/agentsync@${RELEASE_VERSION} --help"
               echo ""
               echo "# Or install globally"
-              echo "npm install -g agentsync@${{ needs.release-please.outputs.release_version }}"
+              echo "npm install -g @dallay/agentsync@${RELEASE_VERSION}"
               echo ""
               echo "# Cargo"
               echo "cargo install agentsync"
               echo ""
               echo "# macOS (Apple Silicon)"
-              echo "curl -LO https://github.com/dallay/agentsync/releases/download/${{ needs.release-please.outputs.release_git_tag }}/agentsync-${{ needs.release-please.outputs.release_version }}-aarch64-apple-darwin.tar.gz"
+              echo "curl -LO https://github.com/dallay/agentsync/releases/download/${RELEASE_TAG}/agentsync-${RELEASE_VERSION}-aarch64-apple-darwin.tar.gz"
               echo ""
               echo "# Linux (x86_64)"
-              echo "curl -LO https://github.com/dallay/agentsync/releases/download/${{ needs.release-please.outputs.release_git_tag }}/agentsync-${{ needs.release-please.outputs.release_version }}-x86_64-unknown-linux-gnu.tar.gz"
+              echo "curl -LO https://github.com/dallay/agentsync/releases/download/${RELEASE_TAG}/agentsync-${RELEASE_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
               echo ""
               echo "# Docker Hub"
-              echo "docker pull yacosta738/agentsync:${{ needs.release-please.outputs.release_version }}"
+              echo "docker pull yacosta738/agentsync:${RELEASE_VERSION}"
               echo ""
               echo "# GitHub Container Registry"
-              echo "docker pull ghcr.io/${{ github.repository }}:${{ needs.release-please.outputs.release_version }}"
+              echo "docker pull ghcr.io/${{ github.repository }}:${RELEASE_VERSION}"
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
+
+            failed=0
+            if [ "$RELEASE_PLEASE_RESULT" != "success" ]; then
+              echo "::error::Release Please / context resolution failed (${RELEASE_PLEASE_RESULT})."
+              failed=1
+            fi
+            if [ "$HAS_REUSED_TARGETS" = "true" ] && [ "$RECOVER_RESULT" != "success" ]; then
+              echo "::error::Recover Verified Artifacts failed or was skipped (${RECOVER_RESULT})."
+              failed=1
+            fi
+            if [ "$HAS_MISSING_TARGETS" = "true" ] && [ "$BUILD_RESULT" != "success" ]; then
+              echo "::error::Build Binaries failed or was skipped (${BUILD_RESULT})."
+              failed=1
+            fi
+            for pair in \
+              "Upload Assets:${UPLOAD_ASSETS_RESULT}" \
+              "Publish NPM Platform Packages:${PUBLISH_NPM_BINARIES_RESULT}" \
+              "Publish NPM Base Package:${PUBLISH_NPM_BASE_RESULT}" \
+              "Publish to crates.io:${PUBLISH_CRATES_RESULT}" \
+              "Publish Docker Image:${PUBLISH_DOCKER_RESULT}"; do
+              label="${pair%%:*}"
+              result="${pair#*:}"
+              if [ "$result" != "success" ]; then
+                echo "::error::Required release job '${label}' did not succeed (${result})."
+                failed=1
+              fi
+            done
+            if [ "$failed" -ne 0 ]; then
+              exit 1
+            fi
           fi
