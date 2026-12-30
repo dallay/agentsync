@@ -544,22 +544,27 @@ fn resolve_mcp(
     diagnostics: &mut Vec<Diagnostic>,
     profile_origins: &BTreeMap<String, String>,
 ) -> Result<McpReport> {
+    let settings = config.agents.get(agent_id);
+    // Keep the legacy preview for known formatters without a configured agent.
+    let enabled = settings.map_or(
+        config.mcp.enabled && config.mcp.secret_mode == crate::secrets::McpSecretMode::Legacy,
+        |settings| settings.enabled && settings.effective_mcp_enabled(config.mcp.enabled),
+    );
+    let has_declarations = !config.mcp_servers.is_empty()
+        || settings.is_some_and(|settings| !settings.mcp_servers.is_empty())
+        || !config.plugins.selections.is_empty();
     let Some(agent) = McpAgent::from_id(agent_id) else {
-        if config.mcp.enabled
-            && (!config.mcp_servers.is_empty() || !config.plugins.selections.is_empty())
-        {
+        if enabled && has_declarations {
             diagnostics.push(Diagnostic { code: DiagnosticCode::UnsupportedTarget, severity: DiagnosticSeverity::Warning, target: Some("mcp".into()), path: None, message: "This assistant has no AgentSync MCP formatter; configured MCP servers are not projected for it.".into() });
         }
         return Ok(McpReport {
-            capability: if config.mcp.enabled
-                && (!config.mcp_servers.is_empty() || !config.plugins.selections.is_empty())
-            {
+            capability: if enabled && has_declarations {
                 "unsupported"
             } else {
                 "not-configured"
             }
             .into(),
-            enabled: config.mcp.enabled,
+            enabled,
             merge_strategy: match config.mcp.merge_strategy {
                 crate::config::McpMergeStrategy::Merge => "merge",
                 crate::config::McpMergeStrategy::Overwrite => "overwrite",
@@ -598,22 +603,23 @@ fn resolve_mcp(
             }
         }
     }
-    let mut projected_servers = match config.agents.get(agent_id) {
-        Some(settings) if config.mcp.secret_mode != crate::secrets::McpSecretMode::Legacy => {
-            config.project_servers(settings)
-        }
-        _ => config.mcp_servers.clone(),
-    };
-    if config.mcp.enabled {
+    let mut projected_servers = BTreeMap::new();
+    if enabled {
+        projected_servers = settings.map_or_else(
+            || config.mcp_servers.clone(),
+            |settings| config.project_servers(settings),
+        );
         config
             .mcp
             .secret_mode
             .prepare(agent, &mut projected_servers)?;
     }
-    for server in projected_servers.values_mut() {
+    // Only the native formatter consumes escapes. Classify the original declarations.
+    let mut native_servers = projected_servers.clone();
+    for server in native_servers.values_mut() {
         crate::secrets::unescape_mcp_server_escapes(server);
     }
-    let projected = projected_servers
+    let projected = native_servers
         .iter()
         .map(|(name, server)| (name.as_str(), server))
         .collect::<BTreeMap<_, _>>();
@@ -621,24 +627,17 @@ fn resolve_mcp(
     let formatted = formatter.format_to_string(&projected)?;
     let formatted_servers = formatter.parse_existing(&formatted).unwrap_or_default();
     let mut servers = Vec::new();
-    if !config.mcp.enabled
-        && (!config.mcp_servers.is_empty() || !config.plugins.selections.is_empty())
-    {
+    if !enabled && has_declarations {
         diagnostics.push(Diagnostic {
             code: DiagnosticCode::DisabledMcpServer,
             severity: DiagnosticSeverity::Info,
             target: Some("mcp".into()),
             path: Some(dest.clone()),
-            message: "MCP generation is disabled by [mcp].enabled; configured declarations are not projected.".into(),
+            message: "MCP generation is disabled for this agent. Configured declarations are not projected.".into(),
         });
     }
-    if config.mcp.enabled {
-        let declarations = if config.mcp.secret_mode == crate::secrets::McpSecretMode::Legacy {
-            &config.mcp_servers
-        } else {
-            &projected_servers
-        };
-        for (name, server) in declarations {
+    if enabled {
+        for (name, server) in &projected_servers {
             let existing_equal = match (existing_servers.get(name), formatted_servers.get(name)) {
                 (Some(existing), Some(expected)) => {
                     normalized_mcp_value(existing) == normalized_mcp_value(expected)
@@ -711,19 +710,16 @@ fn resolve_mcp(
     for name in &existing_unmanaged {
         diagnostics.push(Diagnostic { code: DiagnosticCode::ExistingMcpServer, severity: DiagnosticSeverity::Info, target: Some("mcp".into()), path: Some(dest.clone()), message: format!("Existing destination contains unmanaged MCP server {name}; merge preserves it unless an AgentSync server with the same name replaces it." ) });
     }
-    if !config.mcp.enabled {
-        servers.clear();
-    }
     Ok(McpReport {
-        capability: if config.mcp.enabled
-            && (!config.mcp_servers.is_empty() || !config.plugins.selections.is_empty())
+        capability: if enabled
+            && (!projected_servers.is_empty() || !config.plugins.selections.is_empty())
         {
             "managed"
         } else {
             "not-configured"
         }
         .into(),
-        enabled: config.mcp.enabled,
+        enabled,
         merge_strategy: match config.mcp.merge_strategy {
             crate::config::McpMergeStrategy::Merge => "merge",
             crate::config::McpMergeStrategy::Overwrite => "overwrite",
