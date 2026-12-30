@@ -164,6 +164,52 @@ class TestTagValidationAndResolution(unittest.TestCase):
             with self.assertRaisesRegex(rr.ReleaseError, "Cargo.toml version"):
                 rr.resolve_verified_tag("v1.59.0", repo_dir=repo, fetch_release=lambda _t: mismatch_release)
 
+    def test_release_please_push_validates_tag_and_resolves_sha(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, sha = make_test_git_repo(Path(tmp), version="1.57.0", tag="v1.57.0")
+            outputs = rr.resolve_release_context(
+                {
+                    "EVENT_NAME": "push",
+                    "RP_RELEASE_CREATED": "true",
+                    "RP_VERSION": "1.57.0",
+                    "RP_TAG_NAME": "v1.57.0",
+                    "RP_SHA": "",
+                    "GITHUB_REPOSITORY": "dallay/agentsync",
+                    "GITHUB_REF": "refs/heads/main",
+                    "GITHUB_SHA": sha,
+                },
+                repo_dir=repo,
+            )
+            self.assertEqual(outputs["publish_requested"], "true")
+            self.assertEqual(outputs["release_git_tag"], "v1.57.0")
+            self.assertEqual(outputs["release_version"], "1.57.0")
+            self.assertEqual(outputs["release_sha"], sha)
+
+            # Reject tainted / invalid RP_TAG_NAME before running git rev-parse
+            with self.assertRaisesRegex(rr.ReleaseError, "invalid release_tag"):
+                rr.resolve_release_context(
+                    {
+                        "EVENT_NAME": "push",
+                        "RP_RELEASE_CREATED": "true",
+                        "RP_VERSION": "1.57.0",
+                        "RP_TAG_NAME": "v1.57.0;echo pwned",
+                        "RP_SHA": "",
+                        "GITHUB_REPOSITORY": "dallay/agentsync",
+                        "GITHUB_REF": "refs/heads/main",
+                        "GITHUB_SHA": sha,
+                    },
+                    repo_dir=repo,
+                )
+
+    def test_sanitize_identifier_and_release_tag(self) -> None:
+        self.assertEqual(rr.sanitize_release_tag("v1.57.0"), ("v1.57.0", "1.57.0"))
+        self.assertEqual(rr.sanitize_identifier("52565359934", rr.RUN_ID_PATTERN, "source_run_id"), "52565359934")
+        self.assertEqual(rr.sanitize_identifier("a" * 40, rr.SHA_PATTERN, "release_sha"), "a" * 40)
+        with self.assertRaises(rr.ReleaseError):
+            rr.sanitize_identifier("52565359934;id", rr.RUN_ID_PATTERN, "source_run_id")
+        with self.assertRaises(rr.ReleaseError):
+            rr.sanitize_identifier("not-a-sha", rr.SHA_PATTERN, "release_sha")
+
 
 class TestPartialArtifactRecoveryAndMatrix(unittest.TestCase):
     def test_full_build_matrix_consolidates_macos_to_one_runner(self) -> None:
@@ -502,29 +548,31 @@ class TestReleaseWorkflowInvariants(unittest.TestCase):
         # Separate immutable macOS artifacts preserved
         self.assertIn("name: agentsync-aarch64-apple-darwin", text)
         self.assertIn("name: agentsync-x86_64-apple-darwin", text)
-        # All actions/checkout steps must pin trusted github.workflow_sha (no untrusted dynamic ref)
-        for job_name, job in jobs.items():
-            for step in job.get("steps", []):
-                uses = step.get("uses", "")
-                if uses.startswith("actions/checkout@"):
-                    self.assertEqual(
-                        step.get("with", {}).get("ref"),
-                        "${{ github.workflow_sha }}",
-                        f"job {job_name} checkout must pin github.workflow_sha",
-                    )
-        # Build and publish jobs must verify origin/main ancestry before detaching to release_sha
-        for job_name in (
-            "build-binaries",
+        # Checkout steps must never pass untrusted release_sha into actions/checkout ref
+        publish_checkout_jobs = {
             "publish-npm-binaries",
             "publish-npm-base",
             "publish-crates",
             "publish-docker",
-        ):
+        }
+        for job_name, job in jobs.items():
+            for step in job.get("steps", []):
+                uses = step.get("uses", "")
+                if uses.startswith("actions/checkout@"):
+                    expected_ref = "refs/heads/main" if job_name in publish_checkout_jobs else "${{ github.workflow_sha }}"
+                    self.assertEqual(
+                        step.get("with", {}).get("ref"),
+                        expected_ref,
+                        f"job {job_name} checkout must pin {expected_ref}",
+                    )
+        # Build and publish jobs must verify origin/main ancestry and HEAD == EXPECTED_SHA
+        for job_name in ("build-binaries", *sorted(publish_checkout_jobs)):
             step_by_name = {step.get("name"): step for step in jobs[job_name].get("steps", [])}
             self.assertIn("Checkout verified release commit", step_by_name)
             run_script = step_by_name["Checkout verified release commit"].get("run", "")
             self.assertIn("git merge-base --is-ancestor", run_script)
-            self.assertIn('git checkout --detach "$RELEASE_SHA"', run_script)
+            self.assertIn('git checkout --detach "$EXPECTED_SHA"', run_script)
+            self.assertIn('test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"', run_script)
         # No softprops/action-gh-release overwriting assets
         self.assertNotIn("softprops/action-gh-release", text)
         self.assertNotIn("--clobber", text)

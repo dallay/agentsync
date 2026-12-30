@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -136,6 +137,22 @@ def validate_release_tag(tag: str) -> str:
     return match.group(1)
 
 
+def sanitize_identifier(value: str, pattern: re.Pattern[str], label: str) -> str:
+    require(pattern.fullmatch(value) is not None, f"invalid {label}: {value}")
+    quoted = shlex.quote(value)
+    require(quoted == value, f"unsafe {label}: {value}")
+    return quoted
+
+
+def sanitize_release_tag(tag: str) -> tuple[str, str]:
+    version = validate_release_tag(tag)
+    safe_tag = shlex.quote(tag)
+    require(safe_tag == tag, f"unsafe release_tag: {tag}")
+    safe_version = shlex.quote(version)
+    require(safe_version == version, f"unsafe release version: {version}")
+    return safe_tag, safe_version
+
+
 def validate_release_metadata(release: dict, tag: str) -> str | None:
     require(release.get("tag_name") == tag, f"GitHub Release tag_name mismatch for {tag}")
     require(release.get("draft") is False, f"GitHub Release {tag} is a draft")
@@ -157,35 +174,35 @@ def resolve_verified_tag(
     repo_dir: Path | None = None,
     fetch_release=None,
 ) -> dict[str, str]:
-    version = validate_release_tag(tag)
-    encoded_tag = quote(tag, safe="")
+    safe_tag, version = sanitize_release_tag(tag)
+    encoded_tag = quote(safe_tag, safe="")
     release = (
-        fetch_release(tag)
+        fetch_release(safe_tag)
         if fetch_release is not None
         else gh_api_json(f"releases/tags/{encoded_tag}")
     )
-    recorded_sha = validate_release_metadata(release, tag)
+    recorded_sha = validate_release_metadata(release, safe_tag)
 
-    sha = run_cmd(["git", "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"], cwd=repo_dir).strip()
-    require(SHA_PATTERN.fullmatch(sha) is not None, f"resolved tag commit is not a valid SHA: {sha}")
+    sha = run_cmd(["git", "rev-parse", "--verify", f"refs/tags/{safe_tag}^{{commit}}"], cwd=repo_dir).strip()
+    safe_sha = sanitize_identifier(sha, SHA_PATTERN, "resolved tag commit SHA")
     if recorded_sha is not None:
         require(
-            recorded_sha == sha,
-            f"release target_commitish ({recorded_sha}) does not match tag commit ({sha})",
+            recorded_sha == safe_sha,
+            f"release target_commitish ({recorded_sha}) does not match tag commit ({safe_sha})",
         )
 
     try:
-        run_cmd(["git", "merge-base", "--is-ancestor", sha, "refs/remotes/origin/main"], cwd=repo_dir)
+        run_cmd(["git", "merge-base", "--is-ancestor", safe_sha, "refs/remotes/origin/main"], cwd=repo_dir)
     except ReleaseError as error:
-        raise ReleaseError(f"release commit {sha} for {tag} is not reachable from origin/main") from error
+        raise ReleaseError(f"release commit {safe_sha} for {safe_tag} is not reachable from origin/main") from error
 
-    cargo_toml = run_cmd(["git", "show", f"{sha}:Cargo.toml"], cwd=repo_dir)
+    cargo_toml = run_cmd(["git", "show", f"{safe_sha}:Cargo.toml"], cwd=repo_dir)
     manifest_version = parse_cargo_package_version(cargo_toml)
     require(
         manifest_version == version,
-        f"tag version ({version}) does not match Cargo.toml version ({manifest_version}) at {sha}",
+        f"tag version ({version}) does not match Cargo.toml version ({manifest_version}) at {safe_sha}",
     )
-    return {"tag": tag, "version": version, "sha": sha}
+    return {"tag": safe_tag, "version": version, "sha": safe_sha}
 
 
 def parse_expected_digests(raw: str) -> dict[str, str]:
@@ -453,19 +470,25 @@ def resolve_release_context(
         version = (env.get("RP_VERSION") or "").strip()
         tag = (env.get("RP_TAG_NAME") or "").strip()
         sha = (env.get("RP_SHA") or "").strip()
-        if not sha and tag:
-            sha = run_cmd(["git", "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"], cwd=repo_dir).strip()
+        require(bool(version) and bool(tag), "release-please outputs are incomplete")
+        safe_tag, expected_version = sanitize_release_tag(tag)
+        require(
+            version == expected_version,
+            f"release-please version ({version}) does not match tag ({safe_tag})",
+        )
+        if not sha:
+            sha = run_cmd(["git", "rev-parse", "--verify", f"refs/tags/{safe_tag}^{{commit}}"], cwd=repo_dir).strip()
         if not sha:
             sha = github_sha
-        require(bool(version) and bool(tag) and bool(sha), "release-please outputs are incomplete")
+        safe_sha = sanitize_identifier(sha, SHA_PATTERN, "release SHA")
         matrix = build_matrix_for_targets(list(ALL_TARGETS))
         return {
             "new_release_created": "true",
             "pipeline_requested": "true",
             "publish_requested": "true",
-            "release_version": version,
-            "release_git_tag": tag,
-            "release_sha": sha,
+            "release_version": expected_version,
+            "release_git_tag": safe_tag,
+            "release_sha": safe_sha,
             "source_run_id": "",
             "reused_targets": "[]",
             "has_reused_targets": "false",
@@ -486,20 +509,22 @@ def resolve_release_context(
     reused_targets: list[str] = []
     missing_targets: list[str] = list(ALL_TARGETS)
 
+    safe_source_run_id = ""
     if source_run_id:
+        safe_source_run_id = sanitize_identifier(source_run_id, RUN_ID_PATTERN, "source_run_id")
         expected_digests = parse_expected_digests(expected_digests_raw)
         run_data = (
-            fetch_run(source_run_id)
+            fetch_run(safe_source_run_id)
             if fetch_run is not None
-            else gh_api_json(f"actions/runs/{source_run_id}")
+            else gh_api_json(f"actions/runs/{safe_source_run_id}")
         )
         artifacts_payload = (
-            fetch_artifacts(source_run_id)
+            fetch_artifacts(safe_source_run_id)
             if fetch_artifacts is not None
-            else gh_api_json(f"actions/runs/{source_run_id}/artifacts?per_page=100")
+            else gh_api_json(f"actions/runs/{safe_source_run_id}/artifacts?per_page=100")
         )
         reusable = validate_source_run_artifacts(
-            source_run_id,
+            safe_source_run_id,
             verified["sha"],
             run_data,
             artifacts_payload,
@@ -516,7 +541,7 @@ def resolve_release_context(
         "release_version": verified["version"],
         "release_git_tag": verified["tag"],
         "release_sha": verified["sha"],
-        "source_run_id": source_run_id,
+        "source_run_id": safe_source_run_id,
         "reused_targets": json.dumps(reused_targets),
         "has_reused_targets": "true" if reused_targets else "false",
         "missing_targets": json.dumps(missing_targets),
@@ -596,8 +621,8 @@ def cmd_resolve(_args: argparse.Namespace) -> None:
 
 
 def cmd_recover(args: argparse.Namespace) -> None:
-    run_id = args.source_run_id.strip()
-    release_sha = args.release_sha.strip()
+    run_id = sanitize_identifier(args.source_run_id.strip(), RUN_ID_PATTERN, "source_run_id")
+    release_sha = sanitize_identifier(args.release_sha.strip(), SHA_PATTERN, "release_sha")
     version = args.release_version.strip()
     expected_digests = parse_expected_digests(os.environ.get("EXPECTED_ARTIFACT_DIGESTS", ""))
 
@@ -617,8 +642,9 @@ def cmd_recover(args: argparse.Namespace) -> None:
         temp_dir = Path(temp_root)
         for target in sorted(reusable):
             meta = reusable[target]
+            artifact_id = sanitize_identifier(str(meta["id"]), RUN_ID_PATTERN, "artifact id")
             zip_path = temp_dir / f"{meta['name']}.zip"
-            gh_api_download(f"actions/artifacts/{meta['id']}/zip", zip_path)
+            gh_api_download(f"actions/artifacts/{artifact_id}/zip", zip_path)
             extract_verified_artifact_zip(
                 zip_path,
                 output_root / target,
@@ -637,29 +663,30 @@ def cmd_upload_release_assets(args: argparse.Namespace) -> None:
         "refusing to upload GitHub Release assets when publish_requested is not true",
     )
 
-    tag = args.tag.strip()
-    version = validate_release_tag(tag)
-    require(version == args.version.strip(), f"version ({args.version}) does not match tag ({tag})")
-    encoded_tag = quote(tag, safe="")
+    safe_tag, version = sanitize_release_tag(args.tag.strip())
+    require(version == args.version.strip(), f"version ({args.version}) does not match tag ({safe_tag})")
+    encoded_tag = quote(safe_tag, safe="")
     release = gh_api_json(f"releases/tags/{encoded_tag}")
-    validate_release_metadata(release, tag)
+    validate_release_metadata(release, safe_tag)
     assets = release.get("assets")
     require(isinstance(assets, list), "GitHub Release response missing assets list")
     remote_names = {asset["name"] for asset in assets if isinstance(asset, dict) and isinstance(asset.get("name"), str)}
 
     def download_remote(name: str, directory: Path) -> Path:
+        safe_name = shlex.quote(name)
+        require(safe_name == name, f"unsafe release asset name: {name}")
         run_cmd(
             [
                 "gh",
                 "release",
                 "download",
-                tag,
+                safe_tag,
                 "--repo",
                 CANONICAL_REPO,
                 "--dir",
                 str(directory),
                 "--pattern",
-                name,
+                safe_name,
             ]
         )
         downloaded = directory / name
@@ -677,12 +704,12 @@ def cmd_upload_release_assets(args: argparse.Namespace) -> None:
         print(f"Verified {len(already_present)} existing release asset(s) without overwriting: {', '.join(already_present)}")
 
     if not to_upload:
-        print(f"All 16 release assets for {tag} are already present and verified; nothing to upload.")
+        print(f"All 16 release assets for {safe_tag} are already present and verified; nothing to upload.")
         return
 
-    print(f"Uploading {len(to_upload)} missing release asset(s) to {tag} (no-clobber)...")
+    print(f"Uploading {len(to_upload)} missing release asset(s) to {safe_tag} (no-clobber)...")
     run_cmd(
-        ["gh", "release", "upload", tag, "--repo", CANONICAL_REPO, *[str(path) for path in to_upload]]
+        ["gh", "release", "upload", safe_tag, "--repo", CANONICAL_REPO, *[str(path) for path in to_upload]]
     )
 
 
