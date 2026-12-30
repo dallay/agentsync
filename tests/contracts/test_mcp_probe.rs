@@ -58,7 +58,7 @@ fn stdio_handshake_errors_and_deadline() {
         r#"
 [mcp_servers.a]
 command="/bin/sh"
-args=["-c",'''read request; echo CANARY >&2; echo '{OK}'; read notification''']
+args=["-c",'''read request; echo CANARY >&2; echo '{{"jsonrpc":"2.0","method":"notifications/message","params":{{"level":"info","data":"ready"}}}}'; echo '{{"jsonrpc":"2.0","id":2,"method":"ping"}}'; read ping_response; case "$ping_response" in *'"id":2'*'"result":{{}}'*) ;; *) exit 1 ;; esac; echo '{OK}'; read notification''']
 [mcp_servers.b]
 command="/not/here/CANARY"
 [mcp_servers.c]

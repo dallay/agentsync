@@ -270,19 +270,45 @@ async fn stdio(s: &McpServerConfig) -> Outcome<()> {
         .write_all(format!("{}\n", initialize()).as_bytes())
         .await
         .map_err(|_| failed)?;
-    let mut bytes = Vec::new();
-    BufReader::new(output)
-        .take(LIMIT as u64 + 1)
-        .read_until(b'\n', &mut bytes)
-        .await
-        .map_err(|_| failed)?;
-    if bytes.len() > LIMIT {
-        return Err("response_too_large");
+    let mut output = BufReader::new(output).take(LIMIT as u64 + 1);
+    let mut total_bytes = 0;
+    loop {
+        let mut bytes = Vec::new();
+        let read = output
+            .read_until(b'\n', &mut bytes)
+            .await
+            .map_err(|_| failed)?;
+        if read == 0 {
+            return Err(failed);
+        }
+        total_bytes += read;
+        if total_bytes > LIMIT {
+            return Err("response_too_large");
+        }
+        if !bytes.ends_with(b"\n") {
+            return Err(failed);
+        }
+        let message: Value = serde_json::from_slice(&bytes).map_err(|_| failed)?;
+        if message.get("method").is_some() {
+            if message.get("id").is_none() {
+                continue;
+            }
+            if message["method"] == "ping" {
+                let reply = json!({"jsonrpc":"2.0","id":message["id"].clone(),"result":{}});
+                input
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .map_err(|_| failed)?;
+                continue;
+            }
+            return Err(failed);
+        }
+        if message["id"] != 1 {
+            return Err(failed);
+        }
+        validate(&bytes)?;
+        break;
     }
-    if !bytes.ends_with(b"\n") {
-        return Err(failed);
-    }
-    validate(&bytes)?;
     input
         .write_all(format!("{}\n", initialized()).as_bytes())
         .await
