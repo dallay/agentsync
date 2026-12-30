@@ -30,16 +30,17 @@
 		"mcp-server"
 	],
 	"bin": {
-		"agentsync": "lib/index.js"
+		"agentsync": "lib/cli.js"
 	},
 	"main": "lib/index.js",
+	"types": "lib/index.d.ts",
 	"files": [
 		"lib"
 	],
 	"scripts": {
-		"test": "pnpm run typecheck",
+		"test": "pnpm run typecheck && pnpm run build && node --test test/*.test.js",
 		"typecheck": "tsc --noEmit",
-		"build": "tsc",
+		"build": "tsc && node -e \"require('node:fs').chmodSync('lib/cli.js', 0o755)\"",
 		"clean": "node -e \"require('fs').rmSync('lib', {recursive: true, force: true})\"",
 		"prepublishOnly": "npm run build"
 	},
