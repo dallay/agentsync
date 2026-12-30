@@ -604,6 +604,9 @@ process, so review them before granting trust. Pi has no built-in subagent facil
 
 ## MCP (Model Context Protocol)
 
+`mcp test` skips disabled servers in `--all` mode and refuses to run them by name.
+It omits configured HTTP headers and rejects URLs with credentials, queries or fragments.
+
 Use `agentsync mcp search <registry-id> --propose <local-name>` to preview a disabled remote.
 Review the hostname and permissions before copying the snippet. Keep `disabled = true` until you
 approve activation. Streamable HTTP maps to `type = "http"` and SSE to `type = "sse"`.

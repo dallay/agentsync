@@ -439,7 +439,15 @@ fn print_package(report: &(impl serde::Serialize + std::fmt::Display), json: boo
 
 fn run(cli: Cli) -> Result<()> {
     // Initialize tracing subscriber for structured logging. Respects RUST_LOG env var.
-    agentsync::logging::init_logging(cli.log_format, cli.log_level);
+    // Even TRACE transport logs may disclose URLs, headers or response data.
+    if !matches!(
+        cli.command,
+        Commands::Mcp {
+            cmd: commands::mcp::McpCommand::Test(_)
+        }
+    ) {
+        agentsync::logging::init_logging(cli.log_format, cli.log_level);
+    }
     if should_spawn_update_check(&cli.command) {
         agentsync::update_check::spawn();
     }

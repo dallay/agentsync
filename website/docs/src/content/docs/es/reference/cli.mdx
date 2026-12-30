@@ -713,6 +713,26 @@ en minúsculas desde una fuente de confianza independiente. `digest_checked`
 solo indica la comparación de los bytes del archivo, incluidos los saltos de
 línea. No verifica el contenido ni la propiedad de los paquetes.
 
+### `mcp test`
+
+```bash
+agentsync mcp test demo --allow-http
+agentsync mcp test local --allow-spawn --timeout 3
+agentsync mcp test --all --allow-http --allow-spawn --json
+```
+
+Ejecuta desde la raíz del proyecto. Selecciona un nombre exacto o hasta 16 servidores
+activos con `--all`. Usa la configuración del proyecto con sus perfiles, sin ajustes por agente.
+Comprueba solo la inicialización de MCP 2025-11-25. Admite respuestas JSON de Streamable HTTP
+y stdio en Linux y macOS. El límite por servidor es de 1 a 15 segundos (5 por defecto)
+y 64 KiB de respuesta. Las pruebas son secuenciales.
+
+La salida JSON v1 incluye `protocol_version`, `error` y `servers`. Cada fila identifica el servidor
+por `index` desde 1 en orden de nombre, con `transport`, `state` y `elapsed_ms`.
+El código 0 indica que todos respondieron con `healthy`. El 1 indica un fallo de configuración,
+permiso o inicialización, por ejemplo `auth_denied`, `timeout`, `protocol_mismatch`,
+`handshake_failed`, `executable_not_found` o `unreachable`. El 2 indica argumentos inválidos.
+
 ### `mcp search`
 
 ```bash

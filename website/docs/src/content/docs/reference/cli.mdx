@@ -765,6 +765,26 @@ Supply 64 lowercase hex digits from an independently trusted source to check
 the exact lock bytes, including line endings. `digest_checked` refers only to
 this comparison. A match does not establish package integrity or ownership.
 
+### `mcp test`
+
+```bash
+agentsync mcp test demo --allow-http
+agentsync mcp test local --allow-spawn --timeout 3
+agentsync mcp test --all --allow-http --allow-spawn --json
+```
+
+Run at the project root. Select an exact name or up to 16 enabled servers with `--all`.
+Uses the profiled project configuration without per-agent overrides. Checks MCP 2025-11-25
+initialization only. Supports Streamable HTTP with JSON responses and, on Linux and macOS,
+stdio. Checks run sequentially with a per-server deadline of 1–15 seconds (default 5)
+and a 64 KiB initialization response limit.
+
+JSON v1 contains `protocol_version`, `error` and `servers`. Each row identifies the server by
+one-based `index` in name order and includes `transport`, `state` and `elapsed_ms`.
+Exit 0 means every selected server was `healthy`. Exit 1 indicates configuration, consent
+or initialization failure, including `auth_denied`, `timeout`, `protocol_mismatch`,
+`handshake_failed`, `executable_not_found` or `unreachable`. Exit 2 means invalid arguments.
+
 ### `mcp search`
 
 ```bash
