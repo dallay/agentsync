@@ -16,12 +16,33 @@ inputs:
   archive:
     description: Absolute path to a preloaded tarball for fully offline use
     default: ""
+  offline:
+    description: Require a preloaded archive and forbid package downloads
+    default: "false"
+  checks:
+    description: Comma-separated project checks after inspection (audit, plugins, status) or none
+    default: "none"
+  fail-on:
+    description: Static audit threshold (warning or error)
+    default: "error"
+  sarif:
+    description: Produce a local SARIF report for the audit without uploading it
+    default: "false"
+outputs:
+  sarif-file:
+    description: Absolute path of the optional SARIF report in runner temp
+    value: ${{ steps.validate.outputs.sarif-file }}
 runs:
   using: composite
   steps:
     - name: Verify AgentSync and inspect configuration
+      id: validate
       shell: bash
       env:
+        AS_OFFLINE: ${{ inputs.offline }}
+        AS_CHECKS: ${{ inputs.checks }}
+        AS_FAIL_ON: ${{ inputs.fail-on }}
+        AS_SARIF: ${{ inputs.sarif }}
         AS_AGENT: ${{ inputs.agent }}
         AS_PROJECT: ${{ inputs.path }}
         AS_VERSION: ${{ inputs.version }}
