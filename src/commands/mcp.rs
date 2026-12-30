@@ -2,8 +2,12 @@ use agentsync::mcp_registry::{self, RegistryConfig};
 use anyhow::Result;
 use clap::Subcommand;
 
+mod probe;
+
 #[derive(Debug, Subcommand)]
 pub enum McpCommand {
+    /// Check MCP initialization only. Review configured destinations and commands first.
+    Test(probe::Options),
     /// Search the official registry. Contacts only the registry, never listed servers.
     Search {
         /// Server name or substring (at least three characters).
@@ -21,12 +25,15 @@ pub enum McpCommand {
 }
 
 pub fn run_mcp(cmd: McpCommand) -> Result<()> {
-    let McpCommand::Search {
-        query,
-        pages,
-        propose,
-        json,
-    } = cmd;
+    let (query, pages, propose, json) = match cmd {
+        McpCommand::Test(options) => return probe::run(options),
+        McpCommand::Search {
+            query,
+            pages,
+            propose,
+            json,
+        } => (query, pages, propose, json),
+    };
     let config = RegistryConfig {
         network_enabled: true,
         ..Default::default()

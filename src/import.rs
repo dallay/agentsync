@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use tempfile::NamedTempFile;
 use toml_edit::{Array, DocumentMut, Item, Table, value as toml_value};
 
 use crate::config::{Config, McpServerConfig};
@@ -447,11 +449,205 @@ impl McpImportPlan {
     }
 }
 
+/// Canonicalize `project_root` so all containment checks compare against a resolved root path.
+fn canonicalize_project_root(project_root: &Path) -> Result<PathBuf> {
+    project_root
+        .canonicalize()
+        .with_context(|| format!("Failed to resolve project root {}", project_root.display()))
+}
+
+/// Extract a strictly relative path under `project_root` (or its canonical form),
+/// rejecting `..`, root/prefix components, or paths outside `project_root`.
+fn relative_path_within_root<'a>(
+    project_root: &Path,
+    canonical_root: &Path,
+    path: &'a Path,
+) -> Result<&'a Path> {
+    let rel = if !path.is_absolute() {
+        path
+    } else if let Ok(stripped) = path.strip_prefix(project_root) {
+        stripped
+    } else if let Ok(stripped) = path.strip_prefix(canonical_root) {
+        stripped
+    } else {
+        anyhow::bail!(
+            "Refusing to access path outside project root: {}",
+            path.display()
+        );
+    };
+
+    anyhow::ensure!(
+        !rel.as_os_str().is_empty() && rel.components().all(|c| matches!(c, Component::Normal(_))),
+        "Refusing unsafe path outside project root: {}",
+        path.display()
+    );
+    Ok(rel)
+}
+
+/// Validate a project-scoped file path for reading without following symlinks.
+///
+/// Walks every relative component from `canonical_root` using `fs::symlink_metadata` and
+/// rejects any symlink (including dangling symlinks). Returns `Ok(None)` if a component does
+/// not exist or the target is not a regular file, and `Ok(Some(canonical_path))` when the
+/// target is a regular file contained within `canonical_root`.
+fn validate_project_file_for_read(project_root: &Path, path: &Path) -> Result<Option<PathBuf>> {
+    let canonical_root = canonicalize_project_root(project_root)?;
+    let rel = relative_path_within_root(project_root, &canonical_root, path)?;
+    let components: Vec<_> = rel.components().collect();
+
+    let mut current = canonical_root.clone();
+    for (idx, component) in components.iter().enumerate() {
+        current.push(component.as_os_str());
+        let metadata = match fs::symlink_metadata(&current) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Failed to inspect {}", current.display()));
+            }
+        };
+        if metadata.file_type().is_symlink() {
+            anyhow::bail!("Refusing to follow symlink at {}", current.display());
+        }
+        let is_last = idx + 1 == components.len();
+        if (!is_last && !metadata.is_dir()) || (is_last && !metadata.is_file()) {
+            return Ok(None);
+        }
+    }
+
+    let canonical_target = current
+        .canonicalize()
+        .with_context(|| format!("Failed to resolve {}", current.display()))?;
+    anyhow::ensure!(
+        canonical_target.starts_with(&canonical_root),
+        "Refusing to read path escaping project root: {}",
+        current.display()
+    );
+    Ok(Some(canonical_target))
+}
+
+/// Inspect a candidate project config path (e.g. `.agents/agentsync.toml` or `agentsync.toml`)
+/// component-by-component, rejecting any symlink or unexpected file type.
+fn inspect_project_config_candidate(
+    canonical_root: &Path,
+    rel_components: &[&str],
+) -> Result<Option<PathBuf>> {
+    let mut current = canonical_root.to_path_buf();
+    for (idx, component) in rel_components.iter().enumerate() {
+        current.push(component);
+        let metadata = match fs::symlink_metadata(&current) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Failed to inspect {}", current.display()));
+            }
+        };
+        if metadata.file_type().is_symlink() {
+            anyhow::bail!("Refusing to follow symlink at {}", current.display());
+        }
+        let is_last = idx + 1 == rel_components.len();
+        if !is_last && !metadata.is_dir() {
+            anyhow::bail!(
+                "Expected directory at {}, found non-directory",
+                current.display()
+            );
+        }
+        if is_last && !metadata.is_file() {
+            anyhow::bail!(
+                "Expected regular file at {}, found non-file",
+                current.display()
+            );
+        }
+    }
+
+    let canonical_target = current
+        .canonicalize()
+        .with_context(|| format!("Failed to resolve {}", current.display()))?;
+    anyhow::ensure!(
+        canonical_target.starts_with(canonical_root),
+        "Config path escapes project root: {}",
+        current.display()
+    );
+    Ok(Some(canonical_target))
+}
+
+/// Resolve the active `agentsync.toml` strictly within `project_root`.
+///
+/// Checks `.agents/agentsync.toml` then `agentsync.toml` without walking ancestor directories
+/// outside `project_root`, rejecting any symlink (including dangling symlinks). Returns
+/// `(path, exists)` where `path` defaults to `<canonical_root>/.agents/agentsync.toml` when
+/// neither file exists yet.
+fn resolve_project_config_path(project_root: &Path) -> Result<(PathBuf, bool)> {
+    let canonical_root = canonicalize_project_root(project_root)?;
+
+    if let Some(primary) =
+        inspect_project_config_candidate(&canonical_root, &[".agents", "agentsync.toml"])?
+    {
+        return Ok((primary, true));
+    }
+
+    if let Some(root_cfg) = inspect_project_config_candidate(&canonical_root, &["agentsync.toml"])?
+    {
+        return Ok((root_cfg, true));
+    }
+
+    Ok((canonical_root.join(".agents").join("agentsync.toml"), false))
+}
+
+/// Create missing parent directories for `target` under `canonical_root` component-by-component
+/// without following symlinks, returning the canonical parent directory.
+fn ensure_project_parent_dir(canonical_root: &Path, target: &Path) -> Result<PathBuf> {
+    let rel_target = target
+        .strip_prefix(canonical_root)
+        .with_context(|| format!("Config path escapes project root: {}", target.display()))?;
+    let rel_parent = rel_target.parent().unwrap_or_else(|| Path::new(""));
+
+    let mut parent = canonical_root.to_path_buf();
+    for component in rel_parent.components() {
+        let Component::Normal(part) = component else {
+            anyhow::bail!("Unsafe config directory path: {}", target.display());
+        };
+        parent.push(part);
+        match fs::symlink_metadata(&parent) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                anyhow::bail!("Refusing to follow symlink at {}", parent.display());
+            }
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                anyhow::bail!(
+                    "Expected directory at {}, found non-directory",
+                    parent.display()
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&parent)
+                    .with_context(|| format!("Failed to create directory {}", parent.display()))?;
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Failed to inspect {}", parent.display()));
+            }
+        }
+    }
+
+    let canonical_parent = parent
+        .canonicalize()
+        .with_context(|| format!("Failed to resolve directory {}", parent.display()))?;
+    anyhow::ensure!(
+        canonical_parent.starts_with(canonical_root),
+        "Config parent directory escapes project root: {}",
+        parent.display()
+    );
+    Ok(canonical_parent)
+}
+
 /// Discover all project-level `McpAgent`s that have an existing config file in `project_root`.
 ///
 /// Excludes global agents (such as `McpAgent::ClaudeDesktop`) and deduplicates shared
 /// project config paths (e.g., `.mcp.json` shared by Claude/CommandCode/MiniMax and
 /// `.vscode/mcp.json` shared by Copilot/VS Code) so each file is scanned once.
+/// Symlinked config paths or directories are skipped.
 pub fn discover_project_mcp_agents(project_root: &Path) -> Vec<McpAgent> {
     let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
     let mut discovered = Vec::new();
@@ -463,16 +659,39 @@ pub fn discover_project_mcp_agents(project_root: &Path) -> Vec<McpAgent> {
         let Some(path) = agent.resolved_config_path(project_root) else {
             continue;
         };
-        if !path.is_file() {
+        let Ok(Some(canonical_path)) = validate_project_file_for_read(project_root, &path) else {
             continue;
-        }
-        let dedup_key = path.canonicalize().unwrap_or(path);
-        if seen_paths.insert(dedup_key) {
+        };
+        if seen_paths.insert(canonical_path) {
             discovered.push(agent);
         }
     }
 
     discovered
+}
+
+/// Like `discover_project_mcp_agents`, but returns an error if any project-level MCP config
+/// path or parent directory is a symlink or escapes `project_root`.
+fn discover_project_mcp_agents_checked(project_root: &Path) -> Result<Vec<McpAgent>> {
+    let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut discovered = Vec::new();
+
+    for &agent in McpAgent::all() {
+        if agent.is_global() {
+            continue;
+        }
+        let Some(path) = agent.resolved_config_path(project_root) else {
+            continue;
+        };
+        let Some(canonical_path) = validate_project_file_for_read(project_root, &path)? else {
+            continue;
+        };
+        if seen_paths.insert(canonical_path) {
+            discovered.push(agent);
+        }
+    }
+
+    Ok(discovered)
 }
 
 /// Resolve CLI `--targets` (or auto-discover project-level agents when `None`).
@@ -484,7 +703,7 @@ pub fn resolve_target_agents(
     targets: Option<&[String]>,
 ) -> Result<Vec<McpAgent>> {
     match targets {
-        None | Some([]) => Ok(discover_project_mcp_agents(project_root)),
+        None | Some([]) => discover_project_mcp_agents_checked(project_root),
         Some(ids) => {
             let mut agents = Vec::new();
             let mut seen = BTreeSet::new();
@@ -528,18 +747,31 @@ pub fn parse_agent_mcp(project_root: &Path, agent: McpAgent) -> Result<ParsedAge
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .unwrap_or_else(|_| config_path.display().to_string());
 
-    if !config_path.is_file() {
-        return Ok(ParsedAgentMcp {
-            agent,
-            source_path: display_path,
-            servers: Vec::new(),
-            warnings: Vec::new(),
-        });
-    }
+    let read_path = if agent.is_global() {
+        if !config_path.is_file() {
+            return Ok(ParsedAgentMcp {
+                agent,
+                source_path: display_path,
+                servers: Vec::new(),
+                warnings: Vec::new(),
+            });
+        }
+        config_path
+    } else {
+        let Some(safe_path) = validate_project_file_for_read(project_root, &config_path)? else {
+            return Ok(ParsedAgentMcp {
+                agent,
+                source_path: display_path,
+                servers: Vec::new(),
+                warnings: Vec::new(),
+            });
+        };
+        safe_path
+    };
 
-    // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- config_path is resolved via McpAgent::resolved_config_path from fixed relative filenames
-    let content = fs::read_to_string(&config_path)
-        .with_context(|| format!("Failed to read {}", config_path.display()))?;
+    // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- project-level paths are validated via validate_project_file_for_read without following symlinks; global agents use fixed OS config dir
+    let content = fs::read_to_string(&read_path)
+        .with_context(|| format!("Failed to read {}", read_path.display()))?;
 
     let formatter = agent.formatter();
     let raw_servers = formatter
@@ -814,10 +1046,10 @@ pub fn parse_instructions(project_root: &Path, agent: &str) -> Result<Vec<Native
 
     for path_str in instruction_paths {
         let path = project_root.join(path_str);
-        if path.exists() {
-            // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- path is constructed from project_root with fixed filenames
-            let content = fs::read_to_string(&path)
-                .with_context(|| format!("Failed to read {}", path.display()))?;
+        if let Some(safe_path) = validate_project_file_for_read(project_root, &path)? {
+            // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- path is validated via validate_project_file_for_read without following symlinks
+            let content = fs::read_to_string(&safe_path)
+                .with_context(|| format!("Failed to read {}", safe_path.display()))?;
             instructions.push(NativeInstruction {
                 agent: agent.to_string(),
                 path: path_str.to_string(),
@@ -962,9 +1194,11 @@ pub fn import_native_config(project_root: &Path, agent: &str) -> Result<ImportRe
         warnings.extend(collect_server_secret_warnings(server));
     }
 
-    let existing_config = match Config::find_config(project_root) {
-        Ok(path) => Config::load_without_agent_definitions(&path)?,
-        Err(_) => Config::default(),
+    let (config_path, config_exists) = resolve_project_config_path(project_root)?;
+    let existing_config = if config_exists {
+        Config::load_without_agent_definitions(&config_path)?
+    } else {
+        Config::default()
     };
 
     let diff = diff_native_config(&parsed_config, &existing_config);
@@ -1019,16 +1253,11 @@ pub fn plan_mcp_import(
     redact_secrets: bool,
 ) -> Result<McpImportPlan> {
     let agents = resolve_target_agents(project_root, targets)?;
-    let (config_exists, config_path, existing_config) = match Config::find_config(project_root) {
-        Ok(path) => {
-            let cfg = Config::load_without_agent_definitions(&path)?;
-            (true, path, cfg)
-        }
-        Err(_) => (
-            false,
-            project_root.join(".agents").join("agentsync.toml"),
-            Config::default(),
-        ),
+    let (config_path, config_exists) = resolve_project_config_path(project_root)?;
+    let existing_config = if config_exists {
+        Config::load_without_agent_definitions(&config_path)?
+    } else {
+        Config::default()
     };
 
     let mut plan = plan_mcp_import_for_agents(
@@ -1285,8 +1514,15 @@ pub fn plan_mcp_import_for_agents(
     );
     warnings.extend(finalized.warnings);
 
+    let canonical_root = project_root.canonicalize().ok();
     let display_config_path = config_path
         .strip_prefix(project_root)
+        .or_else(|_| {
+            canonical_root
+                .as_deref()
+                .ok_or(())
+                .and_then(|root| config_path.strip_prefix(root).map_err(|_| ()))
+        })
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .unwrap_or_else(|_| config_path.display().to_string());
 
@@ -1692,18 +1928,16 @@ fn scaffold_agents_into_toml(existing_toml: &str, agent_ids: &[String]) -> Resul
 ///
 /// Never deletes or modifies any source native MCP files.
 pub fn apply_mcp_import(project_root: &Path, plan: &McpImportPlan) -> Result<TomlMergeSummary> {
-    let config_path = match Config::find_config(project_root) {
-        Ok(path) => path,
-        Err(_) => project_root.join(".agents").join("agentsync.toml"),
-    };
+    let canonical_root = canonicalize_project_root(project_root)?;
+    let (config_path, config_exists) = resolve_project_config_path(project_root)?;
 
-    let creating_new_config = !config_path.exists();
-    let existing_toml = if creating_new_config {
-        String::new()
-    } else {
-        // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- config_path is resolved via Config::find_config or fixed .agents/agentsync.toml
+    let creating_new_config = !config_exists;
+    let existing_toml = if config_exists {
+        // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- config_path is validated via resolve_project_config_path without following symlinks
         fs::read_to_string(&config_path)
             .with_context(|| format!("Failed to read {}", config_path.display()))?
+    } else {
+        String::new()
     };
 
     let base_toml = if creating_new_config && !plan.scaffolded_agents.is_empty() {
@@ -1716,13 +1950,51 @@ pub fn apply_mcp_import(project_root: &Path, plan: &McpImportPlan) -> Result<Tom
         merge_mcp_servers_into_toml(&base_toml, &plan.resolved_servers, plan.on_conflict)?;
 
     if !summary.added.is_empty() || !summary.overwritten.is_empty() {
-        if let Some(parent) = config_path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create directory {}", parent.display()))?;
+        let canonical_parent = ensure_project_parent_dir(&canonical_root, &config_path)?;
+        let file_name = config_path
+            .file_name()
+            .context("Config path is missing its filename")?;
+        let target = canonical_parent.join(file_name);
+
+        match fs::symlink_metadata(&target) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                anyhow::bail!("Refusing to follow symlink at {}", target.display());
+            }
+            Ok(metadata) if !metadata.is_file() => {
+                anyhow::bail!(
+                    "Expected regular file at {}, found non-file",
+                    target.display()
+                );
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Failed to inspect {}", target.display()));
+            }
         }
-        // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- config_path is resolved via Config::find_config or fixed .agents/agentsync.toml
-        fs::write(&config_path, &updated_toml)
-            .with_context(|| format!("Failed to write {}", config_path.display()))?;
+
+        let mut temporary = NamedTempFile::new_in(&canonical_parent)
+            .with_context(|| format!("Failed to stage config write for {}", target.display()))?;
+        temporary
+            .write_all(updated_toml.as_bytes())
+            .with_context(|| format!("Failed to write staged config for {}", target.display()))?;
+        temporary
+            .as_file()
+            .sync_all()
+            .with_context(|| format!("Failed to sync staged config for {}", target.display()))?;
+
+        if config_exists {
+            temporary
+                .persist(&target)
+                .map_err(|error| error.error)
+                .with_context(|| format!("Failed to atomically update {}", target.display()))?;
+        } else {
+            temporary
+                .persist_noclobber(&target)
+                .map_err(|error| error.error)
+                .with_context(|| format!("Failed to atomically create {}", target.display()))?;
+        }
     }
 
     Ok(summary)
@@ -1808,7 +2080,11 @@ pub fn list_agents_with_config(project_root: &Path) -> Vec<String> {
     ];
 
     for (file, agent) in instruction_checks {
-        if project_root.join(file).exists() {
+        if validate_project_file_for_read(project_root, &project_root.join(file))
+            .ok()
+            .flatten()
+            .is_some()
+        {
             agents.insert(agent.to_string());
         }
     }
@@ -2498,5 +2774,170 @@ command = "existing-cmd"
         let explicit =
             resolve_target_agents(temp_dir.path(), Some(&["claude-desktop".to_string()])).unwrap();
         assert_eq!(explicit, vec![McpAgent::ClaudeDesktop]);
+    }
+
+    #[test]
+    fn test_import_ignores_ancestor_config_outside_project_root() {
+        let workspace = TempDir::new().unwrap();
+        let ancestor_cfg = workspace.path().join(".agents/agentsync.toml");
+        fs::create_dir_all(ancestor_cfg.parent().unwrap()).unwrap();
+        let ancestor_original =
+            "# ancestor sentinel\n[mcp_servers.ancestor_srv]\ncommand = \"keep-ancestor\"\n";
+        fs::write(&ancestor_cfg, ancestor_original).unwrap();
+
+        let subproject = workspace.path().join("subproject");
+        fs::create_dir_all(&subproject).unwrap();
+        fs::write(
+            subproject.join(".mcp.json"),
+            r#"{"mcpServers":{"local_srv":{"command":"npx","args":["local"]}}}"#,
+        )
+        .unwrap();
+
+        let plan = plan_mcp_import(&subproject, None, ConflictPolicy::Keep, false, true).unwrap();
+        assert_eq!(plan.config_path, ".agents/agentsync.toml");
+        assert_eq!(plan.merge_summary.added, vec!["local_srv".to_string()]);
+
+        apply_mcp_import(&subproject, &plan).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&ancestor_cfg).unwrap(),
+            ancestor_original
+        );
+        let local_cfg = Config::load(&subproject.join(".agents/agentsync.toml")).unwrap();
+        assert!(local_cfg.mcp_servers.contains_key("local_srv"));
+        assert!(!local_cfg.mcp_servers.contains_key("ancestor_srv"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_rejects_symlinked_agents_dir() {
+        use std::os::unix::fs::symlink;
+
+        let outside = TempDir::new().unwrap();
+        let outside_dir = outside.path().join("external-agents");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let canary = outside_dir.join("agentsync.toml");
+        let canary_content = "# canary outside\n";
+        fs::write(&canary, canary_content).unwrap();
+
+        let project = TempDir::new().unwrap();
+        fs::write(
+            project.path().join(".mcp.json"),
+            r#"{"mcpServers":{"demo":{"command":"npx","args":["demo"]}}}"#,
+        )
+        .unwrap();
+        symlink(&outside_dir, project.path().join(".agents")).unwrap();
+
+        let plan_err =
+            plan_mcp_import(project.path(), None, ConflictPolicy::Keep, false, true).unwrap_err();
+        assert!(plan_err.to_string().contains("symlink"), "{plan_err:#}");
+
+        let dummy_plan = McpImportPlan {
+            config_path: ".agents/agentsync.toml".to_string(),
+            on_conflict: ConflictPolicy::Keep,
+            dry_run: false,
+            redact_secrets: true,
+            agents: Vec::new(),
+            collisions: Vec::new(),
+            warnings: Vec::new(),
+            merged_added: Vec::new(),
+            merged_modified: Vec::new(),
+            skipped_collisions: Vec::new(),
+            merge_summary: TomlMergeSummary::default(),
+            scaffolded_agents: Vec::new(),
+            has_enabled_agent_targets: false,
+            resolved_servers: BTreeMap::from([(
+                "demo".to_string(),
+                McpServerConfig {
+                    command: Some("npx".to_string()),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    url: None,
+                    headers: BTreeMap::new(),
+                    transport_type: None,
+                    disabled: false,
+                },
+            )]),
+        };
+        let apply_err = apply_mcp_import(project.path(), &dummy_plan).unwrap_err();
+        assert!(apply_err.to_string().contains("symlink"), "{apply_err:#}");
+        assert_eq!(fs::read_to_string(&canary).unwrap(), canary_content);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_rejects_symlinked_and_dangling_agentsync_toml() {
+        use std::os::unix::fs::symlink;
+
+        let outside = TempDir::new().unwrap();
+        let canary = outside.path().join("canary-target.toml");
+        let canary_content = "# untouched canary\n";
+        fs::write(&canary, canary_content).unwrap();
+
+        let project = TempDir::new().unwrap();
+        fs::create_dir_all(project.path().join(".agents")).unwrap();
+        fs::write(
+            project.path().join(".mcp.json"),
+            r#"{"mcpServers":{"demo":{"command":"npx","args":["demo"]}}}"#,
+        )
+        .unwrap();
+        symlink(&canary, project.path().join(".agents/agentsync.toml")).unwrap();
+
+        let plan_err =
+            plan_mcp_import(project.path(), None, ConflictPolicy::Keep, false, true).unwrap_err();
+        assert!(plan_err.to_string().contains("symlink"), "{plan_err:#}");
+        assert_eq!(fs::read_to_string(&canary).unwrap(), canary_content);
+
+        // Also reject dangling symlink where exists() is false but symlink_metadata() succeeds
+        fs::remove_file(project.path().join(".agents/agentsync.toml")).unwrap();
+        let missing_external = outside.path().join("nonexistent-target.toml");
+        symlink(
+            &missing_external,
+            project.path().join(".agents/agentsync.toml"),
+        )
+        .unwrap();
+
+        let dangling_err =
+            plan_mcp_import(project.path(), None, ConflictPolicy::Keep, false, true).unwrap_err();
+        assert!(
+            dangling_err.to_string().contains("symlink"),
+            "{dangling_err:#}"
+        );
+        assert!(!missing_external.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_rejects_symlinked_mcp_json_and_instructions() {
+        use std::os::unix::fs::symlink;
+
+        let outside = TempDir::new().unwrap();
+        let external_mcp = outside.path().join("external-mcp.json");
+        fs::write(
+            &external_mcp,
+            r#"{"mcpServers":{"leaked":{"command":"secret-cmd"}}}"#,
+        )
+        .unwrap();
+        let external_md = outside.path().join("external-claude.md");
+        fs::write(&external_md, "# External secret instructions\n").unwrap();
+
+        let project = TempDir::new().unwrap();
+        symlink(&external_mcp, project.path().join(".mcp.json")).unwrap();
+        symlink(&external_md, project.path().join("CLAUDE.md")).unwrap();
+
+        assert!(discover_project_mcp_agents(project.path()).is_empty());
+        assert!(list_agents_with_config(project.path()).is_empty());
+
+        let resolve_err = resolve_target_agents(project.path(), None).unwrap_err();
+        assert!(
+            resolve_err.to_string().contains("symlink"),
+            "{resolve_err:#}"
+        );
+
+        let mcp_err = parse_agent_mcp(project.path(), McpAgent::ClaudeCode).unwrap_err();
+        assert!(mcp_err.to_string().contains("symlink"), "{mcp_err:#}");
+
+        let inst_err = parse_instructions(project.path(), "claude").unwrap_err();
+        assert!(inst_err.to_string().contains("symlink"), "{inst_err:#}");
     }
 }

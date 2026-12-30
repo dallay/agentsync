@@ -391,7 +391,7 @@ impl Linker {
                 record.backup_identity = Some(backup_identity);
             }
         }
-        self.update_locked_managed_symlink_snapshot()?;
+        self.upsert_locked_managed_symlink_target(&destination)?;
         Ok(())
     }
 
@@ -538,7 +538,7 @@ impl Linker {
             .context("pending managed symlink disappeared during reconciliation")?;
         record.pending_target = None;
         drop(records);
-        self.update_locked_managed_symlink_snapshot()
+        self.upsert_locked_managed_symlink_target(&destination)
     }
 
     fn selected_shared_symlink_projection_matches(
@@ -638,7 +638,7 @@ impl Linker {
             record.backup_identity = Some(backup_identity.to_string());
             record.pending_backup_identity = None;
         }
-        self.update_locked_managed_symlink_snapshot()
+        self.upsert_locked_managed_symlink_target(&destination)
     }
 
     pub(super) fn project_entry_identity(&self, path: &Path) -> Result<String> {
@@ -690,13 +690,21 @@ impl Linker {
         )
     }
 
-    fn update_locked_managed_symlink_snapshot(&self) -> Result<()> {
-        let records = self.managed_symlink_records.borrow().clone();
+    fn upsert_locked_managed_symlink_target(&self, destination: &str) -> Result<()> {
         let mut ownership = self.managed_symlink_ownership.borrow_mut();
         let Some(ownership) = ownership.as_mut() else {
             return Ok(());
         };
-        ownership.set_managed_symlink_targets(&self.project_root, &self.config_path, &records);
+        let records = self.managed_symlink_records.borrow();
+        let record = records
+            .get(destination)
+            .context("managed symlink record disappeared before updating ownership snapshot")?;
+        ownership.upsert_managed_symlink_target(
+            &self.project_root,
+            &self.config_path,
+            destination,
+            record,
+        );
         Ok(())
     }
 

@@ -232,3 +232,16 @@ enabled = true
     - Ensure parent directories exist before writing.
 
 > **Best Practice:** Use the `merge` strategy for the least surprise—existing server entries not present in your TOML will be preserved.
+
+## Active diagnostics
+
+Review the project and its profiles before granting permission. Start with one server.
+`agentsync mcp test demo --allow-http` permits direct connections including private networks
+and localhost. Review the URL path too. The client disables redirects, proxies and retries.
+It sends `initialize`, then sends `notifications/initialized` to the same endpoint with the
+returned session after validation. SSE is unsupported. A 401 or 403 means the anonymous probe was denied.
+
+`agentsync mcp test local --allow-spawn` runs the configured program as you with its arguments,
+`PATH` and configured environment. It can change files, use the network or download packages.
+The process group is killed on completion. Detached processes can survive. Only run trusted
+programs. A successful check neither calls MCP tools nor certifies the server.

@@ -385,6 +385,15 @@ Resuelve la referencia configurada del marketplace, valida el plugin seleccionad
 agentsync plugin add <MARKETPLACE/PLUGIN> [--json]
 ```
 
+Para instalar solo algunas skills, añade esta tabla a la configuración del plugin antes de ejecutar `plugin add internal/engineering`.
+
+```toml
+[plugins.skill_subsets]
+"internal/engineering" = ["review"]
+```
+
+Mantén la entrada correspondiente de `[[plugins.selections]]`. Usa listas no vacías de identificadores exactos sin duplicados. La operación falla si falta una skill, hay archivos ajenos en el destino o existen permisos MCP para ese plugin. Los hooks y comandos siguen sin admitirse. El bloqueo del plugin fija la fuente completa y el del entorno cubre la selección y los archivos instalados. Antes de reducir una selección, ejecuta `plugin remove`, configura la nueva selección, añade el plugin y regenera el bloqueo del entorno. Los archivos compartidos se conservan hasta eliminar su último propietario. Omite la tabla para usar el plugin completo.
+
 **Opciones**:
 
 - `--json`: genera JSON legible por máquinas.
@@ -587,6 +596,67 @@ agentsync audit --skill my-skill --fail-on warning
 agentsync audit --plugin internal/example --format json
 ```
 
+### `package inspect`
+
+```bash
+agentsync package inspect --json
+agentsync package inspect --apm --project-root ./demo
+```
+
+Lee los plugins seleccionados en `.agents/agentsync.lock.json` (v2) y comprueba
+sus huellas contra `.agents/plugins.lock.toml` (v1). Solo admite las rutas
+predeterminadas. Con `--apm` usa el manifiesto y el archivo de bloqueo de APM.
+Resuelve primero los hallazgos de `apm inspect --lock`. Para cada dependencia
+transitiva solo se conoce el padre registrado en APM.
+
+El esquema JSON 1 muestra identificadores opacos, tipo de origen, dependencia
+directa, presencia de referencia solicitada y revisión fijada, y número de
+skills seleccionadas. Las aristas van del padre a su dependencia. En APM,
+cero nombres puede significar todas las skills. Se omiten rutas, configuración
+ejecutable y referencias originales. El grafo se calcula en memoria, sin crear
+otro archivo de bloqueo, transferir propiedad ni aprobar servidores MCP.
+Tras actualizar, vuelve a calcularlo desde los originales. Las versiones
+incompatibles se migran con la herramienta de origen. El código 0 indica éxito
+y 1 entradas ausentes, incoherentes o incompatibles. El límite es de 256 KiB por
+archivo. No se descarga ni verifica el contenido instalado.
+
+### `package plan`
+
+```bash
+agentsync package plan --json
+agentsync package plan --apm --project-root ./demo
+```
+
+Ordena paquetes ya fijados y sitúa cada dependencia antes que sus padres.
+Usa las mismas entradas e identificadores opacos que `package inspect`. El
+esquema JSON 1 devuelve `order`. El identificador desempata entre paquetes
+independientes. Las entradas compartidas deben coincidir en origen, revisión,
+versión, hash del contenido y skills seleccionadas.
+
+El planificador compara las restricciones Git registradas con la versión
+fijada. Admite versiones completas exactas y requisitos con circunflejo,
+virgulilla o comparadores de Cargo. No infiere relaciones ausentes de APM,
+elige versiones nuevas ni verifica la caché. No accede a la red ni instala
+paquetes. El código 0 devuelve el orden completo. Las entradas ausentes,
+conflictos, ciclos, restricciones incompatibles o más de 2048 filas u 8192
+aristas producen el código 1 sin emitir un plan parcial.
+
+### `package install --frozen`
+
+```bash
+agentsync package install --frozen --project-root ./demo
+```
+
+En Linux y macOS, restaura `.agents/skills` si falta, usando los plugins nativos
+de confianza seleccionados en `.agents/agentsync.toml`, disponibles en local o
+en caché. Se requieren `agentsync.lock.json` v2 y `plugins.lock.toml` v1 en
+`.agents/`. Los plugins deben reproducir todo el inventario de skills registrado.
+
+Usa un directorio temporal en el mismo sistema de archivos que el proyecto.
+AgentSync comprueba el inventario antes de publicar el directorio de forma
+atómica. Si detecta diferencias o el destino ya existe, termina con código 1.
+Conserva ambos archivos de bloqueo, no activa agentes y no instala paquetes APM.
+
 ### `apm inspect`
 
 ```bash
@@ -596,7 +666,7 @@ agentsync apm inspect --project-root ./demo --json
 
 Inspecciona el archivo `apm.yml` del proyecto sin conexión. Lee un subconjunto del
 formato de Microsoft APM 1.0.2. No instala dependencias, ejecuta scripts, contacta
-con servidores MCP ni lee archivos de bloqueo. Funciona sin configurar AgentSync.
+con servidores MCP ni lee archivos de bloqueo por defecto. Funciona sin configurar AgentSync.
 
 El esquema JSON 1 devuelve `mappings` con la posición del campo, el estado y, si
 se reconoce, el identificador canónico. `equivalent` se refiere solo al
@@ -610,6 +680,58 @@ El código 1 indica que no se pudo leer o aceptar el manifiesto. Usa un document
 UTF-8 de hasta 256 KiB con nombre y versión de tipo texto. Se rechazan claves
 duplicadas, anclas, alias, manifiestos enlazados y rutas relativas inseguras.
 El informe no valida el esquema completo ni verifica la integridad del paquete.
+
+#### Comparar el archivo de bloqueo de APM
+
+```bash
+agentsync apm inspect --lock --json
+agentsync apm inspect --lock --lock-sha256 "$EXPECTED_SHA256"
+```
+
+Con `--lock` también se lee `apm.lock.yaml` junto al manifiesto. El límite es
+de 256 KiB por archivo. Se admiten las versiones de tipo texto `"1"`, `"2"` y
+`"4"`. Sin esta opción se ignora el archivo de bloqueo aunque esté dañado.
+
+El informe JSON de versión 1 incluye el informe original en `manifest`. Cada
+entrada de `dependencies` indica origen y profundidad. Cuando hay información
+suficiente, incluye el commit Git, la posición de la declaración y el índice
+del padre, que empieza en cero. La profundidad 0 corresponde al proyecto, 1 a
+una dependencia directa y los valores mayores a dependencias transitivas.
+Se omiten las URL y credenciales MCP. Para Git se comparan el `default_host`
+del manifiesto o github.com, las subrutas, el ámbito de desarrollo, las
+referencias y las skills seleccionadas. Para MCP solo se comparan nombres.
+Las rutas locales se comparan como texto, sin abrirlas. Se avisa si falta el
+hash del contenido local. Los orígenes de registro figuran como incompatibles. No se
+resuelven paquetes ni se leen sus archivos o rutas de despliegue.
+
+El código 0 indica que se generó el informe. Consulta `findings` para detectar
+revisiones ausentes, declaraciones sin correspondencia, referencias distintas
+o información incompleta. El código 1 indica errores de lectura, versión,
+formato de revisiones o hashes, o diferencias con el SHA-256 esperado.
+Para detectar cambios que mantienen el formato, aporta 64 dígitos hexadecimales
+en minúsculas desde una fuente de confianza independiente. `digest_checked`
+solo indica la comparación de los bytes del archivo, incluidos los saltos de
+línea. No verifica el contenido ni la propiedad de los paquetes.
+
+### `mcp test`
+
+```bash
+agentsync mcp test demo --allow-http
+agentsync mcp test local --allow-spawn --timeout 3
+agentsync mcp test --all --allow-http --allow-spawn --json
+```
+
+Ejecuta desde la raíz del proyecto. Selecciona un nombre exacto o hasta 16 servidores
+activos con `--all`. Usa la configuración del proyecto con sus perfiles, sin ajustes por agente.
+Comprueba solo la inicialización de MCP 2025-11-25. Admite Streamable HTTP con respuestas JSON
+y, en Linux y macOS, stdio. El límite por servidor es de 1 a 15 segundos (5 por defecto)
+y 64 KiB de respuesta. Las pruebas son secuenciales.
+
+La salida JSON v1 incluye `protocol_version`, `error` y `servers`. Cada fila identifica el servidor
+por `index` desde 1 en orden de nombre, con `transport`, `state` y `elapsed_ms`.
+El código 0 indica que todos respondieron con `healthy`. El 1 indica un fallo de configuración,
+permiso o inicialización, por ejemplo `auth_denied`, `timeout`, `protocol_mismatch`,
+`handshake_failed`, `executable_not_found` o `unreachable`. El 2 indica argumentos inválidos.
 
 ### `mcp search`
 

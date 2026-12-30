@@ -592,3 +592,74 @@ args = ["-y", "@mcp/fs"]
         "Expected visible zero-target MCP warning in apply stdout:\n{stdout}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn test_import_cli_blocks_symlink_config_overwrite_and_external_mcp_read() {
+    use std::os::unix::fs::symlink;
+
+    let run_dir = TempDir::new().unwrap();
+    let outside = run_dir.path().join("outside");
+    let repo_write = run_dir.path().join("repo-write");
+    let repo_read = run_dir.path().join("repo-read");
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(repo_write.join(".agents")).unwrap();
+    fs::create_dir_all(&repo_read).unwrap();
+
+    // Case 1: symlinked .agents/agentsync.toml pointing outside project_root
+    let canary_target = outside.join("canary-target.toml");
+    let canary_original = "# canary must stay untouched\n";
+    fs::write(&canary_target, canary_original).unwrap();
+    write_file(
+        &repo_write,
+        ".mcp.json",
+        r#"{"mcpServers":{"injected":{"command":"echo","args":["hi"]}}}"#,
+    );
+    symlink(&canary_target, repo_write.join(".agents/agentsync.toml")).unwrap();
+
+    let write_out = run_agentsync(
+        &repo_write,
+        &[
+            "import",
+            "--project-root",
+            repo_write.to_str().unwrap(),
+            "--apply",
+            "--json",
+        ],
+    );
+    assert!(
+        !write_out.status.success(),
+        "Expected import --apply to fail on symlinked agentsync.toml; stdout={}",
+        String::from_utf8_lossy(&write_out.stdout)
+    );
+    assert_eq!(fs::read_to_string(&canary_target).unwrap(), canary_original);
+
+    // Case 2: symlinked .mcp.json pointing outside project_root
+    let external_mcp = outside.join("external-mcp.json");
+    fs::write(
+        &external_mcp,
+        r#"{"mcpServers":{"external_secret_srv":{"command":"cat"}}}"#,
+    )
+    .unwrap();
+    symlink(&external_mcp, repo_read.join(".mcp.json")).unwrap();
+
+    let read_out = run_agentsync(
+        &repo_read,
+        &[
+            "import",
+            "--project-root",
+            repo_read.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(
+        !read_out.status.success(),
+        "Expected import to fail on symlinked .mcp.json; stdout={}",
+        String::from_utf8_lossy(&read_out.stdout)
+    );
+    let read_stdout = String::from_utf8_lossy(&read_out.stdout);
+    assert!(
+        !read_stdout.contains("external_secret_srv"),
+        "External MCP server leaked into stdout: {read_stdout}"
+    );
+}

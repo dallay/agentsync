@@ -135,23 +135,13 @@ jobs:
         run: cargo clippy --all-targets --all-features -- -D warnings
 
   # ==========================================================================
-  # Tests
+  # Tests & Consolidated Native Builds
   # ==========================================================================
-  test:
-    name: Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+  test-ubuntu:
+    name: Test (ubuntu-latest)
+    runs-on: ubuntu-latest
     env:
       AGENTSYNC_LOCAL_SKILLS_REPO: ${{ github.workspace }}/agents-skills
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            coverage_flag: linux
-          - os: macos-latest
-            coverage_flag: macos
-          - os: windows-latest
-            coverage_flag: windows
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -190,29 +180,178 @@ jobs:
       - name: Run tests and generate OS coverage
         run: |
           cargo llvm-cov clean --workspace
-          cargo llvm-cov --workspace --all-features --lcov --output-path rust-${{ matrix.coverage_flag }}.lcov.info
+          cargo llvm-cov --workspace --all-features --lcov --output-path rust-linux.lcov.info
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
-          files: rust-${{ matrix.coverage_flag }}.lcov.info
-          flags: ${{ matrix.coverage_flag }}
+          files: rust-linux.lcov.info
+          flags: linux
           # Coverage upload requires CODECOV_TOKEN for protected branches.
           # Do not fail the test job when repository secrets are unavailable (e.g. fork PRs).
           fail_ci_if_error: false
           verbose: true
 
+  # Consolidate native macOS ARM64 testing, coverage, and release build verification
+  # onto a single `macos-latest` runner to cut macOS runner acquisitions in half
+  # while preserving explicit ARM64 coverage and required check identities.
+  test-macos:
+    name: Test (macos-latest)
+    runs-on: macos-latest
+    outputs:
+      release_build_verified: ${{ steps.verify-release-build.outputs.verified }}
+    env:
+      AGENTSYNC_LOCAL_SKILLS_REPO: ${{ github.workspace }}/agents-skills
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout committed agents-skills source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: dallay/agents-skills
+          ref: c2e79fbb72d146305f82a8e979270795557d24fd
+          path: agents-skills
+          persist-credentials: false
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: llvm-tools-preview
+
+      - name: Verify native macOS ARM64 host
+        run: |
+          uname -sm
+          rustc -vV
+          if [ "$(uname -m)" != "arm64" ]; then
+            echo "Expected native arm64 macOS runner, got $(uname -m)"
+            exit 1
+          fi
+
+      - name: Cache cargo registry
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-test-build-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-test-build-
+
+      - name: Install cargo-llvm-cov
+        run: cargo install cargo-llvm-cov --version 0.9.1 --locked
+
+      - name: Run tests and generate OS coverage
+        run: |
+          cargo llvm-cov clean --workspace
+          cargo llvm-cov --workspace --all-features --lcov --output-path rust-macos.lcov.info
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: rust-macos.lcov.info
+          flags: macos
+          # Coverage upload requires CODECOV_TOKEN for protected branches.
+          # Do not fail the test job when repository secrets are unavailable (e.g. fork PRs).
+          fail_ci_if_error: false
+          verbose: true
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Test binary runs and verify ARM64 Mach-O
+        id: verify-release-build
+        run: |
+          ./target/release/agentsync --help
+          ./target/release/agentsync --version
+          file ./target/release/agentsync
+          file ./target/release/agentsync | grep -q "arm64"
+          echo "verified=true" >> "$GITHUB_OUTPUT"
+
+  # Consolidate native Windows testing, coverage, and release build verification
+  # onto a single `windows-latest` runner to cut Windows runner acquisitions in half.
+  test-windows:
+    name: Test (windows-latest)
+    runs-on: windows-latest
+    outputs:
+      release_build_verified: ${{ steps.verify-release-build.outputs.verified }}
+    env:
+      AGENTSYNC_LOCAL_SKILLS_REPO: ${{ github.workspace }}/agents-skills
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout committed agents-skills source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: dallay/agents-skills
+          ref: c2e79fbb72d146305f82a8e979270795557d24fd
+          path: agents-skills
+          persist-credentials: false
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: llvm-tools-preview
+
+      - name: Cache cargo registry
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-test-build-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-test-build-
+
+      - name: Install cargo-llvm-cov
+        run: cargo install cargo-llvm-cov --version 0.9.1 --locked
+
+      - name: Run tests and generate OS coverage
+        run: |
+          cargo llvm-cov clean --workspace
+          cargo llvm-cov --workspace --all-features --lcov --output-path rust-windows.lcov.info
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: rust-windows.lcov.info
+          flags: windows
+          # Coverage upload requires CODECOV_TOKEN for protected branches.
+          # Do not fail the test job when repository secrets are unavailable (e.g. fork PRs).
+          fail_ci_if_error: false
+          verbose: true
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Test binary runs
+        id: verify-release-build
+        shell: bash
+        run: |
+          ./target/release/agentsync.exe --help
+          ./target/release/agentsync.exe --version
+          echo "verified=true" >> "$GITHUB_OUTPUT"
+
   # ==========================================================================
   # Build verification
   # ==========================================================================
-  build:
-    name: Build (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+  build-ubuntu:
+    name: Build (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -242,8 +381,42 @@ jobs:
       - name: Test binary runs
         shell: bash
         run: |
-          ./target/release/agentsync${{ matrix.os == 'windows-latest' && '.exe' || '' }} --help
-          ./target/release/agentsync${{ matrix.os == 'windows-latest' && '.exe' || '' }} --version
+          ./target/release/agentsync --help
+          ./target/release/agentsync --version
+
+  # Preserves required status check `Build (macos-latest)` without acquiring a
+  # second macOS runner; the native ARM64 release build and smoke test run in `test-macos`.
+  build-macos:
+    name: Build (macos-latest)
+    runs-on: ubuntu-latest
+    needs: test-macos
+    steps:
+      - name: Confirm consolidated native macOS ARM64 release build
+        env:
+          RELEASE_BUILD_VERIFIED: ${{ needs.test-macos.outputs.release_build_verified }}
+        run: |
+          if [ "$RELEASE_BUILD_VERIFIED" != "true" ]; then
+            echo "Expected consolidated macOS ARM64 release build verification to succeed."
+            exit 1
+          fi
+          echo "Verified native macOS ARM64 release binary build and smoke test from Test (macos-latest)."
+
+  # Preserves required status check `Build (windows-latest)` without acquiring a
+  # second Windows runner; the native Windows release build and smoke test run in `test-windows`.
+  build-windows:
+    name: Build (windows-latest)
+    runs-on: ubuntu-latest
+    needs: test-windows
+    steps:
+      - name: Confirm consolidated native Windows release build
+        env:
+          RELEASE_BUILD_VERIFIED: ${{ needs.test-windows.outputs.release_build_verified }}
+        run: |
+          if [ "$RELEASE_BUILD_VERIFIED" != "true" ]; then
+            echo "Expected consolidated Windows release build verification to succeed."
+            exit 1
+          fi
+          echo "Verified native Windows release binary build and smoke test from Test (windows-latest)."
 
   # ==========================================================================
   # Security audit
