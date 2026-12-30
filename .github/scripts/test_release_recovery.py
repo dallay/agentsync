@@ -502,6 +502,29 @@ class TestReleaseWorkflowInvariants(unittest.TestCase):
         # Separate immutable macOS artifacts preserved
         self.assertIn("name: agentsync-aarch64-apple-darwin", text)
         self.assertIn("name: agentsync-x86_64-apple-darwin", text)
+        # All actions/checkout steps must pin trusted github.workflow_sha (no untrusted dynamic ref)
+        for job_name, job in jobs.items():
+            for step in job.get("steps", []):
+                uses = step.get("uses", "")
+                if uses.startswith("actions/checkout@"):
+                    self.assertEqual(
+                        step.get("with", {}).get("ref"),
+                        "${{ github.workflow_sha }}",
+                        f"job {job_name} checkout must pin github.workflow_sha",
+                    )
+        # Build and publish jobs must verify origin/main ancestry before detaching to release_sha
+        for job_name in (
+            "build-binaries",
+            "publish-npm-binaries",
+            "publish-npm-base",
+            "publish-crates",
+            "publish-docker",
+        ):
+            step_by_name = {step.get("name"): step for step in jobs[job_name].get("steps", [])}
+            self.assertIn("Checkout verified release commit", step_by_name)
+            run_script = step_by_name["Checkout verified release commit"].get("run", "")
+            self.assertIn("git merge-base --is-ancestor", run_script)
+            self.assertIn('git checkout --detach "$RELEASE_SHA"', run_script)
         # No softprops/action-gh-release overwriting assets
         self.assertNotIn("softprops/action-gh-release", text)
         self.assertNotIn("--clobber", text)

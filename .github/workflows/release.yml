@@ -204,8 +204,30 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 0
           persist-credentials: false
-          ref: ${{ needs.release-please.outputs.release_sha }}
+
+      - name: Checkout verified release commit
+        shell: bash
+        env:
+          RELEASE_SHA: ${{ needs.release-please.outputs.release_sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid release_sha: $RELEASE_SHA" >&2
+            exit 1
+          fi
+          if [ "$RELEASE_SHA" = "$WORKFLOW_SHA" ]; then
+            echo "Already on verified commit $RELEASE_SHA"
+            exit 0
+          fi
+          if ! git merge-base --is-ancestor "$RELEASE_SHA" refs/remotes/origin/main; then
+            echo "Refusing to check out $RELEASE_SHA: not an ancestor of origin/main" >&2
+            exit 1
+          fi
+          git checkout --detach "$RELEASE_SHA"
 
       - name: Verify native macOS ARM64 host
         if: runner.os == 'macOS'
@@ -480,8 +502,30 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 0
           persist-credentials: false
-          ref: ${{ needs.release-please.outputs.release_sha }}
+
+      - name: Checkout verified release commit
+        shell: bash
+        env:
+          RELEASE_SHA: ${{ needs.release-please.outputs.release_sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid release_sha: $RELEASE_SHA" >&2
+            exit 1
+          fi
+          if [ "$RELEASE_SHA" = "$WORKFLOW_SHA" ]; then
+            echo "Already on verified commit $RELEASE_SHA"
+            exit 0
+          fi
+          if ! git merge-base --is-ancestor "$RELEASE_SHA" refs/remotes/origin/main; then
+            echo "Refusing to check out $RELEASE_SHA: not an ancestor of origin/main" >&2
+            exit 1
+          fi
+          git checkout --detach "$RELEASE_SHA"
 
       - name: Install and configure gcc-12 (Linux)
         if: runner.os == 'Linux'
@@ -665,8 +709,30 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 0
           persist-credentials: false
-          ref: ${{ needs.release-please.outputs.release_sha }}
+
+      - name: Checkout verified release commit
+        shell: bash
+        env:
+          RELEASE_SHA: ${{ needs.release-please.outputs.release_sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid release_sha: $RELEASE_SHA" >&2
+            exit 1
+          fi
+          if [ "$RELEASE_SHA" = "$WORKFLOW_SHA" ]; then
+            echo "Already on verified commit $RELEASE_SHA"
+            exit 0
+          fi
+          if ! git merge-base --is-ancestor "$RELEASE_SHA" refs/remotes/origin/main; then
+            echo "Refusing to check out $RELEASE_SHA: not an ancestor of origin/main" >&2
+            exit 1
+          fi
+          git checkout --detach "$RELEASE_SHA"
 
       - name: Install and configure gcc-12 (Linux)
         if: runner.os == 'Linux'
@@ -758,8 +824,30 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 0
           persist-credentials: false
-          ref: ${{ needs.release-please.outputs.release_sha }}
+
+      - name: Checkout verified release commit
+        shell: bash
+        env:
+          RELEASE_SHA: ${{ needs.release-please.outputs.release_sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid release_sha: $RELEASE_SHA" >&2
+            exit 1
+          fi
+          if [ "$RELEASE_SHA" = "$WORKFLOW_SHA" ]; then
+            echo "Already on verified commit $RELEASE_SHA"
+            exit 0
+          fi
+          if ! git merge-base --is-ancestor "$RELEASE_SHA" refs/remotes/origin/main; then
+            echo "Refusing to check out $RELEASE_SHA: not an ancestor of origin/main" >&2
+            exit 1
+          fi
+          git checkout --detach "$RELEASE_SHA"
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
@@ -820,8 +908,30 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 0
           persist-credentials: false
-          ref: ${{ needs.release-please.outputs.release_sha }}
+
+      - name: Checkout verified release commit
+        shell: bash
+        env:
+          RELEASE_SHA: ${{ needs.release-please.outputs.release_sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid release_sha: $RELEASE_SHA" >&2
+            exit 1
+          fi
+          if [ "$RELEASE_SHA" = "$WORKFLOW_SHA" ]; then
+            echo "Already on verified commit $RELEASE_SHA"
+            exit 0
+          fi
+          if ! git merge-base --is-ancestor "$RELEASE_SHA" refs/remotes/origin/main; then
+            echo "Refusing to check out $RELEASE_SHA: not an ancestor of origin/main" >&2
+            exit 1
+          fi
+          git checkout --detach "$RELEASE_SHA"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
