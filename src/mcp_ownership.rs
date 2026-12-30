@@ -362,13 +362,35 @@ impl LockedOwnership {
                 .managed_symlink_targets
                 .remove(&config_id)
                 .is_some()
+        } else if self.manifest.managed_symlink_targets.get(&config_id) == Some(targets) {
+            false
         } else {
             self.manifest
                 .managed_symlink_targets
-                .insert(config_id, targets.clone())
-                .as_ref()
-                != Some(targets)
+                .insert(config_id, targets.clone());
+            true
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn upsert_managed_symlink_target(
+        &mut self,
+        project_root: &Path,
+        config_path: &Path,
+        destination: &str,
+        record: &ManagedSymlinkRecord,
+    ) -> bool {
+        let config_id = config_path_id(project_root, config_path);
+        let records = self
+            .manifest
+            .managed_symlink_targets
+            .entry(config_id)
+            .or_default();
+        if records.get(destination) == Some(record) {
+            return false;
+        }
+        records.insert(destination.to_string(), record.clone());
+        true
     }
 
     pub(crate) fn append_managed_symlink_intent(
@@ -1555,6 +1577,7 @@ mod tests {
         )]);
 
         assert!(locked.set_managed_symlink_targets(&project, config_path, &targets));
+        assert!(!locked.set_managed_symlink_targets(&project, config_path, &targets));
         locked.persist_or_remove_empty().unwrap();
         drop(locked);
 
@@ -1563,6 +1586,76 @@ mod tests {
         assert_eq!(
             manifest.managed_symlink_targets[&store.config_path_id(&project, config_path)],
             targets
+        );
+    }
+
+    #[test]
+    fn upsert_managed_symlink_target_reports_changes_incrementally() {
+        let temp = TempDir::new().unwrap();
+        let project = temp.path().join("project");
+        let data_root = temp.path().join("local-data");
+        fs::create_dir_all(&project).unwrap();
+        let config_path = Path::new(".agents/agentsync.toml");
+        let store = McpOwnershipStore::open_at(&project, &data_root).unwrap();
+        let mut locked = store.lock().unwrap();
+
+        let initial = ManagedSymlinkRecord {
+            agent_ids: BTreeSet::from(["opencode".into()]),
+            expected_target: "../.agents/skills/backend.md".into(),
+            pending_target: None,
+            backup_identity: None,
+            pending_backup_identity: None,
+            legacy_backup_restore: false,
+        };
+
+        assert!(locked.upsert_managed_symlink_target(
+            &project,
+            config_path,
+            ".opencode/backend.md",
+            &initial,
+        ));
+        assert!(!locked.upsert_managed_symlink_target(
+            &project,
+            config_path,
+            ".opencode/backend.md",
+            &initial,
+        ));
+
+        let mut updated = initial.clone();
+        updated.expected_target = "../.agents/skills/backend-v2.md".into();
+        updated.agent_ids.insert("claude".into());
+
+        assert!(locked.upsert_managed_symlink_target(
+            &project,
+            config_path,
+            ".opencode/backend.md",
+            &updated,
+        ));
+        assert!(!locked.upsert_managed_symlink_target(
+            &project,
+            config_path,
+            ".opencode/backend.md",
+            &updated,
+        ));
+
+        let second = ManagedSymlinkRecord {
+            agent_ids: BTreeSet::from(["claude".into()]),
+            expected_target: ".agents/CLAUDE.md".into(),
+            pending_target: None,
+            backup_identity: None,
+            pending_backup_identity: None,
+            legacy_backup_restore: false,
+        };
+        assert!(locked.upsert_managed_symlink_target(&project, config_path, "CLAUDE.md", &second,));
+
+        let expected = BTreeMap::from([
+            (".opencode/backend.md".to_string(), updated),
+            ("CLAUDE.md".to_string(), second),
+        ]);
+        assert!(!locked.set_managed_symlink_targets(&project, config_path, &expected));
+        assert_eq!(
+            locked.managed_symlink_targets(&project, config_path),
+            Some(&expected)
         );
     }
 

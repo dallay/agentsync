@@ -72,7 +72,8 @@ fn should_spawn_update_check(command: &Commands) -> bool {
     }
     !matches!(
         command,
-        Commands::Apm { .. }
+        Commands::Package { .. }
+            | Commands::Apm { .. }
             | Commands::Mcp { .. }
             | Commands::Import { .. }
             | Commands::Inspect { .. }
@@ -149,6 +150,12 @@ fn parse_log_level(s: &str) -> Result<LevelFilter, String> {
 enum ApmCommand {
     /// Report portability of apm.yml without installing packages.
     Inspect {
+        /// Compare the manifest with apm.lock.yaml.
+        #[arg(long)]
+        lock: bool,
+        /// Require the exact SHA-256 of apm.lock.yaml from a trusted source.
+        #[arg(long, requires = "lock")]
+        lock_sha256: Option<String>,
         #[arg(long)]
         json: bool,
         #[arg(long, default_value = ".")]
@@ -156,8 +163,40 @@ enum ApmCommand {
     },
 }
 
+#[derive(clap::Args)]
+struct PackageArgs {
+    /// Use the APM manifest and lock instead of native receipts.
+    #[arg(long)]
+    apm: bool,
+    #[arg(long, default_value = ".")]
+    project_root: PathBuf,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+enum PackageCommand {
+    /// Inspect dependency identities, selections and provenance offline.
+    Inspect(PackageArgs),
+    /// Order pinned dependencies offline without installing them.
+    Plan(PackageArgs),
+    /// Restore a missing native skills directory from verified local snapshots.
+    Install {
+        /// Require existing pins. No network or lock updates.
+        #[arg(long, required = true)]
+        frozen: bool,
+        #[arg(long, default_value = ".")]
+        project_root: PathBuf,
+    },
+}
+
 #[derive(Subcommand)]
 enum Commands {
+    /// Inspect locked packages without changing the project.
+    Package {
+        #[command(subcommand)]
+        cmd: PackageCommand,
+    },
     /// Inspect Microsoft Agent Package Manager inputs offline.
     Apm {
         #[command(subcommand)]
@@ -387,17 +426,75 @@ fn main() {
     }
 }
 
+fn print_package(report: &(impl serde::Serialize + std::fmt::Display), json: bool) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    if json {
+        serde_json::to_writer(&mut out, report)?;
+        writeln!(out)?;
+    } else {
+        write!(out, "{report}")?;
+    }
+    Ok(())
+}
+
 fn run(cli: Cli) -> Result<()> {
     // Initialize tracing subscriber for structured logging. Respects RUST_LOG env var.
-    agentsync::logging::init_logging(cli.log_format, cli.log_level);
+    // Even TRACE transport logs may disclose URLs, headers or response data.
+    if !matches!(
+        cli.command,
+        Commands::Mcp {
+            cmd: commands::mcp::McpCommand::Test(_)
+        }
+    ) {
+        agentsync::logging::init_logging(cli.log_format, cli.log_level);
+    }
     if should_spawn_update_check(&cli.command) {
         agentsync::update_check::spawn();
     }
 
     match cli.command {
+        Commands::Package { cmd } => run_in_root_span("package", || match cmd {
+            PackageCommand::Inspect(args) => print_package(
+                &agentsync::package::inspect(&args.project_root, args.apm)?,
+                args.json,
+            ),
+            PackageCommand::Install {
+                project_root,
+                frozen,
+            } => {
+                anyhow::ensure!(frozen, "Installation requires --frozen");
+                let count = agentsync::package::install_frozen(&project_root)?;
+                writeln!(
+                    std::io::stdout().lock(),
+                    "Restored skills from {count} locked packages"
+                )?;
+                Ok(())
+            }
+            PackageCommand::Plan(args) => print_package(
+                &agentsync::package::plan(&args.project_root, args.apm)?,
+                args.json,
+            ),
+        }),
         Commands::Apm {
-            cmd: ApmCommand::Inspect { json, project_root },
+            cmd:
+                ApmCommand::Inspect {
+                    json,
+                    project_root,
+                    lock,
+                    lock_sha256,
+                },
         } => run_in_root_span("apm", || {
+            if lock {
+                let report = agentsync::apm::lock::inspect(&project_root, lock_sha256.as_deref())?;
+                let mut out = std::io::stdout().lock();
+                if json {
+                    serde_json::to_writer(&mut out, &report)?;
+                    writeln!(out)?;
+                } else {
+                    write!(out, "{report}")?;
+                }
+                return Ok(());
+            }
             let report = agentsync::apm::inspect(&project_root)?;
             let mut out = std::io::stdout().lock();
             if json {
@@ -1479,7 +1576,7 @@ mod tests {
     #[test]
     fn update_check_decision_matches_command_contract() {
         // Offline, read-only, and dry-run commands must avoid the background update check.
-        let cases: [(&[&str], bool); 61] = [
+        let cases: [(&[&str], bool); 64] = [
             (&["agentsync", "mcp", "search", "github", "--json"], false),
             (&["agentsync", "apply"], true),
             (&["agentsync", "apply", "--offline"], false),
@@ -1493,6 +1590,9 @@ mod tests {
             (&["agentsync", "status"], true),
             (&["agentsync", "doctor"], true),
             (&["agentsync", "doctor", "--mcp", "--json"], false),
+            (&["agentsync", "package", "install", "--frozen"], false),
+            (&["agentsync", "package", "inspect"], false),
+            (&["agentsync", "package", "plan", "--apm"], false),
             (&["agentsync", "apm", "inspect"], false),
             (&["agentsync", "inspect", "--agent", "claude"], false),
             (&["agentsync", "lock", "generate"], false),

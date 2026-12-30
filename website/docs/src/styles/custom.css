@@ -16,22 +16,40 @@
 		color-scheme: light dark;
 
 		/* Primary Palette */
-		--as-primary: #00e5c4;
-		--as-primary-hover: #00d4b4;
-		--as-secondary: #7c4dff;
-		--as-secondary-hover: #6b3de8;
+		--as-primary: light-dark(#006b5b, #00e5c4);
+		--as-primary-hover: light-dark(#00584b, #00d4b4);
+		--as-secondary: light-dark(#5b21b6, #7c4dff);
+		--as-secondary-hover: light-dark(#4c1d95, #6b3de8);
+		--as-accent: light-dark(#6d28d9, #a78bfa);
+		--as-success: light-dark(#046c4e, #34d399);
 
 		/* Background Layers — uses light-dark() for automatic theme switching */
 		--as-bg-base: light-dark(#f8fafc, #07070a);
 		--as-bg-elevated: light-dark(#ffffff, #0d0d12);
 		--as-bg-surface: light-dark(#e2e8f0, #121218);
 		--as-bg-card: light-dark(rgba(255, 255, 255, 0.9), rgba(18, 18, 24, 0.6));
+		--as-snippet-bg: light-dark(var(--as-bg-surface), rgba(0, 0, 0, 0.3));
 
 		/* Text Colors */
 		--as-text-primary: light-dark(#0f172a, #ffffff);
 		--as-text-secondary: light-dark(#475569, #9aa7b3);
-		/* AA contrast on --as-bg-elevated (#0d0d12): 5.85:1 (D2) */
-		--as-text-muted: light-dark(#64748b, #858e9a);
+		/* AA contrast: 6.15:1 on #e2e8f0 / 7.58:1 on #ffffff (light), 5.85:1 on #0d0d12 (dark) */
+		--as-text-muted: light-dark(#475569, #858e9a);
+
+		/* Interactive Controls & Focus (WCAG 2.2 AA / Technique C40) */
+		--as-focus-ring: light-dark(#00584b, #00e5c4);
+		--as-focus-ring-outer: light-dark(#ffffff, #07070a);
+		--as-btn-primary-bg: linear-gradient(
+			135deg,
+			var(--as-primary),
+			light-dark(#5b21b6, #a78bfa)
+		);
+		--as-btn-primary-text: light-dark(#ffffff, #07070a);
+		--as-badge-bg: light-dark(rgba(0, 107, 91, 0.08), rgba(0, 229, 196, 0.08));
+		--as-badge-border: light-dark(
+			rgba(0, 107, 91, 0.24),
+			rgba(0, 229, 196, 0.2)
+		);
 
 		/* Borders & Accents */
 		--as-border: light-dark(rgba(15, 23, 42, 0.12), rgba(255, 255, 255, 0.08));
@@ -183,15 +201,11 @@
 		color: var(--as-primary);
 	}
 
-	/* Fix link contrast in light mode */
-	[data-theme="light"] a:hover {
-		color: var(--as-secondary);
-	}
-
-	/* --- Focus States (A11y) --- */
+	/* --- Focus States (A11y — WCAG Technique C40 two-color indicator) --- */
 	:focus-visible {
-		outline: 2px solid var(--as-primary);
+		outline: 2px solid var(--as-focus-ring);
 		outline-offset: 2px;
+		box-shadow: 0 0 0 5px var(--as-focus-ring-outer);
 	}
 }
 

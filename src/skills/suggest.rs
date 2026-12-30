@@ -4,12 +4,19 @@ use crate::skills::catalog::{
 use crate::skills::detect::{CatalogDrivenDetector, ContentCache, RepoDetector};
 use crate::skills::install::blocking_fetch_and_install_skill;
 use crate::skills::provider::{Provider, SkillsShProvider};
-use crate::skills::registry::{InstalledSkillState, read_installed_skill_states};
+use crate::skills::registry::{
+    InstalledSkillState, SkillEntry, read_installed_skill_states, update_registry_entries,
+};
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+
+/// Default maximum number of skills installed concurrently during a batch suggestion install.
+pub const DEFAULT_BATCH_INSTALL_CONCURRENCY: usize = 4;
 
 /// Identifies a technology detected in a project repository.
 ///
@@ -589,6 +596,248 @@ impl SuggestionService {
             results,
         })
     }
+
+    /// Install selected skills with bounded concurrency, forwarding progress events to `reporter`
+    /// on the caller thread, preserving original `selected_skill_ids` order in `results`, and
+    /// committing any returned [`SkillEntry`] records to `registry.json` once on completion.
+    #[allow(clippy::too_many_arguments)]
+    pub fn install_selected_concurrent_with_reporter<F, R>(
+        &self,
+        project_root: &Path,
+        response: &SuggestResponse,
+        provider: &(dyn Provider + Sync),
+        mode: SuggestInstallMode,
+        selected_skill_ids: &[String],
+        max_concurrency: usize,
+        reporter: &mut R,
+        install_fn: F,
+    ) -> Result<SuggestInstallJsonResponse>
+    where
+        F: Fn(&str, &str, &Path) -> Result<Option<SkillEntry>> + Sync,
+        R: SuggestInstallProgressReporter,
+    {
+        enum WorkerMessage {
+            Progress(SuggestInstallProgressEvent),
+            Finished {
+                index: usize,
+                result: SuggestInstallResult,
+                registry_entry: Option<(String, Box<SkillEntry>)>,
+            },
+        }
+
+        let selected_skill_ids = dedupe_preserve_order(selected_skill_ids);
+        let recommendation_map = response
+            .recommendations
+            .iter()
+            .map(|recommendation| (recommendation.skill_id.as_str(), recommendation))
+            .collect::<BTreeMap<_, _>>();
+
+        for skill_id in &selected_skill_ids {
+            if !recommendation_map.contains_key(skill_id.as_str()) {
+                bail!("requested skill is not part of the current recommendation set: {skill_id}");
+            }
+        }
+
+        let target_root = project_root.join(".agents").join("skills");
+        std::fs::create_dir_all(&target_root)?;
+        let registry_path = target_root.join("registry.json");
+
+        let mut results: Vec<Option<SuggestInstallResult>> = vec![None; selected_skill_ids.len()];
+        let mut registry_entries: Vec<Option<(String, SkillEntry)>> =
+            vec![None; selected_skill_ids.len()];
+        let mut pending: Vec<(usize, &SkillSuggestion)> = Vec::new();
+
+        for (index, skill_id) in selected_skill_ids.iter().enumerate() {
+            let recommendation = recommendation_map
+                .get(skill_id.as_str())
+                .expect("skill_id should be in recommendation_map - this is a bug");
+
+            if recommendation_is_already_installed(&target_root, recommendation) {
+                reporter.on_event(SuggestInstallProgressEvent::SkippedAlreadyInstalled {
+                    skill_id: recommendation.skill_id.clone(),
+                });
+                results[index] = Some(SuggestInstallResult {
+                    skill_id: recommendation.skill_id.clone(),
+                    provider_skill_id: recommendation.provider_skill_id.clone(),
+                    status: SuggestInstallStatus::AlreadyInstalled,
+                    error_message: None,
+                });
+            } else {
+                pending.push((index, recommendation));
+            }
+        }
+
+        if !pending.is_empty() {
+            let worker_count = max_concurrency.max(1).min(pending.len());
+            let next_pos = AtomicUsize::new(0);
+            let (tx, rx) = mpsc::channel::<WorkerMessage>();
+
+            std::thread::scope(|scope| {
+                for _ in 0..worker_count {
+                    let tx = tx.clone();
+                    let pending_ref = &pending;
+                    let next_pos_ref = &next_pos;
+                    let target_root_ref = &target_root;
+                    let install_fn_ref = &install_fn;
+
+                    scope.spawn(move || {
+                        loop {
+                            let pos = next_pos_ref.fetch_add(1, Ordering::Relaxed);
+                            let Some(&(index, recommendation)) = pending_ref.get(pos) else {
+                                break;
+                            };
+
+                            let _ = tx.send(WorkerMessage::Progress(
+                                SuggestInstallProgressEvent::Resolving {
+                                    skill_id: recommendation.skill_id.clone(),
+                                },
+                            ));
+
+                            match provider.resolve(&recommendation.provider_skill_id) {
+                                Ok(resolved) => {
+                                    let _ = tx.send(WorkerMessage::Progress(
+                                        SuggestInstallProgressEvent::Installing {
+                                            skill_id: recommendation.skill_id.clone(),
+                                        },
+                                    ));
+                                    match install_fn_ref(
+                                        &recommendation.skill_id,
+                                        &resolved.download_url,
+                                        target_root_ref,
+                                    ) {
+                                        Ok(maybe_entry) => {
+                                            let _ = tx.send(WorkerMessage::Progress(
+                                                SuggestInstallProgressEvent::Installed {
+                                                    skill_id: recommendation.skill_id.clone(),
+                                                },
+                                            ));
+                                            let _ = tx.send(WorkerMessage::Finished {
+                                                index,
+                                                result: SuggestInstallResult {
+                                                    skill_id: recommendation.skill_id.clone(),
+                                                    provider_skill_id: recommendation
+                                                        .provider_skill_id
+                                                        .clone(),
+                                                    status: SuggestInstallStatus::Installed,
+                                                    error_message: None,
+                                                },
+                                                registry_entry: maybe_entry.map(|entry| {
+                                                    (
+                                                        recommendation.skill_id.clone(),
+                                                        Box::new(entry),
+                                                    )
+                                                }),
+                                            });
+                                        }
+                                        Err(error) => {
+                                            let message = error.to_string();
+                                            let _ = tx.send(WorkerMessage::Progress(
+                                                SuggestInstallProgressEvent::Failed {
+                                                    skill_id: recommendation.skill_id.clone(),
+                                                    phase: SuggestInstallPhase::Install,
+                                                    message: message.clone(),
+                                                },
+                                            ));
+                                            let _ = tx.send(WorkerMessage::Finished {
+                                                index,
+                                                result: SuggestInstallResult {
+                                                    skill_id: recommendation.skill_id.clone(),
+                                                    provider_skill_id: recommendation
+                                                        .provider_skill_id
+                                                        .clone(),
+                                                    status: SuggestInstallStatus::Failed,
+                                                    error_message: Some(message),
+                                                },
+                                                registry_entry: None,
+                                            });
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    let message = error.to_string();
+                                    let _ = tx.send(WorkerMessage::Progress(
+                                        SuggestInstallProgressEvent::Failed {
+                                            skill_id: recommendation.skill_id.clone(),
+                                            phase: SuggestInstallPhase::Resolve,
+                                            message: message.clone(),
+                                        },
+                                    ));
+                                    let _ = tx.send(WorkerMessage::Finished {
+                                        index,
+                                        result: SuggestInstallResult {
+                                            skill_id: recommendation.skill_id.clone(),
+                                            provider_skill_id: recommendation
+                                                .provider_skill_id
+                                                .clone(),
+                                            status: SuggestInstallStatus::Failed,
+                                            error_message: Some(message),
+                                        },
+                                        registry_entry: None,
+                                    });
+                                }
+                            }
+                        }
+                    });
+                }
+
+                // Drop the original sender so `rx` terminates once all workers exit.
+                drop(tx);
+
+                for message in rx {
+                    match message {
+                        WorkerMessage::Progress(event) => reporter.on_event(event),
+                        WorkerMessage::Finished {
+                            index,
+                            result,
+                            registry_entry,
+                        } => {
+                            results[index] = Some(result);
+                            registry_entries[index] =
+                                registry_entry.map(|(skill_id, entry)| (skill_id, *entry));
+                        }
+                    }
+                }
+            });
+        }
+
+        let entries_to_commit: Vec<(String, SkillEntry)> =
+            registry_entries.into_iter().flatten().collect();
+        if !entries_to_commit.is_empty() {
+            update_registry_entries(&registry_path, entries_to_commit)?;
+        }
+
+        let results: Vec<SuggestInstallResult> = results
+            .into_iter()
+            .map(|result| {
+                result.expect("every selected skill should produce a SuggestInstallResult")
+            })
+            .collect();
+
+        let mut suggest = response.to_json_response();
+        for recommendation in &mut suggest.recommendations {
+            if results.iter().any(|result| {
+                result.skill_id == recommendation.skill_id
+                    && matches!(
+                        result.status,
+                        SuggestInstallStatus::Installed | SuggestInstallStatus::AlreadyInstalled
+                    )
+            }) {
+                recommendation.installed = true;
+            }
+        }
+        suggest.summary.installable_count = suggest
+            .recommendations
+            .iter()
+            .filter(|recommendation| !recommendation.installed)
+            .count();
+
+        Ok(SuggestInstallJsonResponse {
+            suggest,
+            mode,
+            selected_skill_ids,
+            results,
+        })
+    }
 }
 
 impl SuggestResponse {
@@ -1081,5 +1330,152 @@ mod tests {
         assert!(output.contains("install-all"));
         assert!(output.contains("Selected skills: skill-a"));
         assert!(output.contains("skill-a: installed"));
+    }
+
+    struct LocalFixtureProvider {
+        sources: BTreeMap<String, PathBuf>,
+    }
+
+    impl Provider for LocalFixtureProvider {
+        fn manifest(&self) -> Result<String> {
+            Ok("fixture".to_string())
+        }
+
+        fn resolve(&self, id: &str) -> Result<crate::skills::provider::SkillInstallInfo> {
+            let path = self
+                .sources
+                .get(id)
+                .ok_or_else(|| anyhow!("unknown fixture skill: {id}"))?;
+            Ok(crate::skills::provider::SkillInstallInfo {
+                download_url: path.display().to_string(),
+                format: "dir".to_string(),
+            })
+        }
+    }
+
+    #[test]
+    fn install_selected_concurrent_preserves_order_and_updates_registry_once() {
+        let project_root = tempfile::tempdir().unwrap();
+        let fixture_root = tempfile::tempdir().unwrap();
+        let skill_ids = ["skill-d", "skill-b", "skill-a", "skill-c"];
+
+        let mut sources = BTreeMap::new();
+        let mut recommendations = Vec::new();
+        for skill_id in skill_ids {
+            let skill_dir = fixture_root.path().join(skill_id);
+            std::fs::create_dir_all(&skill_dir).unwrap();
+            std::fs::write(
+                skill_dir.join("SKILL.md"),
+                format!("---\nname: {skill_id}\nversion: 1.0.0\n---\n"),
+            )
+            .unwrap();
+            sources.insert(format!("provider/{skill_id}"), skill_dir);
+            recommendations.push(test_suggestion(skill_id));
+        }
+
+        let response = SuggestResponse {
+            detections: Vec::new(),
+            recommendations,
+            summary: SuggestSummary {
+                detected_count: 0,
+                recommended_count: skill_ids.len(),
+                installable_count: skill_ids.len(),
+            },
+        };
+        let provider = LocalFixtureProvider { sources };
+        let selected: Vec<String> = skill_ids.iter().map(|id| (*id).to_string()).collect();
+
+        let in_flight = AtomicUsize::new(0);
+        let peak_in_flight = AtomicUsize::new(0);
+        let mut reporter = RecordingReporter::default();
+
+        let result = SuggestionService
+            .install_selected_concurrent_with_reporter(
+                project_root.path(),
+                &response,
+                &provider,
+                SuggestInstallMode::InstallAll,
+                &selected,
+                DEFAULT_BATCH_INSTALL_CONCURRENCY,
+                &mut reporter,
+                |skill_id, source, target_root| {
+                    let current = in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+                    peak_in_flight.fetch_max(current, Ordering::AcqRel);
+
+                    // Stagger delays so later skills finish before earlier ones.
+                    let delay_ms = match skill_id {
+                        "skill-d" => 60,
+                        "skill-b" => 40,
+                        "skill-a" => 20,
+                        _ => 5,
+                    };
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+
+                    let entry =
+                        crate::skills::install::blocking_fetch_and_install_skill_deferred_registry(
+                            skill_id,
+                            source,
+                            target_root,
+                        )
+                        .map_err(|error| anyhow!(error))?;
+
+                    in_flight.fetch_sub(1, Ordering::AcqRel);
+                    Ok(Some(entry))
+                },
+            )
+            .unwrap();
+
+        // Concurrency ran > 1 worker in parallel and respected the bound
+        let peak = peak_in_flight.load(Ordering::Acquire);
+        assert!(peak > 1, "expected concurrent installs, peak={peak}");
+        assert!(peak <= DEFAULT_BATCH_INSTALL_CONCURRENCY);
+
+        // Results preserve original selected_skill_ids order despite out-of-order completion
+        let result_ids: Vec<&str> = result
+            .results
+            .iter()
+            .map(|entry| entry.skill_id.as_str())
+            .collect();
+        assert_eq!(result_ids, skill_ids);
+        assert!(
+            result
+                .results
+                .iter()
+                .all(|entry| entry.status == SuggestInstallStatus::Installed)
+        );
+        assert_eq!(result.suggest.summary.installable_count, 0);
+
+        // Reporter received Installed event for every skill
+        for skill_id in skill_ids {
+            assert!(reporter.events.iter().any(|event| matches!(
+                event,
+                SuggestInstallProgressEvent::Installed { skill_id: id } if id == skill_id
+            )));
+        }
+
+        // registry.json contains all 4 skills without concurrent overwrite loss
+        let registry_path = project_root
+            .path()
+            .join(".agents")
+            .join("skills")
+            .join("registry.json");
+        let registry = crate::skills::registry::read_registry(&registry_path).unwrap();
+        let skills = registry.skills.unwrap();
+        assert_eq!(skills.len(), skill_ids.len());
+        for skill_id in skill_ids {
+            assert!(
+                skills.contains_key(skill_id),
+                "missing {skill_id} in registry.json"
+            );
+            assert!(
+                project_root
+                    .path()
+                    .join(".agents")
+                    .join("skills")
+                    .join(skill_id)
+                    .join("SKILL.md")
+                    .is_file()
+            );
+        }
     }
 }

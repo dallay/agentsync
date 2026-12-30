@@ -55,7 +55,7 @@ dirs = "7"
 
 # HTTP + async runtime (added for skills.sh integration feature)
 reqwest = { version = "0.13.3", features = ["json", "gzip", "stream"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "time", "process", "io-util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
 futures-util = "0.3"
@@ -79,11 +79,11 @@ cap-fs-ext = "4"
 rand = "0.10"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1.1.4", features = ["fs"] }
+rustix = { version = "1.1.4", features = ["fs", "process"] }
 xattr = "1.6.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-rustix = { version = "1.1.4", features = ["fs"] }
+rustix = { version = "1.1.4", features = ["fs", "process"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "freebsd"))'.dependencies]
 exacl = "=0.13.0"
