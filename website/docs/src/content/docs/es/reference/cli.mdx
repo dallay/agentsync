@@ -541,6 +541,14 @@ Se verifica el contenido local sin garantizar que esté en Git. Una skill regist
 una URL remota sin revisión fija impiden generar el archivo. Evita guardar credenciales en las
 skills porque las huellas de contenido no garantizan la confidencialidad.
 
+### GitHub Actions
+
+La [acción de validación](https://github.com/dallay/agentsync/tree/main/.github/actions/validate)
+ejecuta primero `inspect --strict --json`. Usa `checks: audit,plugins` para añadir
+`audit --all --format json` y `plugin status --json`. Usa `fail-on: warning` para
+rechazar avisos. Reserva `status` para proyectos con enlaces ya creados.
+`sarif: "true"` requiere auditoría y genera un informe local sin subirlo.
+
 ### `audit`
 
 Ejecuta una auditoría estática local y de solo lectura de las skills de AgentSync, los servidores

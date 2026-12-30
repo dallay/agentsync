@@ -601,6 +601,14 @@ local installation paths. Local files are checked by content, with no guarantee 
 they are tracked by Git. Missing registered skills and unpinned remote skill URLs stop
 generation. A content digest is not a privacy control. Keep credentials out of skill files.
 
+### GitHub Actions
+
+The [validation Action](https://github.com/dallay/agentsync/tree/main/.github/actions/validate)
+runs `inspect --strict --json` first. Use `checks: audit,plugins` to add
+`audit --all --format json` and `plugin status --json`. Use `fail-on: warning`
+to reject warnings. Reserve `status` for projects with materialized links.
+`sarif: "true"` requires audit and generates a local report without uploading it.
+
 ### `audit`
 
 Run a local, read-only static audit of AgentSync skills, configured MCP servers, and trusted plugin

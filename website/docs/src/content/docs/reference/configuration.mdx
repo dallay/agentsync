@@ -615,3 +615,9 @@ No registry headers, arguments or environment variables are imported.
 Configuration for MCP servers is managed under the `[mcp]` and `[mcp_servers]` sections.
 
 For a detailed guide on how to use MCP with AgentSync, see the <BaseLink href="/guides/mcp/">MCP Integration Guide</BaseLink>.
+
+## GitHub Actions
+
+In GitHub Actions, set `path` to the directory containing `agentsync.toml` or
+`.agents/agentsync.toml`. For no downloads, pair `offline: "true"` with
+`archive` and pin the version and SHA-512 in a trusted workflow.

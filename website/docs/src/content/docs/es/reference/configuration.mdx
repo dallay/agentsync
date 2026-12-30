@@ -628,3 +628,9 @@ remoto desactivado. Revisa el dominio y los permisos antes de copiar la propuest
 La configuración de servidores MCP se administra en las secciones `[mcp]` y `[mcp_servers]`.
 
 Para ver una guía detallada del uso de MCP con AgentSync, consulta la <BaseLink href="/guides/mcp/">guía de integración MCP</BaseLink>.
+
+## GitHub Actions
+
+En GitHub Actions, apunta `path` al directorio con `agentsync.toml` o
+`.agents/agentsync.toml`. Para evitar descargas, combina `offline: "true"` con
+`archive` y fija la versión y el SHA-512 en un flujo de trabajo de confianza.
