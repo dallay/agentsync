@@ -431,6 +431,227 @@ fn policy_checks_approved_plugin_servers_without_materializing_or_fetching() {
     assert!(!root.join(".mcp.json").exists());
 }
 
+fn build_valid_lockfile_contents() -> String {
+    let setup = TempDir::new().unwrap();
+    copy_tree(&fixture_root(), &setup.path().join("marketplace"));
+    let agents = setup.path().join(".agents");
+    fs::create_dir_all(&agents).unwrap();
+    fs::write(
+        agents.join("agentsync.toml"),
+        r#"
+[plugins]
+enabled = true
+lockfile = "plugins.lock.toml"
+
+[plugins.marketplaces.internal]
+source = "../marketplace"
+reference = "main"
+
+[[plugins.selections]]
+marketplace = "internal"
+plugin = "engineering"
+"#,
+    )
+    .unwrap();
+    let add = run_plugin(&setup, &["add", "internal/engineering"]);
+    assert!(
+        add.status.success(),
+        "fixture lock generation failed: {add:?}"
+    );
+    fs::read_to_string(setup.path().join(".agents/plugins.lock.toml")).unwrap()
+}
+
+#[test]
+fn plugin_cli_rejects_parent_traversal_local_marketplace_sources() {
+    let workspace = TempDir::new().unwrap();
+    let outside = workspace.path().join("outside-marketplace");
+    copy_tree(&fixture_root(), &outside);
+
+    let project = workspace.path().join("project");
+    let agents = project.join(".agents");
+    fs::create_dir_all(&agents).unwrap();
+    fs::write(
+        agents.join("agentsync.toml"),
+        r#"
+[plugins]
+enabled = true
+lockfile = "plugins.lock.toml"
+
+[plugins.marketplaces.local]
+source = "../../outside-marketplace"
+reference = "main"
+
+[[plugins.selections]]
+marketplace = "local"
+plugin = "engineering"
+"#,
+    )
+    .unwrap();
+
+    let add = Command::new(env!("CARGO_BIN_EXE_agentsync"))
+        .args([
+            "plugin",
+            "-p",
+            project.to_str().unwrap(),
+            "add",
+            "engineering@local",
+        ])
+        .output()
+        .unwrap();
+    assert!(!add.status.success(), "add unexpectedly succeeded: {add:?}");
+    assert!(
+        String::from_utf8_lossy(&add.stderr).contains("project boundary"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+    assert!(!project.join(".agents/skills/review/SKILL.md").exists());
+
+    // Pre-craft a lockfile pointing outside project_root and verify update/status/apply reject it.
+    let crafted_lock = build_valid_lockfile_contents()
+        .replace("internal/engineering", "local/engineering")
+        .replace("marketplace = \"internal\"", "marketplace = \"local\"")
+        .replace(
+            "location = \"../marketplace\"",
+            "location = \"../../outside-marketplace\"",
+        );
+    fs::write(agents.join("plugins.lock.toml"), crafted_lock).unwrap();
+
+    let update = Command::new(env!("CARGO_BIN_EXE_agentsync"))
+        .args([
+            "plugin",
+            "-p",
+            project.to_str().unwrap(),
+            "update",
+            "local/engineering",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !update.status.success(),
+        "update unexpectedly succeeded: {update:?}"
+    );
+
+    let status = Command::new(env!("CARGO_BIN_EXE_agentsync"))
+        .args(["plugin", "-p", project.to_str().unwrap(), "status"])
+        .output()
+        .unwrap();
+    assert!(
+        !status.status.success(),
+        "status unexpectedly succeeded: {status:?}"
+    );
+
+    let apply = Command::new(env!("CARGO_BIN_EXE_agentsync"))
+        .args(["apply", "-p", project.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        !apply.status.success(),
+        "apply unexpectedly succeeded: {apply:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&apply.stderr).contains("project boundary"),
+        "unexpected apply stderr: {}",
+        String::from_utf8_lossy(&apply.stderr)
+    );
+    assert!(!project.join(".agents/skills/review/SKILL.md").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn plugin_cli_rejects_symlink_escape_local_marketplace_sources() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = TempDir::new().unwrap();
+    let outside = workspace.path().join("outside-marketplace");
+    copy_tree(&fixture_root(), &outside);
+
+    let project = workspace.path().join("project");
+    let agents = project.join(".agents");
+    fs::create_dir_all(&agents).unwrap();
+    symlink(&outside, agents.join("linked-mp")).unwrap();
+    fs::write(
+        agents.join("agentsync.toml"),
+        r#"
+[plugins]
+enabled = true
+lockfile = "plugins.lock.toml"
+
+[plugins.marketplaces.linked]
+source = "linked-mp"
+reference = "main"
+
+[[plugins.selections]]
+marketplace = "linked"
+plugin = "engineering"
+"#,
+    )
+    .unwrap();
+
+    let add = Command::new(env!("CARGO_BIN_EXE_agentsync"))
+        .args([
+            "plugin",
+            "-p",
+            project.to_str().unwrap(),
+            "add",
+            "engineering@linked",
+        ])
+        .output()
+        .unwrap();
+    assert!(!add.status.success(), "add unexpectedly succeeded: {add:?}");
+    assert!(
+        String::from_utf8_lossy(&add.stderr).contains("symlink"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+    assert!(!project.join(".agents/skills/review/SKILL.md").exists());
+
+    // Pre-craft a lockfile pointing through the in-repo symlink and verify update/status/apply reject it.
+    let crafted_lock = build_valid_lockfile_contents()
+        .replace("internal/engineering", "linked/engineering")
+        .replace("marketplace = \"internal\"", "marketplace = \"linked\"")
+        .replace("location = \"../marketplace\"", "location = \"linked-mp\"");
+    fs::write(agents.join("plugins.lock.toml"), crafted_lock).unwrap();
+
+    let update = Command::new(env!("CARGO_BIN_EXE_agentsync"))
+        .args([
+            "plugin",
+            "-p",
+            project.to_str().unwrap(),
+            "update",
+            "linked/engineering",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !update.status.success(),
+        "update unexpectedly succeeded: {update:?}"
+    );
+
+    let status = Command::new(env!("CARGO_BIN_EXE_agentsync"))
+        .args(["plugin", "-p", project.to_str().unwrap(), "status"])
+        .output()
+        .unwrap();
+    assert!(
+        !status.status.success(),
+        "status unexpectedly succeeded: {status:?}"
+    );
+
+    let apply = Command::new(env!("CARGO_BIN_EXE_agentsync"))
+        .args(["apply", "-p", project.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        !apply.status.success(),
+        "apply unexpectedly succeeded: {apply:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&apply.stderr).contains("symlink"),
+        "unexpected apply stderr: {}",
+        String::from_utf8_lossy(&apply.stderr)
+    );
+    assert!(!project.join(".agents/skills/review/SKILL.md").exists());
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod frozen {
     use super::*;
