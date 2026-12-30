@@ -1,10 +1,7 @@
-//! Black-box tests for the `Linker::set_timing` / `TimingSink` benchmark API
-//! (see `src/linker/mod.rs::set_timing` and `src/linker/timing.rs`), exercised
-//! only through the public `agentsync` crate API — mirrors the conventions in
-//! `tests/unit/linker_security.rs`.
+//! Timing tests with real symlink tracking and a private ownership store per test.
 
-use agentsync::config::{AgentConfig, Config, SyncType, TargetConfig};
-use agentsync::linker::{Linker, SyncOptions, TimingSink};
+use crate::config::{AgentConfig, Config, SyncType, TargetConfig};
+use crate::linker::{Linker, SyncOptions, TimingSink};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
@@ -22,6 +19,12 @@ fn make_target(source: &str, destination: &str, sync_type: SyncType) -> TargetCo
         exclude: vec![],
         mappings: vec![],
     }
+}
+
+fn make_linker(temp: &TempDir, target: TargetConfig) -> Linker {
+    let config = make_config_with_target(target);
+    Linker::new(config, temp.path().join("project/agentsync.toml"))
+        .with_mcp_ownership_data_root_for_tests(temp.path().join("data"))
 }
 
 /// Helper to create a config with one agent and one target.
@@ -59,16 +62,14 @@ fn sync_without_timing_sink_succeeds_and_records_nothing() {
     // Default (non-bench) usage: no sink is ever installed. This must not
     // change sync behavior in any way.
     let temp = TempDir::new().unwrap();
-    let project_root = temp.path();
+    let project_root = temp.path().join("project");
 
     let agents_dir = project_root.join(".agents");
     fs::create_dir_all(&agents_dir).unwrap();
     fs::write(agents_dir.join("source.md"), "# Source").unwrap();
 
     let target = make_target("source.md", "dest.md", SyncType::Symlink);
-    let config = make_config_with_target(target);
-    let config_path = project_root.join("agentsync.toml");
-    let linker = Linker::new(config, config_path);
+    let linker = make_linker(&temp, target);
 
     let result = linker.sync(&SyncOptions {
         clean: false,
@@ -78,14 +79,15 @@ fn sync_without_timing_sink_succeeds_and_records_nothing() {
         keep_backups: false,
     });
 
-    assert!(result.is_ok());
-    assert_eq!(result.unwrap().created, 1);
+    let result = result.unwrap();
+    assert_eq!(result.errors, 0, "sync failed: {result:?}");
+    assert_eq!(result.created, 1);
 }
 
 #[test]
 fn set_timing_records_link_creation_and_canonicalize_for_symlink_contents() {
     let temp = TempDir::new().unwrap();
-    let project_root = temp.path();
+    let project_root = temp.path().join("project");
 
     let flat = project_root.join(".agents").join("flat");
     fs::create_dir_all(&flat).unwrap();
@@ -94,14 +96,13 @@ fn set_timing_records_link_creation_and_canonicalize_for_symlink_contents() {
     }
 
     let target = make_target("flat", "links", SyncType::SymlinkContents);
-    let config = make_config_with_target(target);
-    let config_path = project_root.join("agentsync.toml");
-    let linker = Linker::new(config, config_path);
+    let linker = make_linker(&temp, target);
 
     let sink = Rc::new(RefCell::new(TimingSink::default()));
     linker.set_timing(Some(Rc::clone(&sink)));
 
     let result = linker.sync(&SyncOptions::default()).unwrap();
+    assert_eq!(result.errors, 0, "sync failed: {result:?}");
     assert_eq!(result.created, 3);
 
     let sink_ref = sink.borrow();
@@ -119,7 +120,7 @@ fn set_timing_records_link_creation_and_canonicalize_for_symlink_contents() {
 #[test]
 fn set_timing_records_discovery_for_nested_glob() {
     let temp = TempDir::new().unwrap();
-    let project_root = temp.path();
+    let project_root = temp.path().join("project");
 
     let deep = project_root.join(".agents").join("deep");
     for i in 0..2 {
@@ -130,14 +131,13 @@ fn set_timing_records_discovery_for_nested_glob() {
 
     let mut target = make_target(".agents/deep", "docs/{relative_path}", SyncType::NestedGlob);
     target.pattern = Some("**/AGENTS.md".to_string());
-    let config = make_config_with_target(target);
-    let config_path = project_root.join("agentsync.toml");
-    let linker = Linker::new(config, config_path);
+    let linker = make_linker(&temp, target);
 
     let sink = Rc::new(RefCell::new(TimingSink::default()));
     linker.set_timing(Some(Rc::clone(&sink)));
 
     let result = linker.sync(&SyncOptions::default()).unwrap();
+    assert_eq!(result.errors, 0, "sync failed: {result:?}");
     assert_eq!(result.created, 2);
 
     let sink_ref = sink.borrow();
@@ -154,28 +154,26 @@ fn timing_sink_reset_clears_stale_values_between_sync_runs() {
     // `reset()` in between must not silently mix stale values from the first
     // run into the second run's report.
     let temp = TempDir::new().unwrap();
-    let project_root = temp.path();
+    let project_root = temp.path().join("project");
 
     let flat = project_root.join(".agents").join("flat");
     fs::create_dir_all(&flat).unwrap();
     fs::write(flat.join("a.md"), "content").unwrap();
 
     let target = make_target("flat", "links", SyncType::SymlinkContents);
-    let config = make_config_with_target(target);
-    let config_path = project_root.join("agentsync.toml");
-    let linker = Linker::new(config, config_path);
+    let linker = make_linker(&temp, target);
 
     let sink = Rc::new(RefCell::new(TimingSink::default()));
     linker.set_timing(Some(Rc::clone(&sink)));
 
-    linker.sync(&SyncOptions::default()).unwrap();
+    assert_eq!(linker.sync(&SyncOptions::default()).unwrap().errors, 0);
     assert_eq!(sink.borrow().target_spans().len(), 1);
 
     sink.borrow_mut().reset();
     assert!(sink.borrow().target_spans().is_empty());
     assert!(sink.borrow().link_creation().is_zero());
 
-    linker.sync(&SyncOptions::default()).unwrap();
+    assert_eq!(linker.sync(&SyncOptions::default()).unwrap().errors, 0);
     // A fresh single span from the second run, not two accumulated spans.
     assert_eq!(sink.borrow().target_spans().len(), 1);
 }
@@ -183,20 +181,18 @@ fn timing_sink_reset_clears_stale_values_between_sync_runs() {
 #[test]
 fn set_timing_none_stops_recording_into_a_previously_installed_sink() {
     let temp = TempDir::new().unwrap();
-    let project_root = temp.path();
+    let project_root = temp.path().join("project");
 
     let flat = project_root.join(".agents").join("flat");
     fs::create_dir_all(&flat).unwrap();
     fs::write(flat.join("a.md"), "content").unwrap();
 
     let target = make_target("flat", "links", SyncType::SymlinkContents);
-    let config = make_config_with_target(target);
-    let config_path = project_root.join("agentsync.toml");
-    let linker = Linker::new(config, config_path);
+    let linker = make_linker(&temp, target);
 
     let sink = Rc::new(RefCell::new(TimingSink::default()));
     linker.set_timing(Some(Rc::clone(&sink)));
-    linker.sync(&SyncOptions::default()).unwrap();
+    assert_eq!(linker.sync(&SyncOptions::default()).unwrap().errors, 0);
     assert_eq!(sink.borrow().target_spans().len(), 1);
 
     // Detach the sink; further syncs must not update it.
@@ -205,7 +201,7 @@ fn set_timing_none_stops_recording_into_a_previously_installed_sink() {
 
     let result = linker.sync(&SyncOptions::default());
     assert!(
-        result.is_ok(),
+        result.unwrap().errors == 0,
         "sync must still succeed with no sink installed"
     );
     assert!(
