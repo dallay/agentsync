@@ -23,3 +23,5 @@ mod unit;
 mod mcp_doctor_contract;
 #[path = "contracts/test_mcp_probe.rs"]
 mod mcp_probe_contract;
+#[path = "contracts/test_mcp_secret_mode.rs"]
+mod mcp_secret_mode_contract;

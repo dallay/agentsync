@@ -1055,12 +1055,9 @@ impl Linker {
                 options.mcp_overwrite,
             );
 
-            let mut servers = self.config.mcp_servers.clone();
-            for (server_name, override_cfg) in &agent_config.mcp_servers {
-                let merged = override_cfg.apply_to(servers.get(server_name));
-                servers.insert(server_name.clone(), merged);
-            }
+            let mut servers = self.config.project_servers(agent_config);
             for (name, server) in plugin_servers {
+                self.config.mcp.secret_mode.check_plugin(server)?;
                 if let Some(existing) = servers.get(name) {
                     anyhow::ensure!(
                         existing == server,
@@ -1071,6 +1068,10 @@ impl Linker {
                 }
             }
 
+            self.config
+                .mcp
+                .secret_mode
+                .prepare(mcp_agent, &mut servers)?;
             resolved_agents.push(ResolvedAgentMcpConfig {
                 agent: mcp_agent,
                 config_agent_name: agent_name.clone(),

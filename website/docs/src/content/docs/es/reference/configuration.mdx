@@ -617,6 +617,13 @@ documentación oficial de Pi sobre [configuración](https://docs.pi.dev/latest/c
 
 ## MCP (Model Context Protocol)
 
+Define `secret_mode` en la sección global `[mcp]` del proyecto. El valor predeterminado
+`legacy` conserva la configuración existente, incluidos los valores literales. Con
+`references`, todos los valores de `env` y `headers` deben ser referencias completas
+`${NAME}`. Las cabeceras también admiten `Bearer ${NAME}`. El modo `onepassword`
+añade referencias `op://vault/item/field` para stdio. Consulta la
+<BaseLink href="/es/guides/mcp/">guía MCP</BaseLink> antes de activarlo.
+
 `mcp test` omite servidores desactivados en modo `--all` y rechaza su ejecución por nombre.
 No envía las cabeceras configuradas. Rechaza URLs con credenciales, consulta o fragmento.
 

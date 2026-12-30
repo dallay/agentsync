@@ -604,6 +604,13 @@ process, so review them before granting trust. Pi has no built-in subagent facil
 
 ## MCP (Model Context Protocol)
 
+Set `secret_mode` in the project-level `[mcp]` table. The default `legacy` preserves
+existing settings, including literal values. With `references`, every `env` and
+`headers` value must be a whole `${NAME}` reference. Headers also accept
+`Bearer ${NAME}`. The `onepassword` mode additionally supports
+`op://vault/item/field` for stdio. Review the
+<BaseLink href="/guides/mcp/">MCP guide</BaseLink> before enabling it.
+
 `mcp test` skips disabled servers in `--all` mode and refuses to run them by name.
 It omits configured HTTP headers and rejects URLs with credentials, queries or fragments.
 
