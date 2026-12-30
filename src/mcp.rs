@@ -2315,8 +2315,33 @@ mod windows_mcp_acl {
         }
     }
 
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    const ERROR_PATH_NOT_FOUND: u32 = 3;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_SHARING_VIOLATION: u32 = 32;
+    const SET_OWNER_ONLY_MAX_ATTEMPTS: usize = 5;
+
+    fn is_transient_acl_propagation_error(status: u32) -> bool {
+        matches!(
+            status,
+            ERROR_FILE_NOT_FOUND
+                | ERROR_PATH_NOT_FOUND
+                | ERROR_ACCESS_DENIED
+                | ERROR_SHARING_VIOLATION
+        )
+    }
+
     pub(super) fn set_owner_only(path: &Path) -> io::Result<()> {
         let sid = current_process_user_sid()?;
+        // Fast path: if the path already has the exact verified owner-only
+        // protected DACL, skip SetNamedSecurityInfoW. On directories,
+        // SetNamedSecurityInfoW walks descendant entries to reconcile
+        // inheritance and can race with concurrent operations in sibling
+        // project state directories under a shared local data root.
+        if verify_owner_only(path, &sid).is_ok() {
+            return Ok(());
+        }
+
         let sddl = super::render_owner_only_dacl(&sid)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let mut wide_sddl: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
@@ -2351,17 +2376,37 @@ mod windows_mcp_acl {
             {
                 return Err(api_error());
             }
-            let status = SetNamedSecurityInfoW(
-                wide_path.as_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                null_mut(),
-                null_mut(),
-                dacl,
-                null_mut(),
-            );
-            if status != 0 {
-                return Err(io::Error::from_raw_os_error(status as i32));
+            let mut last_status = 0;
+            for attempt in 0..SET_OWNER_ONLY_MAX_ATTEMPTS {
+                let status = SetNamedSecurityInfoW(
+                    wide_path.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    null_mut(),
+                    null_mut(),
+                    dacl,
+                    null_mut(),
+                );
+                if status == 0 {
+                    last_status = 0;
+                    break;
+                }
+                if verify_owner_only(path, &sid).is_ok() {
+                    return Ok(());
+                }
+                last_status = status;
+                if !is_transient_acl_propagation_error(status)
+                    || attempt + 1 == SET_OWNER_ONLY_MAX_ATTEMPTS
+                {
+                    return Err(io::Error::from_raw_os_error(status as i32));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10 * (attempt as u64 + 1)));
+                if verify_owner_only(path, &sid).is_ok() {
+                    return Ok(());
+                }
+            }
+            if last_status != 0 {
+                return Err(io::Error::from_raw_os_error(last_status as i32));
             }
         }
 

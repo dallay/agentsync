@@ -2369,4 +2369,86 @@ mod tests {
         assert!(second_store.lock_config_path(&destination).is_err());
         assert_eq!(fs::read_dir(external_lock_dir).unwrap().count(), 0);
     }
+
+    #[test]
+    fn concurrent_projects_sharing_data_root_persist_with_private_permissions() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let temp = TempDir::new().unwrap();
+        let data_root = temp.path().join("shared-local-data");
+        let thread_count = 8;
+        let barrier = Arc::new(Barrier::new(thread_count));
+        let mut handles = Vec::with_capacity(thread_count);
+
+        for idx in 0..thread_count {
+            let project_root = temp.path().join(format!("project-{idx}"));
+            fs::create_dir_all(&project_root).unwrap();
+            let data_root = data_root.clone();
+            let barrier = Arc::clone(&barrier);
+
+            handles.push(thread::spawn(move || {
+                let config_path = project_root.join(".agents/agentsync.toml");
+                barrier.wait();
+                for iter in 0..5 {
+                    let store = McpOwnershipStore::open_at(&project_root, &data_root).unwrap();
+                    let mut locked = store.lock().unwrap();
+                    let record = ManagedSymlinkRecord {
+                        agent_ids: BTreeSet::from(["gemini".to_string()]),
+                        expected_target: format!(".agents/AGENTS-{iter}.md"),
+                        pending_target: None,
+                        backup_identity: None,
+                        pending_backup_identity: None,
+                        legacy_backup_restore: false,
+                    };
+                    locked
+                        .append_managed_symlink_intent(
+                            &project_root,
+                            &config_path,
+                            "GEMINI.md",
+                            &record,
+                        )
+                        .unwrap();
+                    locked.persist().unwrap();
+                }
+            }));
+        }
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let agentsync_dir = data_root.join("agentsync");
+        let ownership_root = agentsync_dir.join("mcp-ownership");
+        let project_dirs: Vec<PathBuf> = fs::read_dir(&ownership_root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(project_dirs.len(), thread_count);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            for dir in std::iter::once(&agentsync_dir)
+                .chain(std::iter::once(&ownership_root))
+                .chain(project_dirs.iter())
+            {
+                assert_eq!(
+                    fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+                    0o700
+                );
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            for dir in std::iter::once(&agentsync_dir)
+                .chain(std::iter::once(&ownership_root))
+                .chain(project_dirs.iter())
+            {
+                crate::mcp::verify_restricted_permissions(dir).unwrap();
+            }
+        }
+    }
 }
