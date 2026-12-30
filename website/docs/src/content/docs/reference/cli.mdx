@@ -106,6 +106,52 @@ When using the `--wizard` flag, AgentSync will guide you through the same initia
 10. Run a post-init validation summary that warns if a selected skills target is configured with `symlink-contents` while the destination is already a directory symlink to `.agents/skills`
 11. Optionally create backups of original files (after user confirmation, only for files that were copied)
 
+**Non-destructive Merge Behavior**:
+If `.agents/agentsync.toml` already exists without `[agents.*]` sections (or only contains minimal agent scaffolds created by `agentsync import --apply`), `agentsync init` and `agentsync init --wizard` merge the missing template `[agents.*]` definitions into `.agents/agentsync.toml` while preserving all existing `[mcp_servers.*]` tables and comments. When `.agents/agentsync.toml` is already fully initialized and contains `[mcp_servers.*]` entries, `init` preserves the file and warns explicitly that `--force` would overwrite and erase imported MCP servers.
+
+---
+
+### `import`
+
+Discovers and imports native MCP server configurations from supported AI assistants (such as `.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`, `.codex/config.toml`, `.gemini/settings.json`, and `opencode.json`) into `.agents/agentsync.toml`.
+
+By default, `agentsync import` runs in **dry-run preview mode** and does not modify any files on disk. Pass `--apply` to write the merged `[mcp_servers.<name>]` entries into `.agents/agentsync.toml`. Source native MCP files are never modified or deleted.
+
+```bash
+agentsync import [OPTIONS]
+```
+
+**Options**:
+- `-t, --targets <TARGETS>`: Comma-separated MCP agent IDs to import (e.g., `claude,cursor`). Defaults to auto-discovering project-level native MCP config files.
+- `--dry-run`: Preview discovered MCP servers and diffs without writing to disk (default unless `--apply` is passed; conflicts with `--apply`).
+- `--apply`: Write merged `[mcp_servers.<name>]` entries into `.agents/agentsync.toml`.
+- `--on-conflict <POLICY>`: Conflict resolution policy for existing entries and cross-agent server name collisions: `keep` (default), `overwrite`, or `skip`.
+- `--json`: Emit machine-readable JSON output with per-agent counts and redacted server diffs.
+- `--redact-secrets[=<BOOL>]`: Replace plaintext secret literals with `${ENV_VAR}` placeholders when writing config (default: `true`). Pass `--redact-secrets=false` to keep literal values.
+- `-p, --project-root <PROJECT_ROOT>`: Project root directory (defaults to current working directory).
+
+**Onboarding Workflow (`import`, `init`, and `apply`)**:
+You can run `init` or `import` in either order:
+
+1. **`import` first, then `apply` (or `init`)**:
+   - Preview native MCP servers:
+     ```bash
+     agentsync import --targets claude,cursor
+     ```
+     The dry-run preview prints an exact follow-up `agentsync import --apply ...` command with your supplied flags preserved.
+   - Apply the import:
+     ```bash
+     agentsync import --apply --targets claude,cursor
+     ```
+     When `.agents/agentsync.toml` does not exist yet, `agentsync import --apply` creates it with both the imported `[mcp_servers.*]` tables and minimal enabled `[agents.<id>]` sections for each discovered agent target so a follow-up `agentsync apply` reconciles downstream MCP configs immediately.
+   - Optionally run `agentsync init` later to add `.agents/AGENTS.md` and full agent symlink templates — `init` merges the missing template `[agents.*]` sections non-destructively while keeping all imported `[mcp_servers.*]` entries intact.
+2. **`init` first, then `import`, then `apply`**:
+   - Run `agentsync init` (or `agentsync init --wizard`) to scaffold `.agents/agentsync.toml` and `.agents/AGENTS.md`.
+   - Run `agentsync import --apply` to merge existing native MCP servers into `.agents/agentsync.toml` while preserving comments and existing `[agents.*]` blocks.
+   - Run `agentsync apply` to generate symlinks and reconcile downstream MCP configurations.
+
+If `.agents/agentsync.toml` already exists with zero enabled `[agents.*]` targets, `agentsync import --apply` and `agentsync apply` emit a warning explaining that no downstream MCP configs will be synced until at least one `[agents.<id>]` target is enabled or `agentsync init` is run.
+
 ---
 
 ### `apply`

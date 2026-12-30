@@ -426,6 +426,12 @@ pub struct McpImportPlan {
     pub skipped_collisions: Vec<String>,
     /// Merge outcome (populated when applied, or projected during dry-run).
     pub merge_summary: TomlMergeSummary,
+    /// Agent target IDs scaffolded when creating `.agents/agentsync.toml` for the first time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scaffolded_agents: Vec<String>,
+    /// Whether the resulting config has at least one enabled `[agents.*]` target.
+    #[serde(skip)]
+    pub has_enabled_agent_targets: bool,
     /// Final resolved servers ready to merge into `agentsync.toml` (not serialized to prevent leaks).
     #[serde(skip)]
     pub resolved_servers: BTreeMap<String, McpServerConfig>,
@@ -1254,7 +1260,7 @@ pub fn plan_mcp_import(
         Config::default()
     };
 
-    plan_mcp_import_for_agents(
+    let mut plan = plan_mcp_import_for_agents(
         project_root,
         &agents,
         &config_path,
@@ -1262,7 +1268,20 @@ pub fn plan_mcp_import(
         on_conflict,
         dry_run,
         redact_secrets,
-    )
+    )?;
+
+    if !config_exists {
+        plan.scaffolded_agents = plan
+            .agents
+            .iter()
+            .filter(|agent| agent.servers_discovered > 0)
+            .map(|agent| agent.agent.clone())
+            .collect();
+    }
+    plan.has_enabled_agent_targets = existing_config.agents.values().any(|agent| agent.enabled)
+        || !plan.scaffolded_agents.is_empty();
+
+    Ok(plan)
 }
 
 struct CollisionTracker {
@@ -1519,6 +1538,8 @@ pub fn plan_mcp_import_for_agents(
         merged_modified: finalized.merged_modified,
         skipped_collisions: tracker.skipped_collision_names.into_iter().collect(),
         merge_summary: finalized.merge_summary,
+        scaffolded_agents: Vec::new(),
+        has_enabled_agent_targets: existing_config.agents.values().any(|agent| agent.enabled),
         resolved_servers: finalized.resolved_servers,
     })
 }
@@ -1864,6 +1885,45 @@ fn mcp_server_to_toml_table(config: &McpServerConfig) -> Table {
     table
 }
 
+/// Scaffold minimal enabled `[agents.<id>]` tables into a new TOML config using `toml_edit`.
+fn scaffold_agents_into_toml(existing_toml: &str, agent_ids: &[String]) -> Result<String> {
+    let mut doc = existing_toml
+        .parse::<DocumentMut>()
+        .context("Failed to parse agentsync.toml with toml_edit")?;
+
+    if agent_ids.is_empty() {
+        return Ok(doc.to_string());
+    }
+
+    if !doc.contains_key("source_dir") {
+        doc.insert("source_dir", toml_value("."));
+    }
+
+    let agents_entry = doc.entry("agents").or_insert_with(|| {
+        let mut tbl = Table::new();
+        tbl.set_implicit(true);
+        Item::Table(tbl)
+    });
+
+    let agents_table = agents_entry
+        .as_table_mut()
+        .context("[agents] in agentsync.toml must be a TOML table")?;
+
+    for agent_id in agent_ids {
+        if agents_table.contains_key(agent_id) {
+            continue;
+        }
+        let mut agent_table = Table::new();
+        agent_table.insert("enabled", toml_value(true));
+        if let Some(mcp_agent) = McpAgent::from_id(agent_id) {
+            agent_table.insert("description", toml_value(mcp_agent.name()));
+        }
+        agents_table.insert(agent_id, Item::Table(agent_table));
+    }
+
+    Ok(doc.to_string())
+}
+
 /// Apply a planned MCP import to `.agents/agentsync.toml` (or the active config file).
 ///
 /// Never deletes or modifies any source native MCP files.
@@ -1871,6 +1931,7 @@ pub fn apply_mcp_import(project_root: &Path, plan: &McpImportPlan) -> Result<Tom
     let canonical_root = canonicalize_project_root(project_root)?;
     let (config_path, config_exists) = resolve_project_config_path(project_root)?;
 
+    let creating_new_config = !config_exists;
     let existing_toml = if config_exists {
         // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- config_path is validated via resolve_project_config_path without following symlinks
         fs::read_to_string(&config_path)
@@ -1879,8 +1940,14 @@ pub fn apply_mcp_import(project_root: &Path, plan: &McpImportPlan) -> Result<Tom
         String::new()
     };
 
+    let base_toml = if creating_new_config && !plan.scaffolded_agents.is_empty() {
+        scaffold_agents_into_toml(&existing_toml, &plan.scaffolded_agents)?
+    } else {
+        existing_toml
+    };
+
     let (updated_toml, summary) =
-        merge_mcp_servers_into_toml(&existing_toml, &plan.resolved_servers, plan.on_conflict)?;
+        merge_mcp_servers_into_toml(&base_toml, &plan.resolved_servers, plan.on_conflict)?;
 
     if !summary.added.is_empty() || !summary.overwritten.is_empty() {
         let canonical_parent = ensure_project_parent_dir(&canonical_root, &config_path)?;
@@ -2777,6 +2844,8 @@ command = "existing-cmd"
             merged_modified: Vec::new(),
             skipped_collisions: Vec::new(),
             merge_summary: TomlMergeSummary::default(),
+            scaffolded_agents: Vec::new(),
+            has_enabled_agent_targets: false,
             resolved_servers: BTreeMap::from([(
                 "demo".to_string(),
                 McpServerConfig {
