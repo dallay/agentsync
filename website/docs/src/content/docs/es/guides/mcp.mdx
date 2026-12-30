@@ -233,3 +233,16 @@ enabled = true
    - crea los directorios padre necesarios antes de escribir.
 
 > **Recomendación:** usa la estrategia `merge` para evitar sorpresas: se conservan las entradas de servidores existentes que no aparecen en tu TOML.
+
+## Diagnóstico activo
+
+Revisa el proyecto y sus perfiles antes de dar permiso. Prueba primero un solo servidor.
+`agentsync mcp test demo --allow-http` permite conexiones directas incluso a redes privadas
+y localhost. Revisa también la ruta de la URL. No sigue redirecciones ni usa proxy o reintentos.
+Envía `initialize` y, tras validar la respuesta, `notifications/initialized` al mismo destino
+con la sesión recibida. SSE no es compatible. Un 401 o 403 indica que se rechazó la prueba anónima.
+
+`agentsync mcp test local --allow-spawn` ejecuta el comando con tus permisos, sus argumentos,
+`PATH` y el entorno configurado. Puede modificar archivos, acceder a la red o descargar paquetes.
+Al terminar se mata el grupo de procesos. Un proceso que se desvincule puede sobrevivir.
+Usa solo programas de confianza. La prueba no invoca herramientas MCP ni certifica el servidor.

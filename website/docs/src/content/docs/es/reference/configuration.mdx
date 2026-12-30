@@ -617,6 +617,9 @@ documentación oficial de Pi sobre [configuración](https://docs.pi.dev/latest/c
 
 ## MCP (Model Context Protocol)
 
+`mcp test` omite servidores desactivados en modo `--all` y rechaza su ejecución por nombre.
+No envía las cabeceras configuradas. Rechaza URLs con credenciales, consulta o fragmento.
+
 Usa `agentsync mcp search <id-registro> --propose <nombre-local>` para previsualizar un destino
 remoto desactivado. Revisa el dominio y los permisos antes de copiar la propuesta. Mantén
 `disabled = true` hasta aprobar la activación. Streamable HTTP se traduce a `type = "http"` y SSE a

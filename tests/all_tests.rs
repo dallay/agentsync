@@ -21,3 +21,5 @@ mod unit;
 
 #[path = "contracts/test_mcp_doctor.rs"]
 mod mcp_doctor_contract;
+#[path = "contracts/test_mcp_probe.rs"]
+mod mcp_probe_contract;

@@ -2,6 +2,8 @@
 
 ### Features
 
+* **mcp:** add opt-in HTTP and stdio initialization diagnostics with redacted JSON reports (#692)
+
 * **epic-686:** trusted, reproducible cross-agent configuration platform ([#686](https://github.com/dallay/agentsync/issues/686))
   * `agentsync audit` — static security analyzer for skills and plugins with credential detection, fetch-and-execute patterns, file traversal, and MCP privilege checks
   * `agentsync skill test` — offline skill quality validation with frontmatter, references, path escape, and bundle integrity checks
