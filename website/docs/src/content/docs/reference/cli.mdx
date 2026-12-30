@@ -821,6 +821,12 @@ this comparison. A match does not establish package integrity or ownership.
 
 ### `mcp test`
 
+With `mcp.secret_mode` set to `references` or `onepassword`, `apply --dry-run`
+validates references without resolving them. Unsupported bindings cause `apply`
+to exit 1. `doctor` checks for the `op` executable without running it. For servers with
+`env` or `headers` in these modes, an authorized `mcp test` reports
+`native_secret_binding_required`. Test the connection in the client.
+
 ```bash
 agentsync mcp test demo --allow-http
 agentsync mcp test local --allow-spawn --timeout 3

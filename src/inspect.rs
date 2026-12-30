@@ -598,15 +598,21 @@ fn resolve_mcp(
             }
         }
     }
-    let projected_servers = config
-        .mcp_servers
-        .iter()
-        .map(|(name, server)| {
-            let mut server = server.clone();
-            crate::secrets::unescape_mcp_server_escapes(&mut server);
-            (name.clone(), server)
-        })
-        .collect::<BTreeMap<_, _>>();
+    let mut projected_servers = match config.agents.get(agent_id) {
+        Some(settings) if config.mcp.secret_mode != crate::secrets::McpSecretMode::Legacy => {
+            config.project_servers(settings)
+        }
+        _ => config.mcp_servers.clone(),
+    };
+    if config.mcp.enabled {
+        config
+            .mcp
+            .secret_mode
+            .prepare(agent, &mut projected_servers)?;
+    }
+    for server in projected_servers.values_mut() {
+        crate::secrets::unescape_mcp_server_escapes(server);
+    }
     let projected = projected_servers
         .iter()
         .map(|(name, server)| (name.as_str(), server))
@@ -627,7 +633,12 @@ fn resolve_mcp(
         });
     }
     if config.mcp.enabled {
-        for (name, server) in &config.mcp_servers {
+        let declarations = if config.mcp.secret_mode == crate::secrets::McpSecretMode::Legacy {
+            &config.mcp_servers
+        } else {
+            &projected_servers
+        };
+        for (name, server) in declarations {
             let existing_equal = match (existing_servers.get(name), formatted_servers.get(name)) {
                 (Some(existing), Some(expected)) => {
                     normalized_mcp_value(existing) == normalized_mcp_value(expected)
@@ -778,6 +789,15 @@ fn append_plugin_mcp_servers(
                     continue;
                 }
                 let mut expected_server = item.server.clone();
+                if approved && !expected_server.disabled {
+                    config.mcp.secret_mode.check_plugin(&expected_server)?;
+                    if config.mcp.secret_mode != crate::secrets::McpSecretMode::Legacy {
+                        config
+                            .mcp
+                            .secret_mode
+                            .prepare_server(agent, &mut expected_server)?;
+                    }
+                }
                 crate::secrets::unescape_mcp_server_escapes(&mut expected_server);
                 let plugin_expected = formatter
                     .format_to_string(&BTreeMap::from([(item.name.as_str(), &expected_server)]))

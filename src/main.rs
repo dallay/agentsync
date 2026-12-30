@@ -763,6 +763,9 @@ fn handle_apply(args: ApplyArgs) -> Result<()> {
         }
         Err(error) => return Err(error),
     };
+    if !args.no_mcp {
+        config.validate_mcp_secrets(args.agents.as_deref())?;
+    }
     let adapter_reports = if args.dry_run {
         let selection = SyncOptions {
             agents: args.agents.clone(),

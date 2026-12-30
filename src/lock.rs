@@ -608,6 +608,7 @@ fn redact_mcp_secrets_for_lock(document: &mut toml::Value) {
                             crate::secrets::is_header_environment_reference(value)
                         } else {
                             crate::secrets::is_environment_reference(value)
+                                || crate::secrets::is_op_reference(value)
                         }
                     });
                     if !is_reference {

@@ -175,6 +175,55 @@ treat those files as sensitive and avoid committing or sharing them. Prefer `${E
 for sensitive values. CLI redaction applies to reports and diagnostics, not to generated provider
 files.
 
+### Opt-in secret references
+
+Review all servers and profiles before changing the project mode. For environment-only
+binding with Claude Code, use `secret_mode = "references"` and
+`env = { API_TOKEN = "${DEMO_TOKEN}" }`. To delegate to 1Password, use this example.
+
+```toml
+[mcp]
+secret_mode = "onepassword"
+
+[agents.claude]
+enabled = true
+
+[mcp_servers.demo]
+command = "demo-server"
+args = ["serve"]
+env = { API_TOKEN = "op://team/demo/token" }
+```
+
+| Target | Native environment | 1Password |
+| --- | --- | --- |
+| Claude Code | stdio `env` and HTTPS headers | stdio `env` only |
+| Codex CLI | Unsupported by this mode | stdio `env` only |
+| Other clients | Unsupported | Unsupported |
+
+In either strict mode disable the server on unsupported agents. Both reject
+literal map values, references in commands, arguments and URLs, and recognizable
+credentials in sensitive options. Arbitrary text cannot be reliably classified.
+Keep secrets out of paths, names and arguments. Header references require HTTPS
+without userinfo, query or fragment. Set variables in the client environment.
+[Claude Code](https://code.claude.com/docs/en/mcp) may leave missing references
+unexpanded or send empty values for certain protected credentials.
+
+For 1Password, install and authorize the CLI on the client machine. Use only
+`op://vault/item/field` or `op://vault/item/section/field` references on that
+server. Use ASCII letters, digits, dots, hyphens and underscores in each segment.
+The client starts [`op run`](https://developer.1password.com/docs/cli/reference/commands/run/)
+with `-- demo-server serve`. References travel in the environment. If the CLI
+is missing or access is denied, fix client permissions. There is no plaintext
+fallback. Plugin approval does not grant delegation.
+
+Reference identifiers remain in configuration and may disclose metadata.
+Review executable lookup, the server and the inherited environment. Limit vault
+permissions. The provider can resolve other inherited references. The server and
+descendants can read, log or cache values. AgentSync creates no value cache and
+cannot control client output. On Windows check `op.exe` lookup and user permissions.
+Generation does not test authentication. Strict mode does not remove prior values
+from backups, unmanaged files or Git history.
+
 ## Global Agents
 
 Some agents store their MCP configuration in a global (user-level) location rather than in the project directory. AgentSync calls these **global agents**.
