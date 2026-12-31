@@ -243,7 +243,7 @@ impl MarketplaceTransport for GitHubMarketplaceTransport {
         };
         let archive = format!("https://codeload.github.com/{repository}/zip/{revision}");
         let response = fetch(&client, &archive, token.as_deref(), None).await?;
-        let temp = crate::skills::install::unpack_zip_response(response)
+        let temp = crate::skills::install::unpack_marketplace_zip_response(response)
             .await
             .map_err(|_| anyhow!("failed to unpack GitHub marketplace archive"))?;
         Ok(ResolvedMarketplaceSource {
@@ -321,7 +321,7 @@ async fn search_with_transport<T: MarketplaceTransport>(
         unsupported.sort();
         results.push(MarketplaceSearchResult {
             name: plugin.name,
-            version: plugin.version,
+            version: preview.version.clone().or(plugin.version),
             publisher: catalog.publisher.clone(),
             marketplace_path: plugin.source,
             components: MarketplaceComponentPreview {
@@ -535,6 +535,13 @@ pub fn parse_catalog(content: &str) -> Result<Catalog> {
             required_text(owner.get("name"), "marketplace owner name")
         })
         .transpose()?;
+    ensure!(
+        object
+            .get("metadata")
+            .and_then(Value::as_object)
+            .is_none_or(|metadata| !metadata.contains_key("pluginRoot")),
+        "marketplace metadata.pluginRoot is not supported"
+    );
     let plugins = object
         .get("plugins")
         .and_then(Value::as_array)
@@ -863,6 +870,19 @@ mod tests {
     }
 
     #[test]
+    fn rejects_catalog_plugin_root() {
+        let content = r#"{"metadata":{"pluginRoot":"./plugins"},"plugins":[
+            {"name":"formatter","source":"formatter"}
+        ]}"#;
+
+        let error = parse_catalog(content).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "marketplace metadata.pluginRoot is not supported"
+        );
+    }
+
+    #[test]
     fn rejects_duplicate_json_object_keys() {
         for content in [
             r#"{"plugins":[],"plugins":[{"name":"toolkit","source":"./toolkit"}]}"#,
@@ -981,6 +1001,63 @@ mod tests {
         let text = super::render_text(&report);
         assert!(text.contains("Compatible: review"));
         assert!(text.contains("Approval required: safe-fixture"));
+    }
+
+    #[tokio::test]
+    async fn search_reports_package_lsp_and_prefers_package_versions() {
+        let root = TempDir::new().unwrap();
+        let catalog = root.path().join(".claude-plugin");
+        fs::create_dir(&catalog).unwrap();
+        fs::write(
+            catalog.join("marketplace.json"),
+            r#"{"plugins":[
+                {"name":"tool-file","source":"./file","version":"1.0.0"},
+                {"name":"tool-manifest","source":"./manifest","version":"2.0.0"},
+                {"name":"tool-manifest-no-fallback","source":"./manifest"}
+            ]}"#,
+        )
+        .unwrap();
+        let file_package = root.path().join("file");
+        fs::create_dir(&file_package).unwrap();
+        fs::write(
+            file_package.join(".lsp.json"),
+            r#"{"rust":{"command":"rust-analyzer"}}"#,
+        )
+        .unwrap();
+        let manifest_dir = root.path().join("manifest/.claude-plugin");
+        fs::create_dir_all(&manifest_dir).unwrap();
+        fs::write(
+            manifest_dir.join("plugin.json"),
+            r#"{"version":"3.0.0","lspServers":{"rust":{"command":"rust-analyzer"}}}"#,
+        )
+        .unwrap();
+
+        let report = search_with_transport(
+            "tool",
+            "https://github.com/example/plugin-marketplace",
+            "main",
+            &FixtureTransport {
+                root: root.path().to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let expected = [
+            ("tool-file", "1.0.0", ".lsp.json"),
+            ("tool-manifest", "3.0.0", "plugin.json:lspServers"),
+            (
+                "tool-manifest-no-fallback",
+                "3.0.0",
+                "plugin.json:lspServers",
+            ),
+        ];
+        assert_eq!(report.results.len(), expected.len());
+        for (result, (name, version, lsp)) in report.results.iter().zip(expected) {
+            assert_eq!(result.name, name);
+            assert_eq!(result.version.as_deref(), Some(version));
+            assert_eq!(result.components.unsupported, [lsp]);
+        }
     }
 
     #[test]

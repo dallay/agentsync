@@ -776,17 +776,18 @@ El catálogo debe declarar un arreglo `plugins` con nombres únicos y rutas loca
 Los paquetes que comparten `./` pueden seleccionar skills mediante un arreglo
 `skills` con rutas `./skills/<nombre>`. Si falta una de ellas, falla la vista previa.
 Los hooks y servidores MCP declarados directamente en el catálogo se indican como
-incompatibles. Se rechazan paquetes de origen remoto, catálogos múltiples y
-redirecciones HTTP. Si el repositorio se movió, usa su URL actual. La identidad
-del publicador procede del catálogo y no se verifica.
+incompatibles. Se rechazan paquetes de origen remoto, catálogos múltiples,
+`metadata.pluginRoot` y redirecciones HTTP. Si el repositorio se movió, usa su URL
+actual. La identidad del publicador procede del catálogo y no se verifica.
 
 La salida predeterminada es texto. Usa `--json` para obtener JSON determinista de
 esquema 1. El informe incluye `query`, `source`, `requested_ref`, `resolved_revision`,
 `warnings` y `results`. Cada resultado incluye `name`, `version`, `publisher`,
-`marketplace_path` y `components`. El publicador solo se obtiene de `owner.name`; si
-falta, el valor JSON es `null` y se emite una advertencia. `components` separa las
-skills compatibles, los servidores MCP que requieren aprobación y los componentes
-no compatibles. Un arreglo `results` vacío indica que no hubo coincidencias. Se
+`marketplace_path` y `components`. Si el catálogo omite `owner`,
+`publisher` es `null` y el informe incluye una advertencia. Si incluye `owner`, este
+debe contener un `name` válido o el catálogo no pasa la validación. `components`
+separa las skills compatibles, los servidores MCP que requieren aprobación y los
+componentes no compatibles. Un arreglo `results` vacío indica que no hubo coincidencias. Se
 rechazan claves JSON duplicadas, nombres de paquetes repetidos, entradas malformadas
 y rutas inseguras.
 

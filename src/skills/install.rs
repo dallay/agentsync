@@ -1071,13 +1071,13 @@ async fn fetch_remote_data(
     Ok((FetchedSource::Archive(data), ext))
 }
 
-/// Unpack a caller-validated ZIP response using the normal installation limits.
-pub(crate) async fn unpack_zip_response(
+/// Unpack a marketplace ZIP response using the normal installation limits.
+pub(crate) async fn unpack_marketplace_zip_response(
     resp: reqwest::Response,
 ) -> Result<TempDir, SkillInstallError> {
     let tmp = TempDir::new().map_err(SkillInstallError::Io)?;
     let data = download_archive(resp, tmp.path()).await?;
-    unpack_zip(std::io::Cursor::new(data), tmp.path(), None)?;
+    unpack_zip_with_policy(std::io::Cursor::new(data), tmp.path(), None, true)?;
     Ok(tmp)
 }
 
@@ -1237,6 +1237,15 @@ fn unpack_zip(
     dest: &std::path::Path,
     subpath: Option<&str>,
 ) -> Result<(), SkillInstallError> {
+    unpack_zip_with_policy(reader, dest, subpath, false)
+}
+
+fn unpack_zip_with_policy(
+    reader: impl std::io::Read + std::io::Seek,
+    dest: &std::path::Path,
+    subpath: Option<&str>,
+    reject_symlinked_manifests: bool,
+) -> Result<(), SkillInstallError> {
     let mut zip = ZipArchive::new(reader).map_err(SkillInstallError::ZipArchive)?;
 
     if zip.len() > MAX_ARCHIVE_ENTRIES {
@@ -1270,6 +1279,24 @@ fn unpack_zip(
         }
 
         let outpath = dest.join(final_rel_path);
+        if reject_symlinked_manifests
+            && file.is_symlink()
+            && outpath
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    let name = if cfg!(windows) {
+                        name.trim_end_matches([' ', '.'])
+                    } else {
+                        name
+                    };
+                    name.eq_ignore_ascii_case("SKILL.md")
+                })
+        {
+            return Err(SkillInstallError::Other(
+                "marketplace archive contains a symlinked SKILL.md manifest".into(),
+            ));
+        }
         if file.is_dir() {
             std::fs::create_dir_all(&outpath).map_err(SkillInstallError::Io)?;
         } else {
@@ -1981,6 +2008,28 @@ mod tests {
             std::fs::read_to_string(dest.path().join("SKILL.md")).unwrap(),
             "name: my-skill"
         );
+    }
+
+    #[test]
+    fn test_unpack_zip_marketplace_rejects_symlinked_skill_manifest() {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file("archive/README.md", FileOptions::<()>::default())
+            .unwrap();
+        zip.add_symlink(
+            "archive/plugin/skills/example/SKILL.md",
+            "manifest.md",
+            FileOptions::<()>::default(),
+        )
+        .unwrap();
+        let zip = zip.finish().unwrap().into_inner();
+        let dest = tempfile::tempdir().unwrap();
+
+        let error = unpack_zip_with_policy(Cursor::new(&zip), dest.path(), None, true).unwrap_err();
+        assert!(error.to_string().contains("symlinked SKILL.md"));
+        assert!(!dest.path().join("plugin/skills/example/SKILL.md").exists());
+
+        unpack_zip(Cursor::new(&zip), dest.path(), None).unwrap();
+        assert!(dest.path().join("plugin/skills/example/SKILL.md").is_file());
     }
 
     #[test]

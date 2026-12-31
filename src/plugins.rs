@@ -1977,7 +1977,7 @@ fn discover_plugin(root: &Path, marketplace: &str, plugin_name: &str) -> Result<
 }
 
 pub(crate) struct PluginComponents {
-    version: Option<String>,
+    pub(crate) version: Option<String>,
     pub(crate) skills: Vec<DiscoveredSkill>,
     pub(crate) mcp_servers: BTreeMap<String, McpServerConfig>,
     pub(crate) unsupported_components: Vec<String>,
@@ -2023,22 +2023,29 @@ pub(crate) fn read_plugin_components(
     };
 
     let mut unsupported_components = BTreeSet::new();
-    for component in ["agents", "commands", "hooks", "lsp", "apps"] {
+    let conventional_components = ["agents", "commands", "hooks", "lsp", "apps"];
+    for component in conventional_components {
         if plugin_root.join(component).exists() {
             unsupported_components.insert(component.to_string());
         }
-        if plugin_manifest
-            .as_ref()
-            .is_some_and(|manifest| manifest.get(component).is_some())
-        {
-            unsupported_components.insert(format!("plugin.json:{component}"));
-        }
     }
-    if plugin_manifest
-        .as_ref()
-        .is_some_and(|manifest| manifest.get("mcpServers").is_some())
-    {
-        unsupported_components.insert("plugin.json:mcpServers".to_string());
+    match fs::symlink_metadata(plugin_root.join(".lsp.json")) {
+        Ok(metadata) if metadata.is_file() => {
+            unsupported_components.insert(".lsp.json".to_string());
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("failed to inspect plugin .lsp.json"),
+    }
+    if let Some(manifest) = &plugin_manifest {
+        for component in conventional_components
+            .into_iter()
+            .chain(["lspServers", "mcpServers"])
+        {
+            if manifest.get(component).is_some() {
+                unsupported_components.insert(format!("plugin.json:{component}"));
+            }
+        }
     }
 
     let skills = discover_skills(&plugin_root)?;

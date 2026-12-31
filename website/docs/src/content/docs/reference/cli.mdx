@@ -872,16 +872,18 @@ The catalog must declare a `plugins` array with unique names and local package
 paths. Packages sharing `./` can select individual skills with a `skills` array of
 `./skills/<name>` paths. Missing selections fail the preview. Inline hooks and
 inline MCP definitions are reported as unsupported. Remote package descriptors,
-multiple catalogs and HTTP redirects are rejected. If a repository moved, use its
-current URL. The publisher is self-declared and does not establish trust.
+multiple catalogs, `metadata.pluginRoot` and HTTP redirects are rejected. If a
+repository moved, use its current URL. The publisher is self-declared and does not
+establish trust.
 
 Text is the default output. Use `--json` for deterministic JSON schema version 1.
 The report includes `query`, `source`, `requested_ref`, `resolved_revision`,
 `warnings` and `results`. Each result includes `name`, `version`, `publisher`,
-`marketplace_path` and `components`. The publisher comes only from `owner.name`; a
-missing publisher is `null` and produces a warning. `components` separates compatible
-skills, MCP servers requiring approval and unsupported components. An empty `results`
-array means that no package matched. Duplicate JSON keys, duplicate package names,
+`marketplace_path` and `components`. If the catalog omits `owner`,
+`publisher` is `null` and the report includes a warning. If `owner` is present, it
+must contain a valid `name` or catalog validation fails. `components` separates
+compatible skills, MCP servers requiring approval and unsupported components. An empty
+`results` array means that no package matched. Duplicate JSON keys, duplicate package names,
 malformed entries and unsafe package paths are rejected.
 
 This command is read-only. It does not install packages, approve MCP servers, run
