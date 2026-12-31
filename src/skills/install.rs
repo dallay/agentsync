@@ -1049,8 +1049,6 @@ async fn fetch_remote_data(
     tmp_path: &std::path::Path,
     bearer_token: Option<&str>,
 ) -> Result<(FetchedSource, String), SkillInstallError> {
-    const MAX_DOWNLOAD_SIZE: u64 = 100 * 1024 * 1024; // 100 MB
-
     // SECURITY: Extension from URL path only (query/fragment stripped).
     // Previous `rsplit('.')` on the raw URL turned `archive.zip?token=x`
     // into ext `zip?token=x` → spurious "unknown archive format".
@@ -1068,6 +1066,26 @@ async fn fetch_remote_data(
         .await?
         .error_for_status()
         .map_err(SkillInstallError::Network)?;
+
+    let data = download_archive(resp, tmp_path).await?;
+    Ok((FetchedSource::Archive(data), ext))
+}
+
+/// Unpack a caller-validated ZIP response using the normal installation limits.
+pub(crate) async fn unpack_zip_response(
+    resp: reqwest::Response,
+) -> Result<TempDir, SkillInstallError> {
+    let tmp = TempDir::new().map_err(SkillInstallError::Io)?;
+    let data = download_archive(resp, tmp.path()).await?;
+    unpack_zip(std::io::Cursor::new(data), tmp.path(), None)?;
+    Ok(tmp)
+}
+
+async fn download_archive(
+    resp: reqwest::Response,
+    tmp_path: &std::path::Path,
+) -> Result<Vec<u8>, SkillInstallError> {
+    const MAX_DOWNLOAD_SIZE: u64 = 100 * 1024 * 1024; // 100 MB
 
     // Check Content-Length header if available
     if let Some(content_length) = resp.content_length()
@@ -1106,7 +1124,7 @@ async fn fetch_remote_data(
         .await
         .map_err(SkillInstallError::Io)?;
     let _ = tokio::fs::remove_file(&download_path).await;
-    Ok((FetchedSource::Archive(data), ext))
+    Ok(data)
 }
 
 async fn fetch_remote_response(

@@ -1649,8 +1649,8 @@ impl ResolvedSource {
 }
 
 #[derive(Debug, Clone)]
-struct DiscoveredSkill {
-    id: String,
+pub(crate) struct DiscoveredSkill {
+    pub(crate) id: String,
     path: PathBuf,
     relative_path: String,
     content_sha256: String,
@@ -1956,7 +1956,39 @@ fn discover_plugin(root: &Path, marketplace: &str, plugin_name: &str) -> Result<
         })
         .ok_or_else(|| anyhow::anyhow!("plugin entry has no local source: {plugin_name}"))?;
     let relative_plugin_path = normalize_relative_path(&source_path)?;
-    let plugin_root = root.join(&relative_plugin_path);
+    let components = read_plugin_components(root, &relative_plugin_path)?;
+    let version = components.version.or_else(|| {
+        entry
+            .get("version")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    });
+
+    let content_sha256 = hash_tree(&root.join(&relative_plugin_path))?;
+    Ok(DiscoveredPlugin {
+        version,
+        plugin_path: relative_plugin_path,
+        marketplace_manifest: manifest_path,
+        content_sha256,
+        skills: components.skills,
+        mcp_servers: components.mcp_servers,
+        unsupported_components: components.unsupported_components,
+    })
+}
+
+pub(crate) struct PluginComponents {
+    version: Option<String>,
+    pub(crate) skills: Vec<DiscoveredSkill>,
+    pub(crate) mcp_servers: BTreeMap<String, McpServerConfig>,
+    pub(crate) unsupported_components: Vec<String>,
+}
+
+pub(crate) fn read_plugin_components(
+    root: &Path,
+    relative_plugin_path: &str,
+) -> Result<PluginComponents> {
+    validate_relative_path(relative_plugin_path)?;
+    let plugin_root = root.join(relative_plugin_path);
     let plugin_metadata = fs::symlink_metadata(&plugin_root)
         .with_context(|| format!("plugin source is not accessible: {}", plugin_root.display()))?;
     ensure!(
@@ -2015,19 +2047,9 @@ fn discover_plugin(root: &Path, marketplace: &str, plugin_name: &str) -> Result<
         .as_ref()
         .and_then(|manifest| manifest.get("version"))
         .and_then(Value::as_str)
-        .map(str::to_string)
-        .or_else(|| {
-            entry
-                .get("version")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        });
-
-    Ok(DiscoveredPlugin {
+        .map(str::to_string);
+    Ok(PluginComponents {
         version,
-        plugin_path: relative_plugin_path,
-        marketplace_manifest: manifest_path,
-        content_sha256: hash_tree(&plugin_root)?,
         skills,
         mcp_servers,
         unsupported_components: unsupported_components.into_iter().collect(),

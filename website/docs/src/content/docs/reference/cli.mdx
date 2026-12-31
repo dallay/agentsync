@@ -854,6 +854,44 @@ Supply 64 lowercase hex digits from an independently trusted source to check
 the exact lock bytes, including line endings. `digest_checked` refers only to
 this comparison. A match does not establish package integrity or ownership.
 
+### `apm marketplace search`
+
+```bash
+agentsync apm marketplace search engineering --source https://github.com/example/marketplace --ref main
+agentsync apm marketplace search engineering --source https://github.com/example/marketplace --ref main --json
+```
+
+Search package names in an explicitly selected GitHub marketplace. Each invocation
+requires an HTTPS GitHub repository URL and a branch, tag or full commit in `--ref`.
+`HEAD` is not accepted. The command resolves the requested ref to a full commit SHA
+and reads `marketplace.json` from `.agents/plugins/marketplace.json` or
+`.claude-plugin/marketplace.json`. It does not use marketplace aliases from project
+configuration. The query is a case-insensitive substring of the package name.
+
+The catalog must declare a `plugins` array with unique names and local package
+paths. Packages sharing `./` can select individual skills with a `skills` array of
+`./skills/<name>` paths. Missing selections fail the preview. Inline hooks and
+inline MCP definitions are reported as unsupported. Remote package descriptors,
+multiple catalogs and HTTP redirects are rejected. If a repository moved, use its
+current URL. The publisher is self-declared and does not establish trust.
+
+Text is the default output. Use `--json` for deterministic JSON schema version 1.
+The report includes `query`, `source`, `requested_ref`, `resolved_revision`,
+`warnings` and `results`. Each result includes `name`, `version`, `publisher`,
+`marketplace_path` and `components`. The publisher comes only from `owner.name`; a
+missing publisher is `null` and produces a warning. `components` separates compatible
+skills, MCP servers requiring approval and unsupported components. An empty `results`
+array means that no package matched. Duplicate JSON keys, duplicate package names,
+malformed entries and unsafe package paths are rejected.
+
+This command is read-only. It does not install packages, approve MCP servers, run
+package scripts, or change configuration or lockfiles. The catalog limit is 256 KiB.
+The archive download limit is 100 MiB; extraction is limited to 10,000 entries and
+500 MiB uncompressed. Set `GITHUB_TOKEN` in the environment when GitHub access needs
+authentication; do not put credentials in `--source`. The token is not included in
+the report or diagnostics.
+`apm inspect` and `apm inspect --lock` remain offline.
+
 ### `mcp test`
 
 In `references` and `onepassword` modes, `apply --dry-run` checks references without
