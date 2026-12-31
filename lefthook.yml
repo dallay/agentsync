@@ -11,6 +11,29 @@ pre-commit:
     cargo-clippy:
       run: cargo clippy --all-targets --all-features -- -D warnings
       # make sure code compiles cleanly
+    biome-check:
+      glob:
+        - "*.{js,mjs,cjs,jsx,ts,mts,cts,tsx,json,jsonc,css,astro}"
+        - "**/*.{js,mjs,cjs,jsx,ts,mts,cts,tsx,json,jsonc,css,astro}"
+      run: pnpm run biome:check
+      # runs root Biome check so biome.json ignore rules apply consistently
+    npm-typecheck:
+      glob:
+        - "npm/agentsync/**"
+        - "pnpm-lock.yaml"
+      run: pnpm --filter @dallay/agentsync run test
+      # typechecks and tests the npm wrapper package
+    mcp-docs-check:
+      glob:
+        - "src/mcp.rs"
+        - "tests/mcp_documentation.rs"
+        - "README.md"
+        - "npm/agentsync/README.md"
+        - ".agents/sdd/specs/mcp-generation/spec.md"
+        - "website/docs/src/content/docs/guides/mcp.mdx"
+        - "docs/guides/mcp.mdx"
+      run: cargo test --test mcp_documentation
+      # validates canonical MCP documentation across governed files
 
 pre-push:
   parallel: false
@@ -18,3 +41,16 @@ pre-push:
     cargo-test:
       run: cargo test --all-features
       # Runs the Rust test suite before push
+    npm-build:
+      glob:
+        - "npm/agentsync/**"
+        - "pnpm-lock.yaml"
+      run: pnpm --filter @dallay/agentsync run build
+      # builds the npm wrapper package before push
+    docs-build:
+      glob:
+        - "website/docs/**"
+        - "docs/**"
+        - "pnpm-lock.yaml"
+      run: pnpm run docs:build
+      # builds the Astro documentation site before push
