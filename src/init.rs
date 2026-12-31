@@ -3,9 +3,13 @@
 //! Provides default configuration templates for new projects and interactive wizard.
 
 use anyhow::{Context, Result};
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::ambient_authority;
+use cap_std::fs::{Dir as CapabilityDir, OpenOptions as CapabilityOpenOptions};
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use crate::config::{Config, SyncType, TargetConfig};
@@ -605,65 +609,597 @@ pub const DEFAULT_AGENTS_MD: &str = r#"# AI Agent Instructions
 <!-- Describe your testing approach -->
 "#;
 
-fn create_directory_if_missing(directory: &Path) -> Result<()> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryState {
+    Missing,
+    RegularFile,
+    Directory,
+    Symlink,
+    Other,
+}
+
+struct ScopedDir {
+    dir: CapabilityDir,
+    rel_path: PathBuf,
+    display_path: PathBuf,
+}
+
+fn relative_normal_components(rel_path: &Path) -> Result<Vec<&OsStr>> {
+    let mut parts = Vec::new();
+    for component in rel_path.components() {
+        match component {
+            Component::Normal(part) => parts.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                anyhow::bail!(
+                    "Refusing out-of-root path '{}': path must stay within project root",
+                    rel_path.display()
+                );
+            }
+        }
+    }
+    Ok(parts)
+}
+
+fn split_rel_parent_and_name(rel_path: &Path) -> Result<(PathBuf, &OsStr)> {
+    let parts = relative_normal_components(rel_path)?;
+    let (name, parent_parts) = parts.split_last().ok_or_else(|| {
+        anyhow::anyhow!(
+            "Refusing empty destination path '{}': expected a relative file or directory name",
+            rel_path.display()
+        )
+    })?;
+    let mut parent = PathBuf::new();
+    for part in parent_parts {
+        parent.push(part);
+    }
+    Ok((parent, *name))
+}
+
+fn validate_single_name(name: &OsStr) -> Result<()> {
+    let mut components = Path::new(name).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => anyhow::bail!(
+            "Refusing unsafe entry name '{}': expected a single relative path component",
+            Path::new(name).display()
+        ),
+    }
+}
+
+impl ScopedDir {
+    fn open_project_root(project_root: &Path) -> Result<Self> {
+        let dir = CapabilityDir::open_ambient_dir(project_root, ambient_authority()).with_context(
+            || {
+                format!(
+                    "Failed to open project root directory: {}",
+                    project_root.display()
+                )
+            },
+        )?;
+        Ok(Self {
+            dir,
+            rel_path: PathBuf::new(),
+            display_path: project_root.to_path_buf(),
+        })
+    }
+
+    fn try_clone(&self) -> Result<Self> {
+        Ok(Self {
+            dir: self.dir.try_clone().with_context(|| {
+                format!(
+                    "Failed to clone directory handle for '{}'",
+                    self.display_path.display()
+                )
+            })?,
+            rel_path: self.rel_path.clone(),
+            display_path: self.display_path.clone(),
+        })
+    }
+
+    fn child_rel_path(&self, name: &OsStr) -> PathBuf {
+        self.rel_path.join(name)
+    }
+
+    fn child_display_path(&self, name: &OsStr) -> PathBuf {
+        self.display_path.join(name)
+    }
+
+    fn inspect_entry(&self, name: &OsStr) -> Result<EntryState> {
+        validate_single_name(name)?;
+        match self.dir.symlink_metadata(name) {
+            Ok(meta) if meta.file_type().is_symlink() => Ok(EntryState::Symlink),
+            Ok(meta) if meta.is_file() => Ok(EntryState::RegularFile),
+            Ok(meta) if meta.is_dir() => Ok(EntryState::Directory),
+            Ok(_) => Ok(EntryState::Other),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(EntryState::Missing),
+            Err(err) => Err(err).with_context(|| {
+                format!(
+                    "Failed to inspect '{}'",
+                    self.child_rel_path(name).display()
+                )
+            }),
+        }
+    }
+
+    fn ensure_subdir(&self, rel_path: &Path) -> Result<(Self, bool)> {
+        let parts = relative_normal_components(rel_path)?;
+        let target_display = self.display_path.join(rel_path);
+        let mut current = self.try_clone()?;
+        let mut created_leaf = false;
+
+        for name in parts {
+            let next_rel = current.child_rel_path(name);
+            let next_display = current.child_display_path(name);
+            match current.inspect_entry(name)? {
+                EntryState::Symlink => {
+                    anyhow::bail!(
+                        "Refusing to follow symlink at '{}' while ensuring '{}': init directory operations must stay within project root",
+                        next_rel.display(),
+                        target_display.display()
+                    );
+                }
+                EntryState::Directory => {
+                    created_leaf = false;
+                }
+                EntryState::RegularFile | EntryState::Other => {
+                    anyhow::bail!(
+                        "Refusing to use non-directory '{}' while creating directory '{}'",
+                        next_rel.display(),
+                        target_display.display()
+                    );
+                }
+                EntryState::Missing => match current.dir.create_dir(name) {
+                    Ok(()) => created_leaf = true,
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                        created_leaf = false;
+                    }
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!(
+                                "Failed to create directory '{}' ({})",
+                                next_rel.display(),
+                                target_display.display()
+                            )
+                        });
+                    }
+                },
+            }
+
+            let opened = current.dir.open_dir_nofollow(name).with_context(|| {
+                format!(
+                    "Refusing unsafe directory '{}' while ensuring '{}': symlinks and out-of-root targets are not allowed",
+                    next_rel.display(),
+                    target_display.display()
+                )
+            })?;
+            current = Self {
+                dir: opened,
+                rel_path: next_rel,
+                display_path: next_display,
+            };
+        }
+
+        Ok((current, created_leaf))
+    }
+
+    fn open_subdir_nofollow(&self, rel_path: &Path) -> Result<Self> {
+        let parts = relative_normal_components(rel_path)?;
+        let mut current = self.try_clone()?;
+        for name in parts {
+            let next_rel = current.child_rel_path(name);
+            let next_display = current.child_display_path(name);
+            match current.inspect_entry(name)? {
+                EntryState::Symlink => {
+                    anyhow::bail!(
+                        "Refusing to follow symlink at '{}': init directory operations must stay within project root",
+                        next_rel.display()
+                    );
+                }
+                EntryState::Directory => {}
+                EntryState::Missing => {
+                    anyhow::bail!("Directory '{}' does not exist", next_rel.display());
+                }
+                EntryState::RegularFile | EntryState::Other => {
+                    anyhow::bail!(
+                        "Refusing to open non-directory '{}' as a directory",
+                        next_rel.display()
+                    );
+                }
+            }
+            let opened = current.dir.open_dir_nofollow(name).with_context(|| {
+                format!(
+                    "Refusing unsafe directory '{}': symlinks and out-of-root targets are not allowed",
+                    next_rel.display()
+                )
+            })?;
+            current = Self {
+                dir: opened,
+                rel_path: next_rel,
+                display_path: next_display,
+            };
+        }
+        Ok(current)
+    }
+
+    fn read_file_to_string_nofollow(&self, name: &OsStr) -> Result<String> {
+        validate_single_name(name)?;
+        let rel = self.child_rel_path(name);
+        let mut options = CapabilityOpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No);
+        let mut file = self.dir.open_with(name, &options).with_context(|| {
+            format!(
+                "Refusing or failed to read '{}' without following symlinks",
+                rel.display()
+            )
+        })?;
+        let mut content = String::new();
+        file.read_to_string(&mut content)
+            .with_context(|| format!("Failed to read '{}'", rel.display()))?;
+        Ok(content)
+    }
+
+    fn write_file_nofollow(&self, name: &OsStr, bytes: &[u8], force: bool) -> Result<()> {
+        validate_single_name(name)?;
+        let rel = self.child_rel_path(name);
+        match self.inspect_entry(name)? {
+            EntryState::Symlink => {
+                anyhow::bail!(
+                    "Refusing to write to symlink '{}': destination must be a regular file inside project root",
+                    rel.display()
+                );
+            }
+            EntryState::Directory => {
+                anyhow::bail!(
+                    "Refusing to overwrite directory '{}' with a file",
+                    rel.display()
+                );
+            }
+            EntryState::Other => {
+                anyhow::bail!(
+                    "Refusing to overwrite non-regular entry '{}' with a file",
+                    rel.display()
+                );
+            }
+            EntryState::RegularFile if !force => {
+                anyhow::bail!(
+                    "Refusing to overwrite existing file '{}' without --force",
+                    rel.display()
+                );
+            }
+            EntryState::Missing | EntryState::RegularFile => {}
+        }
+
+        let mut options = CapabilityOpenOptions::new();
+        options.write(true).follow(FollowSymlinks::No);
+        if force {
+            options.create(true).truncate(true);
+        } else {
+            options.create_new(true);
+        }
+
+        let mut file = self.dir.open_with(name, &options).with_context(|| {
+            format!(
+                "Refusing or failed to write '{}' without following symlinks",
+                rel.display()
+            )
+        })?;
+        file.write_all(bytes)
+            .with_context(|| format!("Failed to write '{}'", rel.display()))?;
+        Ok(())
+    }
+}
+
+fn ensure_writable_managed_file_state(
+    agents_dir: &ScopedDir,
+    file_name: &OsStr,
+) -> Result<EntryState> {
+    let state = agents_dir.inspect_entry(file_name)?;
+    let rel = agents_dir.child_rel_path(file_name);
+    match state {
+        EntryState::Missing | EntryState::RegularFile => Ok(state),
+        EntryState::Symlink => {
+            anyhow::bail!(
+                "Refusing to use symlink '{}': destination must be a regular file inside project root",
+                rel.display()
+            );
+        }
+        EntryState::Directory => {
+            anyhow::bail!(
+                "Refusing to overwrite directory '{}' with a file",
+                rel.display()
+            );
+        }
+        EntryState::Other => {
+            anyhow::bail!(
+                "Refusing to overwrite non-regular entry '{}' with a file",
+                rel.display()
+            );
+        }
+    }
+}
+
+fn create_directory_if_missing_in(parent: &ScopedDir, rel_path: &Path) -> Result<ScopedDir> {
     use colored::Colorize;
 
-    if !directory.exists() {
-        fs::create_dir_all(directory)
-            .with_context(|| format!("Failed to create directory: {}", directory.display()))?;
+    let (dir, created) = parent.ensure_subdir(rel_path)?;
+    if created {
         println!(
             "  {} Created directory: {}",
             "✔".green(),
-            directory.display()
+            dir.display_path.display()
         );
     }
 
+    Ok(dir)
+}
+
+#[cfg(test)]
+fn create_directory_if_missing(directory: &Path) -> Result<()> {
+    let mut existing_ancestor = directory;
+    let mut rel_parts = Vec::new();
+    while !existing_ancestor.is_dir() {
+        let Some(name) = existing_ancestor.file_name() else {
+            anyhow::bail!("Failed to create directory: {}", directory.display());
+        };
+        rel_parts.push(name);
+        let Some(parent) = existing_ancestor.parent() else {
+            anyhow::bail!("Failed to create directory: {}", directory.display());
+        };
+        existing_ancestor = parent;
+    }
+    let root = ScopedDir::open_project_root(existing_ancestor)?;
+    let mut rel_path = PathBuf::new();
+    for part in rel_parts.into_iter().rev() {
+        rel_path.push(part);
+    }
+    create_directory_if_missing_in(&root, &rel_path)?;
     Ok(())
+}
+
+fn has_mcp_servers_entries(doc: &toml_edit::DocumentMut) -> bool {
+    doc.get("mcp_servers")
+        .and_then(toml_edit::Item::as_table)
+        .is_some_and(|table| !table.is_empty())
+}
+
+fn needs_agent_template_merge(doc: &toml_edit::DocumentMut) -> bool {
+    if !has_mcp_servers_entries(doc) {
+        return false;
+    }
+    let Some(agents_table) = doc.get("agents").and_then(toml_edit::Item::as_table) else {
+        return true;
+    };
+    if agents_table.is_empty() {
+        return true;
+    }
+    !agents_table.iter().any(|(_, item)| {
+        item.as_table()
+            .is_some_and(|agent_table| agent_table.contains_key("targets"))
+    })
+}
+
+fn existing_config_needs_merge_in(
+    agents_dir: &ScopedDir,
+    file_name: &OsStr,
+    state: EntryState,
+) -> bool {
+    if state != EntryState::RegularFile {
+        return false;
+    }
+    let Ok(content) = agents_dir.read_file_to_string_nofollow(file_name) else {
+        return false;
+    };
+    let Ok(doc) = content.parse::<toml_edit::DocumentMut>() else {
+        return false;
+    };
+    needs_agent_template_merge(&doc)
+}
+
+fn merge_agent_tables(
+    existing_agents: &mut toml_edit::Table,
+    template_agents: &toml_edit::Table,
+) -> Vec<String> {
+    let mut merged_agents = Vec::new();
+    for (agent_id, template_agent_item) in template_agents.iter() {
+        let Some(existing_agent_item) = existing_agents.get_mut(agent_id) else {
+            existing_agents.insert(agent_id, template_agent_item.clone());
+            merged_agents.push(agent_id.to_string());
+            continue;
+        };
+        let (Some(existing_agent), Some(template_agent)) = (
+            existing_agent_item.as_table_mut(),
+            template_agent_item.as_table(),
+        ) else {
+            continue;
+        };
+        if existing_agent.contains_key("targets") {
+            continue;
+        }
+        let mut updated = false;
+        for (field, value) in template_agent.iter() {
+            if !existing_agent.contains_key(field) {
+                existing_agent.insert(field, value.clone());
+                updated = true;
+            }
+        }
+        if updated {
+            merged_agents.push(agent_id.to_string());
+        }
+    }
+    merged_agents
+}
+
+fn merge_template_into_existing_toml(
+    existing_toml: &str,
+    template_toml: &str,
+) -> Result<(String, Vec<String>)> {
+    let mut existing_doc = existing_toml
+        .parse::<toml_edit::DocumentMut>()
+        .context("Failed to parse existing agentsync.toml with toml_edit")?;
+    let template_doc = template_toml
+        .parse::<toml_edit::DocumentMut>()
+        .context("Failed to parse template agentsync.toml with toml_edit")?;
+
+    for (key, item) in template_doc.iter() {
+        if key == "agents" || key == "mcp_servers" || existing_doc.contains_key(key) {
+            continue;
+        }
+        existing_doc.insert(key, item.clone());
+    }
+
+    let mut merged_agents = Vec::new();
+    if let Some(template_agents) = template_doc
+        .get("agents")
+        .and_then(toml_edit::Item::as_table)
+    {
+        let existing_agents_entry = existing_doc.entry("agents").or_insert_with(|| {
+            let mut tbl = toml_edit::Table::new();
+            tbl.set_implicit(true);
+            toml_edit::Item::Table(tbl)
+        });
+        let existing_agents = existing_agents_entry
+            .as_table_mut()
+            .context("[agents] in agentsync.toml must be a TOML table")?;
+        merged_agents = merge_agent_tables(existing_agents, template_agents);
+    }
+
+    if let Some(template_mcp) = template_doc
+        .get("mcp_servers")
+        .and_then(toml_edit::Item::as_table)
+        && !template_mcp.is_empty()
+    {
+        let existing_mcp_entry = existing_doc.entry("mcp_servers").or_insert_with(|| {
+            let mut tbl = toml_edit::Table::new();
+            tbl.set_implicit(true);
+            toml_edit::Item::Table(tbl)
+        });
+        let existing_mcp = existing_mcp_entry
+            .as_table_mut()
+            .context("[mcp_servers] in agentsync.toml must be a TOML table")?;
+        for (server_name, server_item) in template_mcp.iter() {
+            if !existing_mcp.contains_key(server_name) {
+                existing_mcp.insert(server_name, server_item.clone());
+            }
+        }
+    }
+
+    Ok((existing_doc.to_string(), merged_agents))
+}
+
+fn print_existing_config_preserved(config_path: &Path, existing_toml: &str) {
+    use colored::Colorize;
+    let has_mcp = existing_toml
+        .parse::<toml_edit::DocumentMut>()
+        .ok()
+        .is_some_and(|doc| has_mcp_servers_entries(&doc));
+
+    if has_mcp {
+        println!(
+            "  {} Config already exists: {}",
+            "!".yellow(),
+            config_path.display()
+        );
+        println!(
+            "  {} Existing [mcp_servers.*] entries were preserved. Warning: passing --force will overwrite this file and erase imported [mcp_servers.*] entries.",
+            "⚠".yellow()
+        );
+    } else {
+        println!(
+            "  {} Config already exists: {} (use --force to overwrite)",
+            "!".yellow(),
+            config_path.display()
+        );
+    }
+}
+
+fn write_or_merge_config_in(
+    agents_dir: &ScopedDir,
+    file_name: &OsStr,
+    state: EntryState,
+    config_content: &str,
+    force: bool,
+) -> Result<ManagedFileOutcome> {
+    use colored::Colorize;
+
+    let config_path = agents_dir.child_display_path(file_name);
+
+    if state == EntryState::RegularFile && !force {
+        let existing_toml = agents_dir.read_file_to_string_nofollow(file_name)?;
+        if let Ok(doc) = existing_toml.parse::<toml_edit::DocumentMut>()
+            && needs_agent_template_merge(&doc)
+        {
+            let had_mcp = has_mcp_servers_entries(&doc);
+            let (merged_toml, merged_agents) =
+                merge_template_into_existing_toml(&existing_toml, config_content)?;
+            agents_dir.write_file_nofollow(file_name, merged_toml.as_bytes(), true)?;
+            if had_mcp {
+                println!(
+                    "  {} Merged {} template agent section(s) into {} while preserving existing [mcp_servers.*]",
+                    "✔".green(),
+                    merged_agents.len(),
+                    config_path.display()
+                );
+            } else {
+                println!(
+                    "  {} Merged {} template agent section(s) into {}",
+                    "✔".green(),
+                    merged_agents.len(),
+                    config_path.display()
+                );
+            }
+            return Ok(ManagedFileOutcome::Written);
+        }
+
+        print_existing_config_preserved(&config_path, &existing_toml);
+        return Ok(ManagedFileOutcome::Preserved);
+    }
+
+    agents_dir.write_file_nofollow(file_name, config_content.as_bytes(), force)?;
+    println!("  {} Created: {}", "✔".green(), config_path.display());
+    Ok(ManagedFileOutcome::Written)
 }
 
 /// Initialize a new configuration in the given directory
 pub fn init(project_root: &Path, force: bool, config_content: &str) -> Result<()> {
     use colored::Colorize;
 
-    let agents_dir = project_root.join(".agents");
-    let config_path = agents_dir.join("agentsync.toml");
-    let agents_md_path = agents_dir.join("AGENTS.md");
+    let root_dir = ScopedDir::open_project_root(project_root)?;
+    let agents_dir = create_directory_if_missing_in(&root_dir, Path::new(".agents"))?;
 
-    create_directory_if_missing(&agents_dir)?;
+    create_directory_if_missing_in(&agents_dir, Path::new("skills"))?;
+    create_directory_if_missing_in(&agents_dir, Path::new("commands"))?;
+    create_directory_if_missing_in(&agents_dir, Path::new("agents"))?;
+    create_directory_if_missing_in(&agents_dir, Path::new("rules"))?;
+    create_directory_if_missing_in(&agents_dir, Path::new("workflows"))?;
+    create_directory_if_missing_in(&agents_dir, Path::new("pi"))?;
+    create_directory_if_missing_in(&agents_dir, Path::new("extensions"))?;
 
-    let skills_dir = agents_dir.join("skills");
-    create_directory_if_missing(&skills_dir)?;
+    let config_name = OsStr::new("agentsync.toml");
+    let agents_md_name = OsStr::new("AGENTS.md");
+    let config_state = ensure_writable_managed_file_state(&agents_dir, config_name)?;
+    let agents_md_state = ensure_writable_managed_file_state(&agents_dir, agents_md_name)?;
 
-    let commands_dir = agents_dir.join("commands");
-    create_directory_if_missing(&commands_dir)?;
+    let agents_md_path = agents_dir.child_display_path(agents_md_name);
 
-    create_directory_if_missing(&agents_dir.join("agents"))?;
-    create_directory_if_missing(&agents_dir.join("rules"))?;
-    create_directory_if_missing(&agents_dir.join("workflows"))?;
-    create_directory_if_missing(&agents_dir.join("pi"))?;
-    create_directory_if_missing(&agents_dir.join("extensions"))?;
-
-    // Create config file
-    if config_path.exists() && !force {
-        println!(
-            "  {} Config already exists: {} (use --force to overwrite)",
-            "!".yellow(),
-            config_path.display()
-        );
-    } else {
-        fs::write(&config_path, config_content)?;
-        println!("  {} Created: {}", "✔".green(), config_path.display());
-    }
+    // Create or non-destructively merge config file
+    write_or_merge_config_in(
+        &agents_dir,
+        config_name,
+        config_state,
+        config_content,
+        force,
+    )?;
 
     // Create AGENTS.md
-    if agents_md_path.exists() && !force {
+    if agents_md_state == EntryState::RegularFile && !force {
         println!(
             "  {} AGENTS.md already exists: {} (use --force to overwrite)",
             "!".yellow(),
             agents_md_path.display()
         );
     } else {
-        fs::write(&agents_md_path, DEFAULT_AGENTS_MD)?;
+        agents_dir.write_file_nofollow(agents_md_name, DEFAULT_AGENTS_MD.as_bytes(), force)?;
         println!("  {} Created: {}", "✔".green(), agents_md_path.display());
     }
 
@@ -2452,38 +2988,127 @@ fn merge_instruction_files(
     }
 }
 
-/// Copy directory entries into a destination, printing progress. Returns (migrated, skipped).
-fn copy_entries_to_dest(
+fn copy_file_into_scoped_dir(
     src_path: &Path,
-    dest_dir: &Path,
+    dest_dir: &ScopedDir,
+    dest_name: &OsStr,
+    allow_overwrite: bool,
+) -> Result<()> {
+    validate_single_name(dest_name)?;
+    let rel = dest_dir.child_rel_path(dest_name);
+    match dest_dir.inspect_entry(dest_name)? {
+        EntryState::Symlink => {
+            anyhow::bail!(
+                "Refusing to copy into symlink '{}': destination must be a regular file inside project root",
+                rel.display()
+            );
+        }
+        EntryState::Directory => {
+            anyhow::bail!(
+                "Refusing to overwrite directory '{}' with a file",
+                rel.display()
+            );
+        }
+        EntryState::Other => {
+            anyhow::bail!(
+                "Refusing to overwrite non-regular entry '{}' with a file",
+                rel.display()
+            );
+        }
+        EntryState::RegularFile if !allow_overwrite => {
+            anyhow::bail!(
+                "Refusing to overwrite existing file '{}' during copy",
+                rel.display()
+            );
+        }
+        EntryState::Missing | EntryState::RegularFile => {}
+    }
+
+    let mut src_file = fs::File::open(src_path)
+        .with_context(|| format!("Failed to open source file: {}", src_path.display()))?;
+    let mut options = CapabilityOpenOptions::new();
+    options.write(true).follow(FollowSymlinks::No);
+    if allow_overwrite {
+        options.create(true).truncate(true);
+    } else {
+        options.create_new(true);
+    }
+    let mut dst_file = dest_dir
+        .dir
+        .open_with(dest_name, &options)
+        .with_context(|| {
+            format!(
+                "Refusing or failed to open destination '{}' without following symlinks",
+                rel.display()
+            )
+        })?;
+    io::copy(&mut src_file, &mut dst_file).with_context(|| {
+        format!(
+            "Failed to copy '{}' to '{}'",
+            src_path.display(),
+            rel.display()
+        )
+    })?;
+    if let Ok(metadata) = src_file.metadata() {
+        let _ =
+            dst_file.set_permissions(cap_std::fs::Permissions::from_std(metadata.permissions()));
+    }
+    Ok(())
+}
+
+/// Copy directory entries into a destination, printing progress. Returns (migrated, skipped).
+fn copy_entries_to_dest_in(
+    src_path: &Path,
+    dest_dir: &ScopedDir,
     entry_kind: &str,
 ) -> Result<(usize, usize)> {
     copy_entries_to_dest_impl(src_path, dest_dir, entry_kind, None, false)
 }
 
-fn copy_toml_entries_to_dest(
+#[cfg(test)]
+fn copy_entries_to_dest(
     src_path: &Path,
     dest_dir: &Path,
     entry_kind: &str,
 ) -> Result<(usize, usize)> {
-    copy_entries_to_dest_matching(src_path, dest_dir, entry_kind, |path| {
+    let dest = ScopedDir::open_project_root(dest_dir)?;
+    copy_entries_to_dest_in(src_path, &dest, entry_kind)
+}
+
+fn copy_toml_entries_to_dest_in(
+    src_path: &Path,
+    dest_dir: &ScopedDir,
+    entry_kind: &str,
+) -> Result<(usize, usize)> {
+    copy_entries_to_dest_matching_in(src_path, dest_dir, entry_kind, |path| {
         path.extension()
             .is_some_and(|extension| extension == "toml")
     })
 }
 
-fn copy_entries_to_dest_matching(
+fn copy_entries_to_dest_matching_in(
     src_path: &Path,
-    dest_dir: &Path,
+    dest_dir: &ScopedDir,
     entry_kind: &str,
     matches: impl Fn(&Path) -> bool,
 ) -> Result<(usize, usize)> {
     copy_entries_to_dest_impl(src_path, dest_dir, entry_kind, Some(&matches), false)
 }
 
-fn copy_entries_to_dest_matching_with_referents(
+#[cfg(test)]
+fn copy_entries_to_dest_matching(
     src_path: &Path,
     dest_dir: &Path,
+    entry_kind: &str,
+    matches: impl Fn(&Path) -> bool,
+) -> Result<(usize, usize)> {
+    let dest = ScopedDir::open_project_root(dest_dir)?;
+    copy_entries_to_dest_matching_in(src_path, &dest, entry_kind, matches)
+}
+
+fn copy_entries_to_dest_matching_with_referents_in(
+    src_path: &Path,
+    dest_dir: &ScopedDir,
     entry_kind: &str,
     matches: impl Fn(&Path) -> bool,
 ) -> Result<(usize, usize)> {
@@ -2492,7 +3117,7 @@ fn copy_entries_to_dest_matching_with_referents(
 
 fn copy_entries_to_dest_impl(
     src_path: &Path,
-    dest_dir: &Path,
+    dest_dir: &ScopedDir,
     entry_kind: &str,
     filter: Option<&dyn Fn(&Path) -> bool>,
     copy_filtered_referents: bool,
@@ -2532,45 +3157,47 @@ fn copy_entries_to_dest_impl(
             }
         }
         let name = entry.file_name();
-        let dest = dest_dir.join(&name);
-        let occupied = match dest.symlink_metadata() {
-            Ok(_) => true,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-            Err(error) => {
-                return Err(error).with_context(|| format!("Failed to inspect {}", dest.display()));
-            }
-        };
+        let occupied = !matches!(dest_dir.inspect_entry(&name)?, EntryState::Missing);
         if occupied {
             println!(
                 "  {} Skipped: {} '{}' already exists in {}/",
                 "⚠".yellow(),
                 entry_kind,
                 name.to_string_lossy(),
-                dest_dir.file_name().unwrap_or_default().to_string_lossy()
+                dest_dir
+                    .display_path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
             );
             skipped += 1;
         } else {
             if let Some(referent) = filtered_referent {
                 if copy_filtered_referents || referent.starts_with(&source_root) {
                     // Copy under the matching name so filtering and backup cannot break it.
-                    fs::copy(referent, &dest)?;
+                    copy_file_into_scoped_dir(&referent, dest_dir, &name, false)?;
                 } else {
                     // Bypass any intermediate links that will move with the source.
-                    create_migration_symlink(&referent, &dest, false)?;
+                    create_migration_symlink_in_dir(&referent, dest_dir, &name, false)?;
                 }
             } else if metadata.is_symlink() {
-                copy_symlink(&entry_path, &dest, &source_root)?;
+                copy_symlink_into_dir(&entry_path, dest_dir, &name, &source_root)?;
             } else if metadata.is_dir() {
-                copy_dir_all_from_root(&entry_path, &dest, &source_root)?;
+                let (child_dest, _) = dest_dir.ensure_subdir(Path::new(&name))?;
+                copy_dir_all_from_root(&entry_path, &child_dest, &source_root)?;
             } else {
-                fs::copy(&entry_path, &dest)?;
+                copy_file_into_scoped_dir(&entry_path, dest_dir, &name, false)?;
             }
             println!(
                 "  {} Copied {}: {} → {}/{}",
                 "✔".green(),
                 entry_kind,
                 entry_path.display(),
-                dest_dir.file_name().unwrap_or_default().to_string_lossy(),
+                dest_dir
+                    .display_path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy(),
                 name.to_string_lossy()
             );
             migrated += 1;
@@ -2579,7 +3206,12 @@ fn copy_entries_to_dest_impl(
     Ok((migrated, skipped))
 }
 
-fn copy_symlink(src: &Path, dst: &Path, source_root: &Path) -> Result<()> {
+fn copy_symlink_into_dir(
+    src: &Path,
+    dest_dir: &ScopedDir,
+    dest_name: &OsStr,
+    source_root: &Path,
+) -> Result<()> {
     let link_target =
         fs::read_link(src).with_context(|| format!("Failed to read symlink: {}", src.display()))?;
     let relocated_target = if link_target.is_absolute() {
@@ -2601,38 +3233,53 @@ fn copy_symlink(src: &Path, dst: &Path, source_root: &Path) -> Result<()> {
         }
     };
 
-    create_migration_symlink(
+    create_migration_symlink_in_dir(
         &relocated_target,
-        dst,
+        dest_dir,
+        dest_name,
         cfg!(windows) && fs::metadata(src).is_ok_and(|metadata| metadata.is_dir()),
     )
 }
 
-fn create_migration_symlink(target: &Path, dst: &Path, _is_dir: bool) -> Result<()> {
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(target, dst)
-        .with_context(|| format!("Failed to recreate symlink: {}", dst.display()))?;
+fn create_migration_symlink_in_dir(
+    target: &Path,
+    dest_dir: &ScopedDir,
+    dest_name: &OsStr,
+    _is_dir: bool,
+) -> Result<()> {
+    validate_single_name(dest_name)?;
+    let rel = dest_dir.child_rel_path(dest_name);
+    if matches!(dest_dir.inspect_entry(dest_name)?, EntryState::Symlink) {
+        anyhow::bail!(
+            "Refusing to overwrite symlink '{}': destination must stay within project root",
+            rel.display()
+        );
+    }
+    #[cfg(not(windows))]
+    dest_dir
+        .dir
+        .symlink_contents(target, dest_name)
+        .with_context(|| format!("Failed to recreate symlink: {}", rel.display()))?;
     #[cfg(windows)]
     {
-        use std::os::windows::fs as windows_fs;
         if _is_dir {
-            windows_fs::symlink_dir(target, dst)
+            dest_dir.dir.symlink_dir(target, dest_name)
         } else {
-            windows_fs::symlink_file(target, dst)
+            dest_dir.dir.symlink_file(target, dest_name)
         }
-        .with_context(|| format!("Failed to recreate symlink: {}", dst.display()))?;
+        .with_context(|| format!("Failed to recreate symlink: {}", rel.display()))?;
     }
 
     Ok(())
 }
 
 /// Migrate a single discovered file, returning (migrated_count, skipped_count).
-fn migrate_file(
+fn migrate_file_in(
     file: &DiscoveredFile,
     project_root: &Path,
-    agents_dir: &Path,
-    skills_dir: &Path,
-    commands_dir: &Path,
+    agents_dir: &ScopedDir,
+    skills_dir: &ScopedDir,
+    commands_dir: &ScopedDir,
 ) -> Result<(usize, usize)> {
     use colored::Colorize;
     let src_path = project_root.join(&file.path);
@@ -2671,109 +3318,128 @@ fn migrate_file(
         | AgentFileType::RooSkills
         | AgentFileType::FactorySkills
         | AgentFileType::VibeSkills
-        | AgentFileType::AntigravitySkills => copy_entries_to_dest(&src_path, skills_dir, "skill"),
+        | AgentFileType::AntigravitySkills => {
+            copy_entries_to_dest_in(&src_path, skills_dir, "skill")
+        }
 
         // Agent definition directories
         AgentFileType::CodexAgents => {
-            copy_toml_entries_to_dest(&src_path, &agents_dir.join("agents"), "Codex agent")
+            let (dest_agents, _) = agents_dir.ensure_subdir(Path::new("agents"))?;
+            copy_toml_entries_to_dest_in(&src_path, &dest_agents, "Codex agent")
         }
 
-        AgentFileType::CopilotAgents => copy_entries_to_dest_matching(
-            &src_path,
-            &agents_dir.join("agents"),
-            "Copilot custom agent",
-            |path| {
-                path.file_name()
-                    .is_some_and(|name| name.to_string_lossy().ends_with(".agent.md"))
-            },
-        ),
+        AgentFileType::CopilotAgents => {
+            let (dest_agents, _) = agents_dir.ensure_subdir(Path::new("agents"))?;
+            copy_entries_to_dest_matching_in(
+                &src_path,
+                &dest_agents,
+                "Copilot custom agent",
+                |path| {
+                    path.file_name()
+                        .is_some_and(|name| name.to_string_lossy().ends_with(".agent.md"))
+                },
+            )
+        }
 
-        AgentFileType::CursorAgents => copy_entries_to_dest_matching(
-            &src_path,
-            &agents_dir.join("agents"),
-            "Cursor custom agent",
-            |path| path.extension().is_some_and(|extension| extension == "md"),
-        ),
+        AgentFileType::CursorAgents => {
+            let (dest_agents, _) = agents_dir.ensure_subdir(Path::new("agents"))?;
+            copy_entries_to_dest_matching_in(
+                &src_path,
+                &dest_agents,
+                "Cursor custom agent",
+                |path| path.extension().is_some_and(|extension| extension == "md"),
+            )
+        }
 
         AgentFileType::ClaudeAgents
         | AgentFileType::GeminiAgents
         | AgentFileType::QwenAgents
         | AgentFileType::OpenCodeAgents
         | AgentFileType::CommandCodeAgents => {
-            copy_entries_to_dest(&src_path, &agents_dir.join("agents"), "agent")
+            let (dest_agents, _) = agents_dir.ensure_subdir(Path::new("agents"))?;
+            copy_entries_to_dest_in(&src_path, &dest_agents, "agent")
         }
 
-        AgentFileType::KiroAgents => copy_entries_to_dest_matching(
-            &src_path,
-            &agents_dir.join("agents"),
-            "Kiro custom agent",
-            |path| {
+        AgentFileType::KiroAgents => {
+            let (dest_agents, _) = agents_dir.ensure_subdir(Path::new("agents"))?;
+            copy_entries_to_dest_matching_in(&src_path, &dest_agents, "Kiro custom agent", |path| {
                 path.extension()
                     .is_some_and(|extension| extension == "md" || extension == "json")
-            },
-        ),
-
-        AgentFileType::KiroWorkflows => copy_entries_to_dest_matching_with_referents(
-            &src_path,
-            &agents_dir.join("workflows"),
-            "Kiro workflow",
-            |path| {
-                path.file_name().is_some_and(|name| {
-                    KIRO_WORKFLOW_SUFFIXES
-                        .iter()
-                        .any(|suffix| name.to_string_lossy().ends_with(suffix))
-                })
-            },
-        ),
-
-        AgentFileType::KiloAgents => copy_entries_to_dest_matching(
-            &src_path,
-            &agents_dir.join("agents"),
-            "Kilo Code agent",
-            |path| path.extension().is_some_and(|extension| extension == "md"),
-        ),
-
-        AgentFileType::CursorRules => copy_entries_to_dest_matching(
-            &src_path,
-            &agents_dir.join("rules"),
-            "Cursor project rule",
-            |path| path.extension().is_some_and(|extension| extension == "mdc"),
-        ),
-
-        AgentFileType::ClaudeRules => {
-            copy_entries_to_dest(&src_path, &agents_dir.join("rules"), "rule")
+            })
         }
 
-        AgentFileType::KiloRules => copy_entries_to_dest_matching(
-            &src_path,
-            &agents_dir.join("rules"),
-            "Kilo Code rule",
-            |path| path.extension().is_some_and(|extension| extension == "md"),
-        ),
+        AgentFileType::KiroWorkflows => {
+            let (dest_workflows, _) = agents_dir.ensure_subdir(Path::new("workflows"))?;
+            copy_entries_to_dest_matching_with_referents_in(
+                &src_path,
+                &dest_workflows,
+                "Kiro workflow",
+                |path| {
+                    path.file_name().is_some_and(|name| {
+                        KIRO_WORKFLOW_SUFFIXES
+                            .iter()
+                            .any(|suffix| name.to_string_lossy().ends_with(suffix))
+                    })
+                },
+            )
+        }
 
-        AgentFileType::CopilotInstructionFiles => copy_entries_to_dest_matching(
-            &src_path,
-            &agents_dir.join("rules"),
-            "Copilot instruction file",
-            |path| {
-                path.file_name()
-                    .is_some_and(|name| name.to_string_lossy().ends_with(".instructions.md"))
-            },
-        ),
+        AgentFileType::KiloAgents => {
+            let (dest_agents, _) = agents_dir.ensure_subdir(Path::new("agents"))?;
+            copy_entries_to_dest_matching_in(&src_path, &dest_agents, "Kilo Code agent", |path| {
+                path.extension().is_some_and(|extension| extension == "md")
+            })
+        }
+
+        AgentFileType::CursorRules => {
+            let (dest_rules, _) = agents_dir.ensure_subdir(Path::new("rules"))?;
+            copy_entries_to_dest_matching_in(
+                &src_path,
+                &dest_rules,
+                "Cursor project rule",
+                |path| path.extension().is_some_and(|extension| extension == "mdc"),
+            )
+        }
+
+        AgentFileType::ClaudeRules => {
+            let (dest_rules, _) = agents_dir.ensure_subdir(Path::new("rules"))?;
+            copy_entries_to_dest_in(&src_path, &dest_rules, "rule")
+        }
+
+        AgentFileType::KiloRules => {
+            let (dest_rules, _) = agents_dir.ensure_subdir(Path::new("rules"))?;
+            copy_entries_to_dest_matching_in(&src_path, &dest_rules, "Kilo Code rule", |path| {
+                path.extension().is_some_and(|extension| extension == "md")
+            })
+        }
+
+        AgentFileType::CopilotInstructionFiles => {
+            let (dest_rules, _) = agents_dir.ensure_subdir(Path::new("rules"))?;
+            copy_entries_to_dest_matching_in(
+                &src_path,
+                &dest_rules,
+                "Copilot instruction file",
+                |path| {
+                    path.file_name()
+                        .is_some_and(|name| name.to_string_lossy().ends_with(".instructions.md"))
+                },
+            )
+        }
 
         AgentFileType::KiroSteering => {
-            copy_entries_to_dest(&src_path, &agents_dir.join("rules"), "steering file")
+            let (dest_rules, _) = agents_dir.ensure_subdir(Path::new("rules"))?;
+            copy_entries_to_dest_in(&src_path, &dest_rules, "steering file")
         }
 
         // Command directories
         AgentFileType::CursorCommands => {
-            copy_entries_to_dest_matching(&src_path, commands_dir, "Cursor command", |path| {
+            copy_entries_to_dest_matching_in(&src_path, commands_dir, "Cursor command", |path| {
                 path.extension().is_some_and(|extension| extension == "md")
             })
         }
 
         AgentFileType::CopilotPrompts => {
-            copy_entries_to_dest_matching(&src_path, commands_dir, "Copilot prompt", |path| {
+            copy_entries_to_dest_matching_in(&src_path, commands_dir, "Copilot prompt", |path| {
                 path.file_name()
                     .is_some_and(|name| name.to_string_lossy().ends_with(".prompt.md"))
             })
@@ -2784,11 +3450,11 @@ fn migrate_file(
         | AgentFileType::QwenCommands
         | AgentFileType::OpenCodeCommands
         | AgentFileType::CommandCodeCommands => {
-            copy_entries_to_dest(&src_path, commands_dir, "command")
+            copy_entries_to_dest_in(&src_path, commands_dir, "command")
         }
 
         AgentFileType::KiloCommands => {
-            copy_entries_to_dest_matching(&src_path, commands_dir, "Kilo Code command", |path| {
+            copy_entries_to_dest_matching_in(&src_path, commands_dir, "Kilo Code command", |path| {
                 path.extension().is_some_and(|extension| extension == "md")
             })
         }
@@ -2807,14 +3473,12 @@ fn migrate_file(
         | AgentFileType::VibeDirectory
         | AgentFileType::JetBrainsRules => {
             if src_path.exists() {
-                let dest_path = agents_dir.join(&file.path);
-                if let Some(parent) = dest_path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                copy_dir_all(&src_path, &dest_path)?;
-                let dest_display = dest_path
+                let (dest_dir, _) = agents_dir.ensure_subdir(&file.path)?;
+                copy_dir_all_in(&src_path, &dest_dir)?;
+                let dest_display = dest_dir
+                    .display_path
                     .strip_prefix(project_root)
-                    .unwrap_or(&dest_path)
+                    .unwrap_or(&dest_dir.display_path)
                     .display();
                 println!(
                     "  {} Copied: {} → {}",
@@ -2832,9 +3496,15 @@ fn migrate_file(
             let file_name = src_path
                 .file_name()
                 .context("Pi system prompt has no filename")?;
-            let dest_path = agents_dir.join("pi").join(file_name);
-            match dest_path.symlink_metadata() {
-                Ok(_) => {
+            let (pi_dir, _) = agents_dir.ensure_subdir(Path::new("pi"))?;
+            match pi_dir.inspect_entry(file_name)? {
+                EntryState::Symlink => {
+                    anyhow::bail!(
+                        "Refusing to migrate Pi system prompt into symlink '{}': destination must be a regular file inside project root",
+                        pi_dir.child_rel_path(file_name).display()
+                    );
+                }
+                EntryState::RegularFile | EntryState::Directory | EntryState::Other => {
                     println!(
                         "  {} Skipped: Pi system prompt '{}' already exists in .agents/pi/",
                         "⚠".yellow(),
@@ -2842,11 +3512,8 @@ fn migrate_file(
                     );
                     Ok((0, 1))
                 }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    if let Some(parent) = dest_path.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    fs::copy(&src_path, &dest_path)?;
+                EntryState::Missing => {
+                    copy_file_into_scoped_dir(&src_path, &pi_dir, file_name, false)?;
                     println!(
                         "  {} Copied Pi system prompt: {} → .agents/pi/{}",
                         "✔".green(),
@@ -2855,9 +3522,6 @@ fn migrate_file(
                     );
                     Ok((1, 0))
                 }
-                Err(error) => Err(error).with_context(|| {
-                    format!("Failed to inspect destination: {}", dest_path.display())
-                }),
             }
         }
 
@@ -2866,11 +3530,10 @@ fn migrate_file(
         | AgentFileType::FirebenderConfig
         | AgentFileType::FirebaseRules => {
             if src_path.exists() {
-                let dest_path = agents_dir.join(&file.path);
-                if let Some(parent) = dest_path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::copy(&src_path, &dest_path)?;
+                let (parent_rel, file_name) = split_rel_parent_and_name(&file.path)?;
+                let (dest_parent, _) = agents_dir.ensure_subdir(&parent_rel)?;
+                copy_file_into_scoped_dir(&src_path, &dest_parent, file_name, true)?;
+                let dest_path = dest_parent.child_display_path(file_name);
                 let dest_display = dest_path
                     .strip_prefix(project_root)
                     .unwrap_or(&dest_path)
@@ -2943,17 +3606,51 @@ fn migrate_file(
     }
 }
 
+#[cfg(test)]
+fn migrate_file(
+    file: &DiscoveredFile,
+    project_root: &Path,
+    agents_dir: &Path,
+    skills_dir: &Path,
+    commands_dir: &Path,
+) -> Result<(usize, usize)> {
+    let root = ScopedDir::open_project_root(project_root)?;
+    let agents_rel = agents_dir
+        .strip_prefix(project_root)
+        .unwrap_or(Path::new(".agents"));
+    let (scoped_agents, _) = root.ensure_subdir(agents_rel)?;
+    let skills_rel = skills_dir
+        .strip_prefix(agents_dir)
+        .unwrap_or(Path::new("skills"));
+    let (scoped_skills, _) = scoped_agents.ensure_subdir(skills_rel)?;
+    let commands_rel = commands_dir
+        .strip_prefix(agents_dir)
+        .unwrap_or(Path::new("commands"));
+    let (scoped_commands, _) = scoped_agents.ensure_subdir(commands_rel)?;
+    migrate_file_in(
+        file,
+        project_root,
+        &scoped_agents,
+        &scoped_skills,
+        &scoped_commands,
+    )
+}
+
 /// Write AGENTS.md with migrated or default content. Returns outcome.
 fn write_agents_md(
-    agents_md_path: &Path,
+    agents_dir: &ScopedDir,
     migrated_content: Option<String>,
     layout_block: &str,
     instruction_files_merged: usize,
     force: bool,
 ) -> Result<ManagedFileOutcome> {
     use colored::Colorize;
+    let file_name = OsStr::new("AGENTS.md");
+    let state = ensure_writable_managed_file_state(agents_dir, file_name)?;
+    let agents_md_path = agents_dir.child_display_path(file_name);
+
     if let Some(content) = migrated_content {
-        if agents_md_path.exists() && !force {
+        if state == EntryState::RegularFile && !force {
             println!(
                 "  {} AGENTS.md already exists (use --force to overwrite)",
                 "!".yellow()
@@ -2961,7 +3658,7 @@ fn write_agents_md(
             return Ok(ManagedFileOutcome::Preserved);
         }
         let rendered_agents_md = upsert_agent_config_layout_block(&content, layout_block);
-        fs::write(agents_md_path, rendered_agents_md)?;
+        agents_dir.write_file_nofollow(file_name, rendered_agents_md.as_bytes(), force)?;
         if instruction_files_merged > 1 {
             println!(
                 "  {} Created: {} (merged {} instruction files)",
@@ -2977,9 +3674,9 @@ fn write_agents_md(
             );
         }
         Ok(ManagedFileOutcome::Written)
-    } else if !agents_md_path.exists() || force {
+    } else if state == EntryState::Missing || force {
         let rendered_agents_md = upsert_agent_config_layout_block(DEFAULT_AGENTS_MD, layout_block);
-        fs::write(agents_md_path, rendered_agents_md)?;
+        agents_dir.write_file_nofollow(file_name, rendered_agents_md.as_bytes(), force)?;
         println!("  {} Created: {}", "✔".green(), agents_md_path.display());
         Ok(ManagedFileOutcome::Written)
     } else {
@@ -2988,31 +3685,29 @@ fn write_agents_md(
 }
 
 /// Write wizard config and run post-init validation. Returns outcome.
-fn write_wizard_config(
+fn write_wizard_config_in(
     project_root: &Path,
-    config_path: &Path,
+    agents_dir: &ScopedDir,
     rendered_config: &str,
     skills_choices: &[SkillsWizardChoice],
     force: bool,
 ) -> Result<ManagedFileOutcome> {
     use colored::Colorize;
-    if config_path.exists() && !force {
-        println!(
-            "  {} Config already exists: {} (use --force to overwrite)",
-            "!".yellow(),
-            config_path.display()
-        );
+    let file_name = OsStr::new("agentsync.toml");
+    let state = ensure_writable_managed_file_state(agents_dir, file_name)?;
+    let config_path = agents_dir.child_display_path(file_name);
+
+    let outcome = write_or_merge_config_in(agents_dir, file_name, state, rendered_config, force)?;
+    if matches!(outcome, ManagedFileOutcome::Preserved) {
         return Ok(ManagedFileOutcome::Preserved);
     }
-    fs::write(config_path, rendered_config)?;
-    println!("  {} Created: {}", "✔".green(), config_path.display());
 
     let selected_skill_agents = skills_choices
         .iter()
         .map(|choice| choice.agent_name.clone())
         .collect::<Vec<_>>();
     let warnings =
-        collect_post_init_skills_warnings(project_root, config_path, &selected_skill_agents)?;
+        collect_post_init_skills_warnings(project_root, &config_path, &selected_skill_agents)?;
 
     println!("\n{}", "🔎 Post-init skills validation:".bold());
     if warnings.is_empty() {
@@ -3026,6 +3721,29 @@ fn write_wizard_config(
         }
     }
     Ok(ManagedFileOutcome::Written)
+}
+
+#[cfg(test)]
+fn write_wizard_config(
+    project_root: &Path,
+    config_path: &Path,
+    rendered_config: &str,
+    skills_choices: &[SkillsWizardChoice],
+    force: bool,
+) -> Result<ManagedFileOutcome> {
+    let root = ScopedDir::open_project_root(project_root)?;
+    let parent_rel = config_path
+        .parent()
+        .and_then(|p| p.strip_prefix(project_root).ok())
+        .unwrap_or(Path::new(".agents"));
+    let (agents_dir, _) = root.ensure_subdir(parent_rel)?;
+    write_wizard_config_in(
+        project_root,
+        &agents_dir,
+        rendered_config,
+        skills_choices,
+        force,
+    )
 }
 
 /// Check the config left in place by the wizard, which may be an older config.
@@ -3131,16 +3849,17 @@ fn canonical_agents_depend_on_source(project_root: &Path, source_path: &Path) ->
     path_has_symlink_into(&project_root.join(".agents/agents"), &moved_root)
 }
 
-fn perform_wizard_backup(
+fn perform_wizard_backup_in(
     renderer: &mut impl InitWizardRenderer,
-    project_root: &Path,
-    agents_dir: &Path,
+    project_root_dir: &ScopedDir,
+    agents_dir: &ScopedDir,
     files_to_migrate: &[DiscoveredFile],
     skills_choices: &[SkillsWizardChoice],
     skills_modes: &std::collections::BTreeMap<String, SyncType>,
     agents_md_outcome: &ManagedFileOutcome,
 ) -> Result<BackupOutcome> {
     use colored::Colorize;
+    let project_root = &project_root_dir.display_path;
     if matches!(agents_md_outcome, ManagedFileOutcome::Preserved) {
         return Ok(BackupOutcome::NotOffered);
     }
@@ -3148,8 +3867,7 @@ fn perform_wizard_backup(
         return Ok(BackupOutcome::Declined);
     }
 
-    let backup_dir = agents_dir.join("backup");
-    fs::create_dir_all(&backup_dir)?;
+    let (backup_dir, _) = agents_dir.ensure_subdir(Path::new("backup"))?;
     let mut moved_count = 0;
 
     for file in files_to_migrate {
@@ -3181,7 +3899,7 @@ fn perform_wizard_backup(
         }
 
         if file.file_type == AgentFileType::OpenCodeAgents {
-            match config_syncs_opencode_agents(project_root, agents_dir) {
+            match config_syncs_opencode_agents(project_root, &agents_dir.display_path) {
                 Ok(true) => match canonical_agents_depend_on_source(project_root, &src_path) {
                     Ok(true) => {
                         println!(
@@ -3235,23 +3953,81 @@ fn perform_wizard_backup(
             }
         }
 
-        let backup_path = backup_dir.join(&file.path);
-        if let Some(parent) = backup_path.parent() {
-            fs::create_dir_all(parent)?;
+        let (parent_rel, entry_name) = split_rel_parent_and_name(&file.path)?;
+        let src_parent = project_root_dir.open_subdir_nofollow(&parent_rel)?;
+        let src_state = src_parent.inspect_entry(entry_name)?;
+        if src_state == EntryState::Missing {
+            continue;
         }
 
-        match fs::rename(&src_path, &backup_path) {
+        let (backup_parent, _) = backup_dir.ensure_subdir(&parent_rel)?;
+        if matches!(
+            backup_parent.inspect_entry(entry_name)?,
+            EntryState::Symlink
+        ) {
+            anyhow::bail!(
+                "Refusing to back up into symlink '{}': backup targets must stay within project root",
+                backup_parent.child_rel_path(entry_name).display()
+            );
+        }
+
+        match src_parent
+            .dir
+            .rename(entry_name, &backup_parent.dir, entry_name)
+        {
             Ok(_) => {
                 println!("  {} Moved: {}", "✔".green(), file.path.display());
                 moved_count += 1;
             }
             Err(_) => {
-                if src_path.is_dir() {
-                    copy_dir_all(&src_path, &backup_path)?;
-                    fs::remove_dir_all(&src_path)?;
-                } else {
-                    fs::copy(&src_path, &backup_path)?;
-                    fs::remove_file(&src_path)?;
+                if matches!(
+                    backup_parent.inspect_entry(entry_name)?,
+                    EntryState::Symlink
+                ) {
+                    anyhow::bail!(
+                        "Refusing to back up into symlink '{}': backup targets must stay within project root",
+                        backup_parent.child_rel_path(entry_name).display()
+                    );
+                }
+                match src_state {
+                    EntryState::Directory => {
+                        let (backup_subdir, _) =
+                            backup_parent.ensure_subdir(Path::new(entry_name))?;
+                        copy_dir_all_in(&src_path, &backup_subdir)?;
+                        src_parent.dir.remove_dir_all(entry_name).with_context(|| {
+                            format!(
+                                "Failed to remove original directory '{}'",
+                                file.path.display()
+                            )
+                        })?;
+                    }
+                    EntryState::Symlink => {
+                        let link_target = fs::read_link(&src_path).with_context(|| {
+                            format!("Failed to read symlink: {}", src_path.display())
+                        })?;
+                        create_migration_symlink_in_dir(
+                            &link_target,
+                            &backup_parent,
+                            entry_name,
+                            cfg!(windows)
+                                && fs::metadata(&src_path).is_ok_and(|meta| meta.is_dir()),
+                        )?;
+                        src_parent
+                            .dir
+                            .remove_file_or_symlink(entry_name)
+                            .with_context(|| {
+                                format!(
+                                    "Failed to remove original symlink '{}'",
+                                    file.path.display()
+                                )
+                            })?;
+                    }
+                    _ => {
+                        copy_file_into_scoped_dir(&src_path, &backup_parent, entry_name, true)?;
+                        src_parent.dir.remove_file(entry_name).with_context(|| {
+                            format!("Failed to remove original file '{}'", file.path.display())
+                        })?;
+                    }
                 }
                 println!("  {} Moved: {}", "✔".green(), file.path.display());
                 moved_count += 1;
@@ -3260,6 +4036,32 @@ fn perform_wizard_backup(
     }
 
     Ok(BackupOutcome::Completed { moved_count })
+}
+
+#[cfg(test)]
+fn perform_wizard_backup(
+    renderer: &mut impl InitWizardRenderer,
+    project_root: &Path,
+    agents_dir: &Path,
+    files_to_migrate: &[DiscoveredFile],
+    skills_choices: &[SkillsWizardChoice],
+    skills_modes: &std::collections::BTreeMap<String, SyncType>,
+    agents_md_outcome: &ManagedFileOutcome,
+) -> Result<BackupOutcome> {
+    let root = ScopedDir::open_project_root(project_root)?;
+    let agents_rel = agents_dir
+        .strip_prefix(project_root)
+        .unwrap_or(Path::new(".agents"));
+    let (scoped_agents, _) = root.ensure_subdir(agents_rel)?;
+    perform_wizard_backup_in(
+        renderer,
+        &root,
+        &scoped_agents,
+        files_to_migrate,
+        skills_choices,
+        skills_modes,
+        agents_md_outcome,
+    )
 }
 pub fn init_wizard(project_root: &Path, force: bool, template_path: Option<&Path>) -> Result<()> {
     use colored::Colorize;
@@ -3404,24 +4206,25 @@ fn init_wizard_with_renderer(
 
     // Create .agents directory structure
     println!("\n{}", "📦 Setting up .agents/ directory...".cyan());
-    let agents_dir = project_root.join(".agents");
-    create_directory_if_missing(&agents_dir)?;
+    let root_dir = ScopedDir::open_project_root(project_root)?;
+    let agents_dir = create_directory_if_missing_in(&root_dir, Path::new(".agents"))?;
+    let skills_dir = create_directory_if_missing_in(&agents_dir, Path::new("skills"))?;
+    let commands_dir = create_directory_if_missing_in(&agents_dir, Path::new("commands"))?;
 
-    let skills_dir = agents_dir.join("skills");
-    create_directory_if_missing(&skills_dir)?;
+    create_directory_if_missing_in(&agents_dir, Path::new("agents"))?;
+    create_directory_if_missing_in(&agents_dir, Path::new("rules"))?;
+    create_directory_if_missing_in(&agents_dir, Path::new("workflows"))?;
+    create_directory_if_missing_in(&agents_dir, Path::new("pi"))?;
+    create_directory_if_missing_in(&agents_dir, Path::new("extensions"))?;
 
-    let commands_dir = agents_dir.join("commands");
-    create_directory_if_missing(&commands_dir)?;
-
-    create_directory_if_missing(&agents_dir.join("agents"))?;
-    create_directory_if_missing(&agents_dir.join("rules"))?;
-    create_directory_if_missing(&agents_dir.join("workflows"))?;
-    create_directory_if_missing(&agents_dir.join("pi"))?;
-    create_directory_if_missing(&agents_dir.join("extensions"))?;
-
-    let config_path = agents_dir.join("agentsync.toml");
-    let can_write_config = force || !config_path.exists();
-    let skills_choices = build_skills_wizard_choices(project_root, &skills_dir, &files_to_migrate);
+    let config_name = OsStr::new("agentsync.toml");
+    let config_state = ensure_writable_managed_file_state(&agents_dir, config_name)?;
+    let config_path = agents_dir.child_display_path(config_name);
+    let can_write_config = force
+        || config_state == EntryState::Missing
+        || existing_config_needs_merge_in(&agents_dir, config_name, config_state);
+    let skills_choices =
+        build_skills_wizard_choices(project_root, &skills_dir.display_path, &files_to_migrate);
     let skills_modes = select_wizard_skills_modes(renderer, &skills_choices, can_write_config)?;
 
     let mut rendered_config =
@@ -3451,14 +4254,19 @@ fn init_wizard_with_renderer(
     let mut files_skipped = 0;
 
     for file in &files_to_migrate {
-        let (m, s) = migrate_file(file, project_root, &agents_dir, &skills_dir, &commands_dir)?;
+        let (m, s) = migrate_file_in(file, project_root, &agents_dir, &skills_dir, &commands_dir)?;
         files_actually_migrated += m;
         files_skipped += s;
     }
 
     // Preview and merge selected native MCP servers into rendered_config before writing
     if !selected_mcp_agents.is_empty() && can_write_config {
-        let base_config: Config = toml::from_str(&rendered_config).unwrap_or_default();
+        let base_config: Config = if config_path.exists() && !force {
+            Config::load_without_agent_definitions(&config_path)
+                .unwrap_or_else(|_| toml::from_str(&rendered_config).unwrap_or_default())
+        } else {
+            toml::from_str(&rendered_config).unwrap_or_default()
+        };
         match crate::import::plan_mcp_import_for_agents(
             project_root,
             &selected_mcp_agents,
@@ -3500,9 +4308,8 @@ fn init_wizard_with_renderer(
     }
 
     // Create AGENTS.md with migrated content
-    let agents_md_path = agents_dir.join("AGENTS.md");
     let agents_md_outcome = write_agents_md(
-        &agents_md_path,
+        &agents_dir,
         migrated_content,
         &layout_block,
         instruction_files_merged,
@@ -3511,17 +4318,17 @@ fn init_wizard_with_renderer(
 
     // Generate config file
     println!("\n{}", "⚙️  Generating configuration...".cyan());
-    let config_outcome = write_wizard_config(
+    let config_outcome = write_wizard_config_in(
         project_root,
-        &config_path,
+        &agents_dir,
         &rendered_config,
         &skills_choices,
         force,
     )?;
     // Back up original files
-    let backup_outcome = perform_wizard_backup(
+    let backup_outcome = perform_wizard_backup_in(
         renderer,
-        project_root,
+        &root_dir,
         &agents_dir,
         &files_to_migrate,
         &skills_choices,
@@ -3546,29 +4353,42 @@ fn init_wizard_with_renderer(
 }
 
 /// Helper function to copy a directory recursively
-fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
+fn copy_dir_all_in(src: &Path, dst: &ScopedDir) -> Result<()> {
     let source_root = src
         .canonicalize()
         .with_context(|| format!("Failed to resolve source directory: {}", src.display()))?;
     copy_dir_all_from_root(src, dst, &source_root)
 }
 
-fn copy_dir_all_from_root(src: &Path, dst: &Path, source_root: &Path) -> Result<()> {
-    fs::create_dir_all(dst)?;
+#[cfg(test)]
+fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
+    let parent = dst
+        .parent()
+        .with_context(|| format!("Destination directory has no parent: {}", dst.display()))?;
+    let name = dst
+        .file_name()
+        .with_context(|| format!("Destination directory has no name: {}", dst.display()))?;
+    let root = ScopedDir::open_project_root(parent)?;
+    let (scoped_dst, _) = root.ensure_subdir(Path::new(name))?;
+    copy_dir_all_in(src, &scoped_dst)
+}
+
+fn copy_dir_all_from_root(src: &Path, dst: &ScopedDir, source_root: &Path) -> Result<()> {
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let src_path = entry.path();
-        let dst_path = dst.join(entry.file_name());
+        let name = entry.file_name();
 
         // Use symlink_metadata to detect symlinks without following them
         let metadata = entry.path().symlink_metadata()?;
 
         if metadata.is_symlink() {
-            copy_symlink(&src_path, &dst_path, source_root)?;
+            copy_symlink_into_dir(&src_path, dst, &name, source_root)?;
         } else if metadata.is_dir() {
-            copy_dir_all_from_root(&src_path, &dst_path, source_root)?;
+            let (child_dst, _) = dst.ensure_subdir(Path::new(&name))?;
+            copy_dir_all_from_root(&src_path, &child_dst, source_root)?;
         } else {
-            fs::copy(&src_path, &dst_path)?;
+            copy_file_into_scoped_dir(&src_path, dst, &name, true)?;
         }
     }
     Ok(())
@@ -7766,5 +8586,316 @@ type = "symlink"
             mcp_json
         );
         assert!(temp_dir.path().join(".codex/config.toml").exists());
+    }
+
+    // ==========================================================================
+    // SYMLINK CONFINEMENT / CAPABILITY DIRECTORY HANDLE REGRESSION TESTS
+    // ==========================================================================
+
+    #[test]
+    #[cfg(unix)]
+    fn test_init_rejects_dangling_agents_md_symlink_without_force() {
+        use std::os::unix::fs as unix_fs;
+
+        let temp_dir = TempDir::new().unwrap();
+        let repo = temp_dir.path().join("repo");
+        let agents_dir = repo.join(".agents");
+        fs::create_dir_all(&agents_dir).unwrap();
+        let outside_file = temp_dir.path().join("outside-dangling.md");
+        unix_fs::symlink("../../outside-dangling.md", agents_dir.join("AGENTS.md")).unwrap();
+
+        let err = init(&repo, false, DEFAULT_CONFIG).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(".agents/AGENTS.md"),
+            "expected error to identify .agents/AGENTS.md, got: {msg}"
+        );
+        assert!(
+            !outside_file.exists(),
+            "dangling symlink target outside project_root must not be created"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_init_rejects_symlinked_agents_directory_without_force() {
+        use std::os::unix::fs as unix_fs;
+
+        let temp_dir = TempDir::new().unwrap();
+        let repo = temp_dir.path().join("repo");
+        let outside_dir = temp_dir.path().join("outside-dir");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        unix_fs::symlink("../outside-dir", repo.join(".agents")).unwrap();
+
+        let err = init(&repo, false, DEFAULT_CONFIG).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(".agents"),
+            "expected error to identify .agents, got: {msg}"
+        );
+        assert!(
+            fs::read_dir(&outside_dir).unwrap().next().is_none(),
+            "outside-dir must remain completely untouched"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_init_rejects_symlinked_config_with_force_and_preserves_canary() {
+        use std::os::unix::fs as unix_fs;
+
+        let temp_dir = TempDir::new().unwrap();
+        let repo = temp_dir.path().join("repo");
+        let agents_dir = repo.join(".agents");
+        fs::create_dir_all(&agents_dir).unwrap();
+        let outside_file = temp_dir.path().join("outside-existing.toml");
+        fs::write(&outside_file, "CANARY\n").unwrap();
+        unix_fs::symlink(
+            "../../outside-existing.toml",
+            agents_dir.join("agentsync.toml"),
+        )
+        .unwrap();
+
+        let err = init(&repo, true, DEFAULT_CONFIG).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(".agents/agentsync.toml"),
+            "expected error to identify .agents/agentsync.toml, got: {msg}"
+        );
+        assert_eq!(
+            fs::read_to_string(&outside_file).unwrap(),
+            "CANARY\n",
+            "external canary file must remain unmodified even with --force"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_init_rejects_symlinked_agents_subdirectory() {
+        use std::os::unix::fs as unix_fs;
+
+        let temp_dir = TempDir::new().unwrap();
+        let repo = temp_dir.path().join("repo");
+        let agents_dir = repo.join(".agents");
+        let outside_dir = temp_dir.path().join("outside-skills");
+        fs::create_dir_all(&agents_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        unix_fs::symlink("../../outside-skills", agents_dir.join("skills")).unwrap();
+
+        let err = init(&repo, false, DEFAULT_CONFIG).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(".agents/skills"),
+            "expected error to identify .agents/skills, got: {msg}"
+        );
+        assert!(fs::read_dir(&outside_dir).unwrap().next().is_none());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_wizard_rejects_symlinked_agents_md_and_config_even_with_force() {
+        use std::os::unix::fs as unix_fs;
+
+        let temp_dir = TempDir::new().unwrap();
+        let repo = temp_dir.path().join("repo");
+        let agents_dir = repo.join(".agents");
+        fs::create_dir_all(&agents_dir).unwrap();
+        fs::write(repo.join("CLAUDE.md"), "# Claude instructions").unwrap();
+
+        let outside_agents_md = temp_dir.path().join("outside-agents.md");
+        fs::write(&outside_agents_md, "OUTSIDE_AGENTS_CANARY").unwrap();
+        unix_fs::symlink("../../outside-agents.md", agents_dir.join("AGENTS.md")).unwrap();
+
+        let mut renderer = ScriptedWizardRenderer {
+            migrate: true,
+            selected_files: vec![0],
+            skills_modes: vec![],
+            backup: false,
+        };
+
+        let err = init_wizard_with_renderer(&repo, true, None, &mut renderer).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(".agents/AGENTS.md"),
+            "expected error to identify .agents/AGENTS.md, got: {msg}"
+        );
+        assert_eq!(
+            fs::read_to_string(&outside_agents_md).unwrap(),
+            "OUTSIDE_AGENTS_CANARY"
+        );
+
+        // Now replace AGENTS.md with normal file and test symlinked agentsync.toml
+        fs::remove_file(agents_dir.join("AGENTS.md")).unwrap();
+        let outside_config = temp_dir.path().join("outside-config.toml");
+        fs::write(&outside_config, "OUTSIDE_CONFIG_CANARY").unwrap();
+        unix_fs::symlink(
+            "../../outside-config.toml",
+            agents_dir.join("agentsync.toml"),
+        )
+        .unwrap();
+
+        let mut renderer = ScriptedWizardRenderer {
+            migrate: true,
+            selected_files: vec![0],
+            skills_modes: vec![],
+            backup: false,
+        };
+        let err = init_wizard_with_renderer(&repo, true, None, &mut renderer).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(".agents/agentsync.toml"),
+            "expected error to identify .agents/agentsync.toml, got: {msg}"
+        );
+        assert_eq!(
+            fs::read_to_string(&outside_config).unwrap(),
+            "OUTSIDE_CONFIG_CANARY"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_wizard_rejects_symlinked_migration_destinations() {
+        use std::os::unix::fs as unix_fs;
+
+        // 1. Symlinked single-file migration target (.agents/.aider.conf.yml -> outside)
+        let temp_dir = TempDir::new().unwrap();
+        let repo = temp_dir.path().join("repo");
+        let agents_dir = repo.join(".agents");
+        fs::create_dir_all(&agents_dir).unwrap();
+        fs::write(repo.join(".aider.conf.yml"), "model: claude\n").unwrap();
+        let outside_file = temp_dir.path().join("outside-aider.yml");
+        fs::write(&outside_file, "AIDER_CANARY").unwrap();
+        unix_fs::symlink(
+            "../../outside-aider.yml",
+            agents_dir.join(".aider.conf.yml"),
+        )
+        .unwrap();
+
+        let mut renderer = ScriptedWizardRenderer {
+            migrate: true,
+            selected_files: vec![0],
+            skills_modes: vec![],
+            backup: false,
+        };
+        let err = init_wizard_with_renderer(&repo, false, None, &mut renderer).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(".agents/.aider.conf.yml"),
+            "expected error to identify .agents/.aider.conf.yml, got: {msg}"
+        );
+        assert_eq!(fs::read_to_string(&outside_file).unwrap(), "AIDER_CANARY");
+
+        // 2. Symlinked Pi system prompt destination (.agents/pi/SYSTEM.md -> outside)
+        let temp_dir2 = TempDir::new().unwrap();
+        let repo2 = temp_dir2.path().join("repo");
+        fs::create_dir_all(repo2.join(".pi")).unwrap();
+        fs::create_dir_all(repo2.join(".agents/pi")).unwrap();
+        fs::write(repo2.join(".pi/SYSTEM.md"), "# Pi prompt").unwrap();
+        let outside_pi = temp_dir2.path().join("outside-pi.md");
+        unix_fs::symlink("../../outside-pi.md", repo2.join(".agents/pi/SYSTEM.md")).unwrap();
+
+        let mut renderer2 = ScriptedWizardRenderer {
+            migrate: true,
+            selected_files: vec![0],
+            skills_modes: vec![],
+            backup: false,
+        };
+        let err2 = init_wizard_with_renderer(&repo2, false, None, &mut renderer2).unwrap_err();
+        let msg2 = format!("{err2:#}");
+        assert!(
+            msg2.contains(".agents/pi/SYSTEM.md"),
+            "expected error to identify .agents/pi/SYSTEM.md, got: {msg2}"
+        );
+        assert!(!outside_pi.exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_wizard_backup_rejects_symlinked_backup_dir_and_target() {
+        use std::os::unix::fs as unix_fs;
+
+        // 1. Symlinked .agents/backup directory
+        let temp_dir = TempDir::new().unwrap();
+        let repo = temp_dir.path().join("repo");
+        let outside_backup = temp_dir.path().join("outside-backup");
+        fs::create_dir_all(repo.join(".agents")).unwrap();
+        fs::create_dir_all(&outside_backup).unwrap();
+        fs::write(repo.join("CLAUDE.md"), "# Claude instructions").unwrap();
+        unix_fs::symlink("../../outside-backup", repo.join(".agents/backup")).unwrap();
+
+        let mut renderer = ScriptedWizardRenderer {
+            migrate: true,
+            selected_files: vec![0],
+            skills_modes: vec![],
+            backup: true,
+        };
+        let err = init_wizard_with_renderer(&repo, false, None, &mut renderer).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(".agents/backup"),
+            "expected error to identify .agents/backup, got: {msg}"
+        );
+        assert!(fs::read_dir(&outside_backup).unwrap().next().is_none());
+        assert!(
+            repo.join("CLAUDE.md").exists(),
+            "original CLAUDE.md must not be removed when backup fails"
+        );
+
+        // 2. Symlinked backup target file (.agents/backup/CLAUDE.md -> outside file)
+        let temp_dir2 = TempDir::new().unwrap();
+        let repo2 = temp_dir2.path().join("repo");
+        fs::create_dir_all(repo2.join(".agents/backup")).unwrap();
+        fs::write(repo2.join("CLAUDE.md"), "# Claude instructions").unwrap();
+        let outside_target = temp_dir2.path().join("outside-claude.md");
+        fs::write(&outside_target, "BACKUP_CANARY").unwrap();
+        unix_fs::symlink(
+            "../../../outside-claude.md",
+            repo2.join(".agents/backup/CLAUDE.md"),
+        )
+        .unwrap();
+
+        let mut renderer2 = ScriptedWizardRenderer {
+            migrate: true,
+            selected_files: vec![0],
+            skills_modes: vec![],
+            backup: true,
+        };
+        let err2 = init_wizard_with_renderer(&repo2, false, None, &mut renderer2).unwrap_err();
+        let msg2 = format!("{err2:#}");
+        assert!(
+            msg2.contains(".agents/backup/CLAUDE.md"),
+            "expected error to identify .agents/backup/CLAUDE.md, got: {msg2}"
+        );
+        assert_eq!(
+            fs::read_to_string(&outside_target).unwrap(),
+            "BACKUP_CANARY"
+        );
+        assert!(repo2.join("CLAUDE.md").exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_copy_dir_all_rejects_symlinked_destination_file() {
+        use std::os::unix::fs as unix_fs;
+
+        let temp_dir = TempDir::new().unwrap();
+        let src_dir = temp_dir.path().join("src");
+        let dst_dir = temp_dir.path().join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        fs::write(src_dir.join("rule.md"), "migrated rule").unwrap();
+
+        let outside_file = temp_dir.path().join("outside-rule.md");
+        fs::write(&outside_file, "RULE_CANARY").unwrap();
+        unix_fs::symlink("../outside-rule.md", dst_dir.join("rule.md")).unwrap();
+
+        let err = copy_dir_all(&src_dir, &dst_dir).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("rule.md"),
+            "expected error to identify rule.md, got: {msg}"
+        );
+        assert_eq!(fs::read_to_string(&outside_file).unwrap(), "RULE_CANARY");
     }
 }

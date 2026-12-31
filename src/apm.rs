@@ -1,5 +1,7 @@
 //! Offline, deliberately partial OpenAPM manifest projection.
-//! Only fixed labels, canonical target IDs and numeric positions leave this module.
+//! Manifest values are redacted. Lock reports additionally expose validated Git revisions.
+pub mod lock;
+pub mod marketplace;
 use crate::agent_ids::canonical_any_agent_id;
 use crate::diagnostics::open_root_directory;
 use anyhow::{Result, anyhow, ensure};
@@ -178,23 +180,32 @@ impl Report {
 /// Read only the project manifest. Never expand references or follow dependency paths.
 pub fn inspect(root: &Path) -> Result<Report> {
     let dir = open_root_directory(root).map_err(|_| anyhow!("Cannot open project directory"))?;
-    let unavailable = |_| anyhow!("Cannot read apm.yml");
+    let raw = read_input(&dir, "apm.yml")?;
+    manifest_report(&parse_input(&raw, "apm.yml")?)
+}
+
+pub(crate) fn read_input(dir: &cap_std::fs::Dir, name: &'static str) -> Result<String> {
+    let unavailable = |_| anyhow!("Cannot read {name}");
     // A FIFO can block on open before we can check the handle's type.
     let mut options = OpenOptions::new();
     options.read(true).follow(FollowSymlinks::No).nonblock(true);
-    let file = dir.open_with("apm.yml", &options).map_err(unavailable)?;
+    let file = dir.open_with(name, &options).map_err(unavailable)?;
     let meta = file.metadata().map_err(unavailable)?;
     ensure!(
         meta.is_file() && meta.len() <= LIMIT,
-        "Expected a regular apm.yml of at most 256 KiB"
+        "Expected a regular {name} of at most 256 KiB"
     );
     let mut raw = String::new();
     file.take(LIMIT + 1)
         .read_to_string(&mut raw)
         .map_err(unavailable)?;
-    ensure!(raw.len() as u64 <= LIMIT, "apm.yml exceeds 256 KiB");
-    let value: Value = serde_saphyr::from_str_with_options(
-        &raw,
+    ensure!(raw.len() as u64 <= LIMIT, "{name} exceeds 256 KiB");
+    Ok(raw)
+}
+
+fn parse_input(raw: &str, name: &'static str) -> Result<Value> {
+    serde_saphyr::from_str_with_options(
+        raw,
         serde_saphyr::options! {
             strict_booleans: true,
             duplicate_keys: serde_saphyr::DuplicateKeyPolicy::Error,
@@ -204,7 +215,10 @@ pub fn inspect(root: &Path) -> Result<Report> {
             },
         },
     )
-    .map_err(|_| invalid())?;
+    .map_err(|_| anyhow!("Invalid or unsupported {name} structure"))
+}
+
+fn manifest_report(value: &Value) -> Result<Report> {
     let root = value.as_object().ok_or_else(invalid)?;
     text(&value["name"])?;
     text(&value["version"])?;

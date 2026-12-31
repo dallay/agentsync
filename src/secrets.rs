@@ -4,6 +4,10 @@
 //! and provider integration interface as specified in ADR-002.
 //! This module provides a unified API for secret handling across all output channels.
 
+mod mcp;
+pub use mcp::McpSecretMode;
+pub(crate) use mcp::{contains_secret_reference, is_op_reference};
+
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -321,7 +325,7 @@ pub fn redact_args(args: &[String]) -> Vec<String> {
     let mut redact_next = false;
     args.iter()
         .map(|arg| {
-            if redact_next {
+            if redact_next || arg.contains("op://") {
                 redact_next = false;
                 return "<redacted>".into();
             }

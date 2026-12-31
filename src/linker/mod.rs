@@ -27,6 +27,8 @@ mod apply;
 mod clean;
 mod discovery;
 mod enumerate;
+#[cfg(test)]
+mod linker_timing;
 mod paths;
 mod quarantine;
 #[cfg(test)]
@@ -391,7 +393,7 @@ impl Linker {
                 record.backup_identity = Some(backup_identity);
             }
         }
-        self.update_locked_managed_symlink_snapshot()?;
+        self.upsert_locked_managed_symlink_target(&destination)?;
         Ok(())
     }
 
@@ -538,7 +540,7 @@ impl Linker {
             .context("pending managed symlink disappeared during reconciliation")?;
         record.pending_target = None;
         drop(records);
-        self.update_locked_managed_symlink_snapshot()
+        self.upsert_locked_managed_symlink_target(&destination)
     }
 
     fn selected_shared_symlink_projection_matches(
@@ -638,7 +640,7 @@ impl Linker {
             record.backup_identity = Some(backup_identity.to_string());
             record.pending_backup_identity = None;
         }
-        self.update_locked_managed_symlink_snapshot()
+        self.upsert_locked_managed_symlink_target(&destination)
     }
 
     pub(super) fn project_entry_identity(&self, path: &Path) -> Result<String> {
@@ -690,13 +692,21 @@ impl Linker {
         )
     }
 
-    fn update_locked_managed_symlink_snapshot(&self) -> Result<()> {
-        let records = self.managed_symlink_records.borrow().clone();
+    fn upsert_locked_managed_symlink_target(&self, destination: &str) -> Result<()> {
         let mut ownership = self.managed_symlink_ownership.borrow_mut();
         let Some(ownership) = ownership.as_mut() else {
             return Ok(());
         };
-        ownership.set_managed_symlink_targets(&self.project_root, &self.config_path, &records);
+        let records = self.managed_symlink_records.borrow();
+        let record = records
+            .get(destination)
+            .context("managed symlink record disappeared before updating ownership snapshot")?;
+        ownership.upsert_managed_symlink_target(
+            &self.project_root,
+            &self.config_path,
+            destination,
+            record,
+        );
         Ok(())
     }
 
@@ -1047,12 +1057,9 @@ impl Linker {
                 options.mcp_overwrite,
             );
 
-            let mut servers = self.config.mcp_servers.clone();
-            for (server_name, override_cfg) in &agent_config.mcp_servers {
-                let merged = override_cfg.apply_to(servers.get(server_name));
-                servers.insert(server_name.clone(), merged);
-            }
+            let mut servers = self.config.project_servers(agent_config);
             for (name, server) in plugin_servers {
+                self.config.mcp.secret_mode.check_plugin(server)?;
                 if let Some(existing) = servers.get(name) {
                     anyhow::ensure!(
                         existing == server,
@@ -1063,6 +1070,10 @@ impl Linker {
                 }
             }
 
+            self.config
+                .mcp
+                .secret_mode
+                .prepare(mcp_agent, &mut servers)?;
             resolved_agents.push(ResolvedAgentMcpConfig {
                 agent: mcp_agent,
                 config_agent_name: agent_name.clone(),
@@ -1072,6 +1083,23 @@ impl Linker {
         }
 
         if resolved_agents.is_empty() {
+            if self.has_mcp_sync_work(plugin_servers) {
+                let warning = match agents_filter {
+                    Some(filter) if !filter.is_empty() => format!(
+                        "No downstream MCP files were synced because zero enabled agent targets matched --agents {}. Enable a matching [agents.<id>] target in .agents/agentsync.toml or run `agentsync init`.",
+                        filter.join(",")
+                    ),
+                    _ => "No downstream MCP files were synced because zero enabled [agents.*] targets matched. Enable an agent target in .agents/agentsync.toml (for example `[agents.claude]` with `enabled = true`) or run `agentsync init`.".to_string(),
+                };
+                tracing::warn!(
+                    config_path = %self.config_path.display(),
+                    "{warning}"
+                );
+                return Ok(crate::mcp::McpSyncResult {
+                    warnings: vec![warning],
+                    ..Default::default()
+                });
+            }
             return Ok(crate::mcp::McpSyncResult::default());
         }
 
