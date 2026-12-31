@@ -86,13 +86,19 @@ fn test_symlink_creation_and_cleanup_file() {
         ..Default::default()
     };
 
-    let result = linker.sync(&options);
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::ERROR)
+        .with_test_writer()
+        .finish();
+    let result = tracing::subscriber::with_default(subscriber, || linker.sync(&options));
 
     if is_symlink_creation_supported() {
         assert!(result.is_ok(), "Sync failed: {:?}", result);
         let sync_result = result.unwrap();
-        assert_eq!(sync_result.created, 1);
-        assert_eq!(sync_result.errors, 0);
+        assert_eq!(sync_result.errors, 0, "sync result: {sync_result:?}");
+        assert_eq!(sync_result.created, 1, "sync result: {sync_result:?}");
 
         let dest = project_root.join("dest.md");
         assert!(dest.is_symlink(), "Expected dest.md to be a symlink");
@@ -159,12 +165,19 @@ fn test_symlink_creation_and_cleanup_directory() {
         ..Default::default()
     };
 
-    let result = linker.sync(&options);
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::ERROR)
+        .with_test_writer()
+        .finish();
+    let result = tracing::subscriber::with_default(subscriber, || linker.sync(&options));
 
     if is_symlink_creation_supported() {
         assert!(result.is_ok(), "Sync failed: {:?}", result);
         let sync_result = result.unwrap();
-        assert_eq!(sync_result.created, 1);
+        assert_eq!(sync_result.errors, 0, "sync result: {sync_result:?}");
+        assert_eq!(sync_result.created, 1, "sync result: {sync_result:?}");
 
         let dest_dir = project_root.join("dest_dir");
         assert!(
