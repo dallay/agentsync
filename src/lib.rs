@@ -13,6 +13,7 @@ pub mod config;
 pub mod context;
 pub mod diagnostics;
 pub mod explorer;
+pub(crate) mod fs_confinement;
 pub mod gitignore;
 pub mod import;
 pub mod init;

@@ -1,6 +1,6 @@
 //! Offline comparison of OpenAPM receipts. Never open paths named by a lock.
 use super::{Report, manifest_report, parse_input, read_input};
-use crate::diagnostics::open_root_directory;
+use crate::fs_confinement::open_root_directory;
 use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

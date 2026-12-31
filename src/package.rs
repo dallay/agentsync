@@ -2,7 +2,7 @@
 mod frozen;
 pub use frozen::install_frozen;
 mod resolver;
-use crate::diagnostics::open_root_directory;
+use crate::fs_confinement::open_root_directory;
 use crate::lock::{EnvLock, LockCategory, fingerprint};
 use crate::plugins::{LockedPlugin, LockedSourceKind, PluginLock};
 use anyhow::{Result, anyhow, ensure};

@@ -4,14 +4,13 @@
 //! both skill quality validation (#695) and static security audit (#688).
 //! All diagnostics are offline, read-only, and never execute code.
 
+use crate::fs_confinement::{open_entry_nofollow, open_root_directory};
+use cap_fs_ext::DirExt;
+use cap_std::fs::Dir as CapabilityDir;
 use serde::Serialize;
 use std::fmt;
 use std::io::{self, Read};
-use std::path::{Component, Path, PathBuf};
-
-use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
-use cap_std::ambient_authority;
-use cap_std::fs::{Dir as CapabilityDir, OpenOptions as CapabilityOpenOptions};
+use std::path::{Path, PathBuf};
 
 /// Schema version for the diagnostic JSON contract.
 pub const DIAGNOSTICS_SCHEMA_VERSION: u32 = 1;
@@ -683,124 +682,6 @@ pub struct TraversalReport {
     pub status: ScanStatus,
     pub coverage: TraversalCoverage,
     pub errors: Vec<ScanError>,
-}
-
-pub(crate) fn open_entry_nofollow(
-    directory: &cap_std::fs::Dir,
-    name: &std::ffi::OsStr,
-) -> std::io::Result<cap_std::fs::File> {
-    let mut options = CapabilityOpenOptions::new();
-    options.read(true).follow(FollowSymlinks::No);
-    directory.open_with(name, &options)
-}
-
-pub(crate) fn open_root_directory(root: &Path) -> io::Result<CapabilityDir> {
-    let absolute = if root.is_absolute() {
-        root.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(root)
-    };
-    let absolute = resolve_system_directory_aliases(&absolute);
-    open_absolute_directory_nofollow(&absolute)
-}
-
-fn resolve_system_directory_aliases(path: &Path) -> PathBuf {
-    #[cfg(target_os = "macos")]
-    for (alias, physical) in [
-        ("/var", "/private/var"),
-        ("/tmp", "/private/tmp"),
-        ("/etc", "/private/etc"),
-    ] {
-        if let Ok(relative) = path.strip_prefix(alias) {
-            return Path::new(physical).join(relative);
-        }
-    }
-    path.to_path_buf()
-}
-
-#[cfg(unix)]
-fn open_absolute_directory_nofollow(path: &Path) -> io::Result<CapabilityDir> {
-    let mut components = path.components();
-    if !matches!(components.next(), Some(Component::RootDir)) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "directory path is not absolute",
-        ));
-    }
-    let mut directories = vec![CapabilityDir::open_ambient_dir(
-        Path::new("/"),
-        ambient_authority(),
-    )?];
-    for component in components {
-        match component {
-            Component::RootDir | Component::CurDir => {}
-            Component::Normal(name) => {
-                let child = directories
-                    .last()
-                    .expect("root directory handle is present")
-                    .open_dir_nofollow(name)?;
-                directories.push(child);
-            }
-            Component::ParentDir => {
-                if directories.len() > 1 {
-                    directories.pop();
-                }
-            }
-            Component::Prefix(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "directory path contains an unsafe component",
-                ));
-            }
-        }
-    }
-    Ok(directories.pop().expect("root directory handle is present"))
-}
-
-#[cfg(windows)]
-fn open_absolute_directory_nofollow(path: &Path) -> io::Result<CapabilityDir> {
-    let mut components = path.components();
-    let Some(Component::Prefix(prefix)) = components.next() else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "directory path has no volume prefix",
-        ));
-    };
-    let mut volume_root = PathBuf::from(prefix.as_os_str());
-    volume_root.push("\\");
-    let mut directories = vec![CapabilityDir::open_ambient_dir(
-        &volume_root,
-        ambient_authority(),
-    )?];
-    for component in components {
-        match component {
-            Component::RootDir | Component::CurDir => {}
-            Component::Normal(name) => {
-                let child = directories
-                    .last()
-                    .expect("volume root handle is present")
-                    .open_dir_nofollow(name)?;
-                directories.push(child);
-            }
-            Component::ParentDir => {
-                if directories.len() > 1 {
-                    directories.pop();
-                }
-            }
-            Component::Prefix(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "directory path contains an unsafe component",
-                ));
-            }
-        }
-    }
-    Ok(directories.pop().expect("volume root handle is present"))
-}
-
-#[cfg(not(any(unix, windows)))]
-fn open_absolute_directory_nofollow(path: &Path) -> io::Result<CapabilityDir> {
-    CapabilityDir::open_ambient_dir(path, ambient_authority())
 }
 
 fn finalize_traversal_report(mut report: TraversalReport) -> TraversalReport {

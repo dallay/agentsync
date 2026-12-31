@@ -6,8 +6,9 @@
 
 use crate::diagnostics::{
     BoundedTraversal, Diagnostic, DiagnosticReport, ScanErrorCode, Severity, Span, ValidationRule,
-    fingerprint, open_root_directory, redact_evidence,
+    fingerprint, redact_evidence,
 };
+use crate::fs_confinement::open_root_directory;
 use cap_fs_ext::DirExt;
 use serde_json::Value;
 use std::collections::HashMap;

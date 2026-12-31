@@ -2,7 +2,7 @@
 //! Manifest values are redacted. Lock reports additionally expose validated Git revisions.
 pub mod lock;
 use crate::agent_ids::canonical_any_agent_id;
-use crate::diagnostics::open_root_directory;
+use crate::fs_confinement::open_root_directory;
 use anyhow::{Result, anyhow, ensure};
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
 use cap_std::fs::OpenOptions;
