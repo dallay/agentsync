@@ -496,6 +496,9 @@ de los bytes del archivo padre. La resolución es local y no usa red. Un padre a
 un ciclo, una referencia duplicada, un pin incorrecto o un conflicto falla la comprobación. El
 comando no descarga padres ni escribe locks.
 
+El digest se calcula sobre los bytes exactos guardados en el archivo padre. Los finales de línea y
+el salto de línea final son significativos; AgentSync no los normaliza antes de calcularlo.
+
 `.agents/policies/org-base.toml`:
 
 ```toml
@@ -512,8 +515,9 @@ pack_version = "1.3.0"
 extends = [{ name = "org-base", version = "2.1.0", sha256 = "6971561293e30249a422720a9aa9ad084af6bdcda75cc8d03cd9fe8ed42f1eef" }]
 ```
 
-La versión y el digest de la referencia deben coincidir con los bytes exactos del archivo padre. El
-padre y el pack de proyecto deben usar el esquema 3. Los requisitos y las denegaciones se acumulan;
+La versión y el digest de la referencia deben coincidir con los bytes exactos del archivo padre,
+incluidos los finales de línea y el salto final. El padre y el pack de proyecto deben usar el esquema
+3. Los requisitos y las denegaciones se acumulan;
 las listas de permitidos no vacías se intersectan; los límites numéricos toman el mínimo; los
 requisitos booleanos se combinan con OR. Destinos esperados distintos, una lista efectiva vacía o
 una regla requerida que se deniegue o no se permita produce un conflicto. Un pack de proyecto puede

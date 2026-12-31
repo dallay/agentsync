@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use super::{ParentPolicyReference, PolicyPack};
@@ -86,6 +86,7 @@ pub(super) fn merge_policies(
         .layers
         .last()
         .ok_or_else(|| PolicyConflict::new("Policy inheritance has no root pack"))?;
+    let enforce_conflicts = root.pack.schema_version == super::INHERITANCE_SCHEMA;
     let mut required_skills = std::collections::BTreeSet::new();
     let mut required_instructions = std::collections::BTreeSet::new();
     let mut required_targets = std::collections::BTreeSet::new();
@@ -192,21 +193,33 @@ pub(super) fn merge_policies(
         }
     }
 
-    let allowed_agents = finish_allowlist(allowed_agents, &denied_agents, "agent")?;
-    let allowed_skills = finish_allowlist(allowed_skills, &denied_skills, "skill")?;
-    let allowed_mcp_servers =
-        finish_allowlist(allowed_mcp_servers, &denied_mcp_servers, "MCP server")?;
-    let allowed_source_hosts =
-        finish_allowlist(allowed_source_hosts, &Default::default(), "source host")?;
-    for skill in &required_skills {
-        if denied_skills.contains(skill)
-            || allowed_skills
-                .as_ref()
-                .is_some_and(|allowed| !allowed.contains(skill))
-        {
-            return Err(PolicyConflict::new(
-                "Policy conflict: a required skill is denied or not permitted",
-            ));
+    let allowed_agents =
+        finish_allowlist(allowed_agents, &denied_agents, "agent", enforce_conflicts)?;
+    let allowed_skills =
+        finish_allowlist(allowed_skills, &denied_skills, "skill", enforce_conflicts)?;
+    let allowed_mcp_servers = finish_allowlist(
+        allowed_mcp_servers,
+        &denied_mcp_servers,
+        "MCP server",
+        enforce_conflicts,
+    )?;
+    let allowed_source_hosts = finish_allowlist(
+        allowed_source_hosts,
+        &Default::default(),
+        "source host",
+        enforce_conflicts,
+    )?;
+    if enforce_conflicts {
+        for skill in &required_skills {
+            if denied_skills.contains(skill)
+                || allowed_skills
+                    .as_ref()
+                    .is_some_and(|allowed| !allowed.contains(skill))
+            {
+                return Err(PolicyConflict::new(
+                    "Policy conflict: a required skill is denied or not permitted",
+                ));
+            }
         }
     }
 
@@ -363,16 +376,17 @@ fn finish_allowlist(
     values: Option<std::collections::BTreeSet<String>>,
     denied: &std::collections::BTreeSet<String>,
     kind: &str,
+    enforce_conflicts: bool,
 ) -> std::result::Result<Option<Vec<String>>, PolicyConflict> {
     let Some(values) = values else {
         return Ok(None);
     };
-    if values.is_empty() {
+    if enforce_conflicts && values.is_empty() {
         return Err(PolicyConflict::new(&format!(
             "Policy conflict: inherited {kind} allowlists have no common values"
         )));
     }
-    if values.iter().all(|value| denied.contains(value)) {
+    if enforce_conflicts && values.iter().all(|value| denied.contains(value)) {
         return Err(PolicyConflict::new(&format!(
             "Policy conflict: inherited {kind} allowlist denies every permitted value"
         )));
@@ -455,15 +469,27 @@ fn redact_effective_value(value: super::EffectiveRuleValue) -> super::EffectiveR
             }),
         },
         super::EffectiveRuleValue::Destinations { values } => {
+            let reserved_agents = values.keys().cloned().collect();
+            let mut used_agents = BTreeSet::new();
             super::EffectiveRuleValue::Destinations {
                 values: values
                     .into_iter()
                     .map(|(agent, targets)| {
+                        let agent =
+                            redact_map_key(&agent, "agent", &reserved_agents, &mut used_agents);
+                        let reserved_targets = targets.keys().cloned().collect();
+                        let mut used_targets = BTreeSet::new();
                         (
                             agent,
                             targets
                                 .into_iter()
                                 .map(|(target, destination)| {
+                                    let target = redact_map_key(
+                                        &target,
+                                        "target",
+                                        &reserved_targets,
+                                        &mut used_targets,
+                                    );
                                     (target, super::redact_policy_text(&destination))
                                 })
                                 .collect(),
@@ -473,6 +499,27 @@ fn redact_effective_value(value: super::EffectiveRuleValue) -> super::EffectiveR
             }
         }
         other => other,
+    }
+}
+
+fn redact_map_key(
+    key: &str,
+    kind: &str,
+    reserved: &BTreeSet<String>,
+    used: &mut BTreeSet<String>,
+) -> String {
+    if super::redact_policy_text(key) == key {
+        used.insert(key.to_string());
+        return key.to_string();
+    }
+
+    let mut index = 0;
+    loop {
+        let candidate = format!("<redacted-{kind}-{index}>");
+        if !reserved.contains(&candidate) && used.insert(candidate.clone()) {
+            return candidate;
+        }
+        index += 1;
     }
 }
 

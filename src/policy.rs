@@ -883,6 +883,23 @@ fn check_skills(
 
 /// Evaluate an in-memory pack against a config.
 pub fn evaluate_policy(policy: &PolicyPack, config: &Config, project_root: &Path) -> PolicyReport {
+    if policy.schema_version == INHERITANCE_SCHEMA
+        && policy
+            .extends
+            .as_ref()
+            .is_some_and(|parents| !parents.is_empty())
+    {
+        return PolicyReport::from_diagnostics(
+            "policy".to_string(),
+            vec![finding(
+                "policy-resolution",
+                Severity::Error,
+                ".agents/policies/policy.toml",
+                "policy",
+                "Cannot evaluate inherited policy without resolving local parent policies",
+            )],
+        );
+    }
     Evaluation {
         root: project_root,
         config,
@@ -1021,6 +1038,118 @@ mod tests {
         )
         .unwrap()
         .remove(0)
+    }
+
+    #[test]
+    fn schema_one_allowlist_warning_does_not_conflict_with_required_skill() {
+        let temp_dir = TempDir::new().unwrap();
+        create_project_policies(
+            &temp_dir,
+            &[(
+                "legacy",
+                "schema_version = 1\nrequired_skills = ['review']\nallowed_skills = ['other']\n",
+            )],
+        );
+        let skill = temp_dir.path().join(".agents/skills/review/SKILL.md");
+        fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        fs::write(&skill, "# Review").unwrap();
+
+        let report = evaluate_test_policy(&temp_dir, "legacy");
+
+        assert!(report.passed(), "{report:#?}");
+        assert!(report.diagnostics.iter().any(|diagnostic| {
+            diagnostic.rule_id == "allowed-skills" && diagnostic.severity == Severity::Warning
+        }));
+        assert!(
+            report
+                .effective_rules
+                .iter()
+                .any(|rule| rule.rule_id == "required_skills")
+        );
+    }
+
+    #[test]
+    fn schema_two_matching_allow_and_deny_entries_do_not_conflict_without_installed_skill() {
+        let temp_dir = TempDir::new().unwrap();
+        create_project_policies(
+            &temp_dir,
+            &[(
+                "legacy",
+                "schema_version = 2\nallowed_skills = ['review']\ndenied_skills = ['review']\n",
+            )],
+        );
+
+        let report = evaluate_test_policy(&temp_dir, "legacy");
+
+        assert!(report.passed(), "{report:#?}");
+        assert!(report.diagnostics.is_empty());
+        assert!(
+            report
+                .effective_rules
+                .iter()
+                .any(|rule| rule.rule_id == "denied_skills")
+        );
+    }
+
+    #[test]
+    fn in_memory_evaluation_rejects_unresolved_parent_references() {
+        let temp_dir = TempDir::new().unwrap();
+        let policy = PolicyPack {
+            schema_version: INHERITANCE_SCHEMA,
+            pack_version: Some("1.0.0".to_string()),
+            extends: Some(vec![ParentPolicyReference {
+                name: "organization".to_string(),
+                version: "1.0.0".to_string(),
+                sha256: "a".repeat(64),
+            }]),
+            ..Default::default()
+        };
+
+        let report = evaluate_policy(&policy, &Config::default(), temp_dir.path());
+
+        assert!(!report.passed(), "{report:#?}");
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.rule_id == "policy-resolution"),
+            "{report:#?}"
+        );
+    }
+
+    #[test]
+    fn effective_destination_report_redacts_agent_and_target_keys_without_collisions() {
+        let temp_dir = TempDir::new().unwrap();
+        create_project_policies(
+            &temp_dir,
+            &[(
+                "destination-secrets",
+                r#"schema_version = 3
+pack_version = "1.0.0"
+[expected_destinations]
+"token=SECRET_CANARY" = { "token=TARGET_CANARY" = "dest/one" }
+"token=SECOND_SECRET" = { "token=SECOND_TARGET" = "dest/two" }
+"#,
+            )],
+        );
+
+        let report = evaluate_test_policy(&temp_dir, "destination-secrets");
+        let destination_rule = report
+            .effective_rules
+            .iter()
+            .find(|rule| rule.rule_id == "expected_destinations")
+            .expect("effective destination rule");
+        let serialized = serde_json::to_string(destination_rule).unwrap();
+
+        assert!(!serialized.contains("SECRET_CANARY"), "{serialized}");
+        assert!(!serialized.contains("TARGET_CANARY"), "{serialized}");
+        assert!(!serialized.contains("SECOND_SECRET"), "{serialized}");
+        assert!(!serialized.contains("SECOND_TARGET"), "{serialized}");
+        let EffectiveRuleValue::Destinations { values } = &destination_rule.effective_value else {
+            panic!("expected destinations, got {destination_rule:#?}");
+        };
+        assert_eq!(values.len(), 2);
+        assert!(values.values().all(|targets| targets.len() == 1));
     }
 
     fn inherited_policy(parent_name: &str, version: &str, digest: &str) -> String {
@@ -1478,6 +1607,24 @@ extends = [{ name = "org-base", version = "2.0.0", sha256 = "0123456789abcdef012
         let report_ab = evaluate_test_policy(&project_ab, "project");
         let report_ba = evaluate_test_policy(&project_ba, "project");
 
+        let expected_required_skills = Some(vec![
+            "org-a".to_string(),
+            "org-b".to_string(),
+            "project".to_string(),
+        ]);
+        for report in [&report_ab, &report_ba] {
+            let required_skills = report
+                .effective_rules
+                .iter()
+                .find(|rule| rule.rule_id == "required_skills")
+                .expect("merged required skills rule");
+            assert_eq!(
+                required_skills.effective_value,
+                EffectiveRuleValue::StringSet {
+                    values: expected_required_skills.clone()
+                }
+            );
+        }
         assert_eq!(report_ab.effective_rules, report_ba.effective_rules);
     }
 

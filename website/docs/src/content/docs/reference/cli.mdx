@@ -603,6 +603,9 @@ pins the exact `pack_version` and lowercase SHA-256 of the parent file bytes. Pa
 local and offline. Missing or disabled parents, cycles, duplicate references, pin mismatches and
 conflicts fail the check. No command downloads a parent or writes a lock.
 
+The digest covers the exact bytes stored in the parent file. Line endings and the final newline are
+significant; AgentSync does not normalize them before hashing.
+
 `.agents/policies/org-base.toml`:
 
 ```toml
@@ -619,8 +622,9 @@ pack_version = "1.3.0"
 extends = [{ name = "org-base", version = "2.1.0", sha256 = "6971561293e30249a422720a9aa9ad084af6bdcda75cc8d03cd9fe8ed42f1eef" }]
 ```
 
-The reference version and digest must match the exact parent file bytes. Parents and child must use
-schema 3. Required rules and denials accumulate; non-empty allowlists intersect; numeric
+The reference version and digest must match the exact parent file bytes, including line endings and
+the final newline. Parents and child must use schema 3. Required rules and denials accumulate;
+non-empty allowlists intersect; numeric
 limits take the minimum; required booleans use OR. Different values for the same expected
 destination, an empty effective allowlist, or a required rule that is denied or not allowed is a
 conflict. A project pack can tighten an organizational rule but cannot weaken it.
