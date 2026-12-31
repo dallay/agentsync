@@ -593,13 +593,45 @@ guidance = "Team writing guide"
 instructions = "AGENTS.md"
 ```
 
-`allowed_source_hosts` requires schema 2; current validators reject it in schema 1. Older AgentSync
-releases ignore unknown policy fields and can return success without enforcing this rule. Pin an
-exact release that supports schema 2 in CI. Roll back the binary and policy packs together.
+`allowed_source_hosts` requires schema 2; current validators reject it in schema 1. Schema 3 adds
+policy inheritance and requires an exact `pack_version` in `X.Y.Z` form. Older AgentSync releases
+can ignore unknown policy fields and return success without enforcing them. Pin an exact release
+that supports the policy schema in CI. Roll back the binary and policy packs together.
 
-Each pack is evaluated independently in filename order. A denial in any pack wins.
-A profile can change configuration but cannot waive a policy. To make an exception,
-change the originating pack in a reviewed commit and record the reason there.
+For schema 3, `extends` entries refer only to `.agents/policies/<name>.toml`. Each parent reference
+pins the exact `pack_version` and lowercase SHA-256 of the parent file bytes. Parent resolution is
+local and offline. Missing or disabled parents, cycles, duplicate references, pin mismatches and
+conflicts fail the check. No command downloads a parent or writes a lock.
+
+The digest covers the exact bytes stored in the parent file. Line endings and the final newline are
+significant; AgentSync does not normalize them before hashing.
+
+`.agents/policies/org-base.toml`:
+
+```toml
+schema_version = 3
+pack_version = "2.1.0"
+required_skills = ["secure-review"]
+```
+
+`.agents/policies/project.toml`:
+
+```toml
+schema_version = 3
+pack_version = "1.3.0"
+extends = [{ name = "org-base", version = "2.1.0", sha256 = "6971561293e30249a422720a9aa9ad084af6bdcda75cc8d03cd9fe8ed42f1eef" }]
+```
+
+The reference version and digest must match the exact parent file bytes, including line endings and
+the final newline. Parents and child must use schema 3. Required rules and denials accumulate;
+non-empty allowlists intersect; numeric
+limits take the minimum; required booleans use OR. Different values for the same expected
+destination, an empty effective allowlist, or a required rule that is denied or not allowed is a
+conflict. A project pack can tighten an organizational rule but cannot weaken it.
+
+Each listed pack is checked as a root; a child check includes all of its resolved parents. A profile
+can change configuration but cannot waive a policy. To make an exception, change the originating
+pack in a reviewed commit and record the reason there.
 
 - Schema 2 treats allowlists, denials, limits, missing requirements and destination mismatches
   as errors. Empty allowlists impose no restriction. Agent and server limits count configured
@@ -613,14 +645,17 @@ change the originating pack in a reviewed commit and record the reason there.
   Required skills use `.agents/skills/ID/SKILL.md` or `.agents/skills/ID.md`.
   `required_targets` applies to enabled agents. Expected destinations check declared
   paths before links exist. Use forward slashes and avoid parent components.
-- `guidance` is a public label for advisory material. It emits a warning without fetching
-  documents or certifying model behavior or compliance with a writing standard.
+- `guidance` is local advisory metadata. AgentSync emits a generic warning and does not include the
+  label or source TOML in JSON. It does not fetch documents or certify model behavior or compliance
+  with a writing standard.
 - Unknown fields, unsupported versions and packs explicitly disabled with `enabled = false`
-  are reported as errors. No packs means no checks. JSON output schema 1 returns
-  `policies` for list and `passed` with `reports` for check. Findings include the pack name
-  at report level, rule ID, severity, target and relative source path. Operational errors
-  return `passed: false` and an `error` message. Exit codes are 0 for success, 1 for
-  violations or input failures and 2 for invalid CLI arguments.
+  are reported as errors. No packs means no checks. `policy list --json` uses output schema 1;
+  `policy check --json` uses output schema 2 and adds `effective_rules`, with each normalized rule
+  and its contributing pack name, version and relative path. The output omits source TOML and
+  `guidance` values; AgentSync secret redaction also applies to effective strings and diagnostic
+  text. Findings include the pack name at report level, rule ID, severity, target and relative
+  source path. Operational check errors return `passed: false` and an `error` message.
+  Exit codes are 0 for success, 1 for violations or input failures and 2 for invalid CLI arguments.
 
 ### `lock`
 

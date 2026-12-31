@@ -155,6 +155,17 @@ See ADR-002 for the complete redaction contract.
 | Imports (#696) | ✅ Can use ResolvedConfiguration for diffs | Provider-specific parsing |
 | Policy packs (#694) | ✅ Can validate against ResolvedConfiguration | - |
 
+### Policy Pack Inheritance (#868)
+
+Policy pack inheritance does not change the `ResolvedConfiguration` contract. `policy check` reads
+local packs under `.agents/policies/`, resolves schema-3 parents by exact version and SHA-256, and
+evaluates the monotonic effective rules offline. Child packs cannot relax inherited requirements,
+denials, allowlists or limits; incompatible effective rules fail closed.
+
+The schema-2 `policy check --json` report exposes normalized, secret-redacted effective rules and
+relative pack provenance. It omits policy source text and `guidance` values. Parent resolution does
+not fetch content, execute files, write locks or alter project configuration.
+
 ## Security Review
 
 An independent review of inspection and its regression tests found and prompted fixes for URL
