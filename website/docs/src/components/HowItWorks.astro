@@ -2,7 +2,18 @@
 // HowItWorks — 01 Define → 02 Apply → 03 Synced.
 // Numbers earned: the sequence IS the information. Transcript lines are
 // verbatim CLI output markers (✔ Linked, ✔ OK, Status: All good).
+import ScrollableCode from "./ScrollableCode.astro";
+
 const isSpanish = Astro.locals.starlightRoute.locale === "es";
+const defineSnippetLabel = isSpanish
+	? "Paso 1: ruta del archivo fuente"
+	: "Step 1: source file path";
+const applySnippetLabel = isSpanish
+	? "Paso 2: salida del comando apply"
+	: "Step 2: apply command output";
+const syncedSnippetLabel = isSpanish
+	? "Paso 3: salida del estado sincronizado"
+	: "Step 3: synced status output";
 ---
 
 <section class="how-section" aria-labelledby="how-heading">
@@ -18,7 +29,7 @@ const isSpanish = Astro.locals.starlightRoute.locale === "es";
 					? "Guarda las instrucciones, las skills y la configuración MCP en .agents/ como fuente única de verdad."
 					: "Keep instructions, skills, and MCP configuration in .agents/ — the single source of truth."}
 			</p>
-			<pre class="how-snippet"><code>.agents/AGENTS.md</code></pre>
+			<ScrollableCode as="pre" class="how-snippet" label={defineSnippetLabel}><code>.agents/AGENTS.md</code></ScrollableCode>
 		</li>
 		<li class="how-step">
 			<span class="how-num" aria-hidden="true">02</span>
@@ -28,8 +39,7 @@ const isSpanish = Astro.locals.starlightRoute.locale === "es";
 					? "Ejecuta un comando. AgentSync crea symlinks nativos: sin copias ni diferencias entre asistentes."
 					: "Run one command. AgentSync materializes native symlinks — no copies, no drift."}
 			</p>
-			<pre class="how-snippet"><code>$ agentsync apply
-✔ Linked: CLAUDE.md -&gt; .agents/AGENTS.md</code></pre>
+			<ScrollableCode as="pre" class="how-snippet" label={applySnippetLabel}><code>{"$ agentsync apply\n✔ Linked: CLAUDE.md -> .agents/AGENTS.md"}</code></ScrollableCode>
 		</li>
 		<li class="how-step">
 			<span class="how-num" aria-hidden="true">03</span>
@@ -39,8 +49,7 @@ const isSpanish = Astro.locals.starlightRoute.locale === "es";
 					? "Todos los asistentes acceden a los mismos archivos. Comprueba el estado cuando quieras."
 					: "Every assistant reads the same files. Verify the state anytime."}
 			</p>
-			<pre class="how-snippet"><code>✔ OK: CLAUDE.md -&gt; .agents/AGENTS.md
-Status: All good</code></pre>
+			<ScrollableCode as="pre" class="how-snippet" label={syncedSnippetLabel}><code>{"✔ OK: CLAUDE.md -> .agents/AGENTS.md\nStatus: All good"}</code></ScrollableCode>
 		</li>
 	</ol>
 </section>
@@ -100,7 +109,7 @@ Status: All good</code></pre>
 		line-height: 1.6;
 	}
 
-	.how-snippet {
+	.how-step :global(.how-snippet) {
 		margin: auto 0 0;
 		padding: 0.75rem;
 		border-radius: var(--as-radius-sm, 6px);

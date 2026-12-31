@@ -3,12 +3,14 @@
 import starlight from "@astrojs/starlight";
 import { defineConfig } from "astro/config";
 import Icons from "unplugin-icons/vite";
+import tableWrapperIntegration from "./src/plugins/rehype-table-wrapper.mjs";
 
 // https://astro.build/config
 export default defineConfig({
 	site: "https://dallay.github.io",
 	base: "/agentsync",
 	integrations: [
+		tableWrapperIntegration(),
 		starlight({
 			title: "AgentSync",
 			disable404Route: true,

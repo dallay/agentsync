@@ -1,0 +1,29 @@
+---
+// ScrollableCode — shared keyboard-focusable scrollable code/terminal primitive.
+// Ensures overflowing <pre>/<code> regions can be focused via Tab and scrolled
+// with arrow keys (WCAG 2.2 SC 2.1.1, 2.4.7, 4.1.2) with zero client-side JS.
+interface Props {
+	as?: "pre" | "code";
+	id?: string;
+	class?: string;
+	label: string;
+	role?: "region" | "group";
+}
+
+const {
+	as = "pre",
+	id,
+	class: className,
+	label,
+	role = "region",
+} = Astro.props;
+const Tag = as;
+---
+
+<Tag
+	id={id}
+	class:list={["as-scrollable-code", className]}
+	tabindex="0"
+	role={role}
+	aria-label={label}
+><slot /></Tag>

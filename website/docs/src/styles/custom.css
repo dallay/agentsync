@@ -487,10 +487,37 @@
 }
 
 /* ============================================
-   UNLAYERED — Touch targets & reduced motion
+   UNLAYERED — Focusable scroll regions, touch targets & reduced motion
    IMPORTANT: keep these rules UNLAYERED (no @layer). Unlayered author
    styles beat every Starlight @layer regardless of specificity.
    ============================================ */
+
+/* --- Focusable Scrollable Regions (WCAG 2.2 SC 2.1.1, 2.4.7, 1.3.1) --- */
+.as-table-scroll {
+	overflow-x: auto;
+	max-width: 100%;
+	border-radius: var(--as-radius-sm, 6px);
+}
+
+/* Restore native table semantics inside the scroll wrapper instead of
+   Starlight's display: block; overflow: auto directly on <table>. */
+.sl-markdown-content .as-table-scroll > table:not(:where(.not-content *)) {
+	display: table;
+	overflow: visible;
+	width: 100%;
+	margin-top: 0;
+}
+
+.as-scrollable-code {
+	overflow-x: auto;
+}
+
+.as-table-scroll:focus-visible,
+.as-scrollable-code:focus-visible {
+	outline: 2px solid var(--as-focus-ring);
+	outline-offset: 2px;
+	box-shadow: 0 0 0 5px var(--as-focus-ring-outer);
+}
 
 /* --- Touch Targets (44px = 2.75rem @ 16px root) --- */
 /* D6 split: own rule for the theme selector only, so .social-icons a

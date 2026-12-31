@@ -2,7 +2,12 @@
 // TerminalDemo — single narrative terminal: init → apply → status.
 // Every marker below is verbatim CLI output (✔ Created, ✔ Linked,
 // ✔ Sync complete, ✔ OK, Status: All good); absolute paths trimmed.
+import ScrollableCode from "./ScrollableCode.astro";
+
 const isSpanish = Astro.locals.starlightRoute.locale === "es";
+const terminalBodyLabel = isSpanish
+	? "Salida de terminal: inicializar, aplicar y verificar AgentSync"
+	: "Terminal output: initialize, apply, and verify AgentSync";
 ---
 
 <figure
@@ -17,18 +22,7 @@ const isSpanish = Astro.locals.starlightRoute.locale === "es";
 		<span class="terminal-dot"></span>
 		<span class="terminal-title">terminal</span>
 	</div>
-	<pre class="terminal-body"><code><span class="t-prompt">$</span> npx @dallay/agentsync init
-<span class="t-ok">✔ Created:</span> .agents/agentsync.toml
-<span class="t-ok">✔ Created:</span> .agents/AGENTS.md
-<span class="t-done">✨ Initialization complete!</span>
-
-<span class="t-prompt">$</span> npx @dallay/agentsync apply
-<span class="t-ok">✔ Linked:</span> CLAUDE.md -&gt; .agents/AGENTS.md
-<span class="t-ok">✔ Sync complete</span>
-
-<span class="t-prompt">$</span> npx @dallay/agentsync status
-<span class="t-ok">✔ OK:</span> CLAUDE.md -&gt; .agents/AGENTS.md
-Status: All good</code></pre>
+	<ScrollableCode as="pre" class="terminal-body" label={terminalBodyLabel}><code><span class="t-prompt">$</span> npx @dallay/agentsync init{"\n"}<span class="t-ok">✔ Created:</span> .agents/agentsync.toml{"\n"}<span class="t-ok">✔ Created:</span> .agents/AGENTS.md{"\n"}<span class="t-done">✨ Initialization complete!</span>{"\n\n"}<span class="t-prompt">$</span> npx @dallay/agentsync apply{"\n"}<span class="t-ok">✔ Linked:</span> CLAUDE.md -&gt; .agents/AGENTS.md{"\n"}<span class="t-ok">✔ Sync complete</span>{"\n\n"}<span class="t-prompt">$</span> npx @dallay/agentsync status{"\n"}<span class="t-ok">✔ OK:</span> CLAUDE.md -&gt; .agents/AGENTS.md{"\n"}Status: All good</code></ScrollableCode>
 </figure>
 
 <style>
@@ -63,7 +57,7 @@ Status: All good</code></pre>
 		font-size: 0.75rem;
 	}
 
-	.terminal-body {
+	.terminal-demo :global(.terminal-body) {
 		margin: 0;
 		padding: var(--as-space-lg, 24px);
 		overflow-x: auto;
@@ -71,6 +65,15 @@ Status: All good</code></pre>
 		font-family: var(--sl-font-mono);
 		font-size: 0.8125rem;
 		line-height: 1.8;
+		border: none;
+		border-radius: 0 0 var(--as-radius-md, 10px) var(--as-radius-md, 10px);
+	}
+
+	/* Inset two-color focus ring so .terminal-demo overflow: hidden never clips it. */
+	.terminal-demo :global(.terminal-body:focus-visible) {
+		outline: 2px solid var(--as-focus-ring);
+		outline-offset: -4px;
+		box-shadow: inset 0 0 0 2px var(--as-focus-ring-outer);
 	}
 
 	.t-prompt {
@@ -86,7 +89,7 @@ Status: All good</code></pre>
 	}
 
 	@media (max-width: 760px) {
-		.terminal-body {
+		.terminal-demo :global(.terminal-body) {
 			padding: var(--as-space-md, 16px);
 			font-size: 0.75rem;
 		}
