@@ -174,6 +174,56 @@ credenciales o tokens de tu configuración; trátalos como sensibles y evita con
 compartirlos. Prefiere referencias `${ENV_NAME}` para valores sensibles. La redacción de la CLI se
 aplica a informes y diagnósticos, no a los archivos generados para los proveedores.
 
+### Referencias de secretos opcionales
+
+Revisa todos los servidores y perfiles antes de cambiar el modo global. Para usar
+solo el entorno en Claude Code, elige `secret_mode = "references"` y
+`env = { API_TOKEN = "${DEMO_TOKEN}" }`. Para delegar en 1Password, usa este ejemplo.
+
+```toml
+[mcp]
+secret_mode = "onepassword"
+
+[agents.claude]
+enabled = true
+
+[mcp_servers.demo]
+command = "demo-server"
+args = ["serve"]
+env = { API_TOKEN = "op://team/demo/token" }
+```
+
+| Destino | Entorno nativo | 1Password |
+| --- | --- | --- |
+| Claude Code | stdio `env` y cabeceras HTTPS | Solo stdio `env` |
+| Codex CLI | No admitido por este modo | Solo stdio `env` |
+| Otros clientes | No admitido | No admitido |
+
+En ambos modos estrictos, desactiva el servidor en los agentes incompatibles.
+Se rechazan valores literales en los mapas, referencias en argumentos, comandos y
+URLs, y credenciales reconocibles en opciones sensibles. No se detectan todos los
+secretos en texto arbitrario. No uses secretos en rutas, nombres o argumentos.
+Usa HTTPS sin usuario, contraseña, consulta ni fragmento para las cabeceras.
+Define las variables en el entorno del cliente. [Claude Code](https://code.claude.com/docs/en/mcp)
+puede conservar referencias sin resolver o dejar vacías ciertas credenciales protegidas.
+
+Con 1Password, instala y autoriza la CLI en el equipo del cliente. Usa solo
+referencias `op://vault/item/field` u `op://vault/item/section/field` en ese
+servidor, con letras ASCII, números, punto, guion o guion bajo en cada segmento.
+El cliente ejecuta [`op run`](https://developer.1password.com/docs/cli/reference/commands/run/)
+con `-- demo-server serve`. Solo el entorno contiene las referencias. Si falta
+`op` o se deniega el acceso, corrige el permiso en el cliente. No hay alternativa
+en texto plano. Aprobar un plugin no autoriza la delegación.
+
+Los identificadores permanecen en la configuración y pueden revelar metadatos.
+Revisa la ruta de búsqueda de ejecutables, el servidor y el entorno heredado.
+Limita el acceso a la bóveda. El proveedor puede resolver otras referencias heredadas.
+El servidor y sus descendientes pueden leer los valores, registrarlos o guardarlos.
+AgentSync no crea cachés de valores ni controla las salidas del cliente. En Windows
+comprueba la resolución de `op.exe` y los permisos del usuario. La generación
+no prueba el inicio de sesión. El modo estricto no elimina valores anteriores de
+copias, archivos no gestionados o del historial de Git.
+
 ## Agentes globales
 
 Algunos asistentes guardan su configuración MCP en una ubicación global (de usuario), no en el directorio del proyecto. AgentSync los denomina **agentes globales**.
@@ -233,3 +283,16 @@ enabled = true
    - crea los directorios padre necesarios antes de escribir.
 
 > **Recomendación:** usa la estrategia `merge` para evitar sorpresas: se conservan las entradas de servidores existentes que no aparecen en tu TOML.
+
+## Diagnóstico activo
+
+Revisa el proyecto y sus perfiles antes de dar permiso. Prueba primero un solo servidor.
+`agentsync mcp test demo --allow-http` permite conexiones directas incluso a redes privadas
+y localhost. Revisa también la ruta de la URL. No sigue redirecciones ni usa proxy o reintentos.
+Envía `initialize` y, tras validar la respuesta, `notifications/initialized` al mismo destino
+con la sesión recibida. SSE no es compatible. Un 401 o 403 indica que se rechazó la prueba anónima.
+
+`agentsync mcp test local --allow-spawn` ejecuta el comando con tus permisos, sus argumentos,
+`PATH` y el entorno configurado. Puede modificar archivos, acceder a la red o descargar paquetes.
+Al terminar se mata el grupo de procesos. Un proceso que se desvincule puede sobrevivir.
+Usa solo programas de confianza. La prueba no invoca herramientas MCP ni certifica el servidor.

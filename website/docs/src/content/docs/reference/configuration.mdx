@@ -604,6 +604,16 @@ process, so review them before granting trust. Pi has no built-in subagent facil
 
 ## MCP (Model Context Protocol)
 
+Set `secret_mode` in the project-level `[mcp]` table. The default `legacy` preserves
+existing settings, including literal values. With `references`, every `env` and
+`headers` value must be a whole `${NAME}` reference. Headers also accept
+`Bearer ${NAME}`. The `onepassword` mode additionally supports
+`op://vault/item/field` for stdio. Review the
+<BaseLink href="/guides/mcp/">MCP guide</BaseLink> before enabling it.
+
+`mcp test` skips disabled servers in `--all` mode and refuses to run them by name.
+It omits configured HTTP headers and rejects URLs with credentials, queries or fragments.
+
 Use `agentsync mcp search <registry-id> --propose <local-name>` to preview a disabled remote.
 Review the hostname and permissions before copying the snippet. Keep `disabled = true` until you
 approve activation. Streamable HTTP maps to `type = "http"` and SSE to `type = "sse"`.
@@ -612,3 +622,9 @@ No registry headers, arguments or environment variables are imported.
 Configuration for MCP servers is managed under the `[mcp]` and `[mcp_servers]` sections.
 
 For a detailed guide on how to use MCP with AgentSync, see the <BaseLink href="/guides/mcp/">MCP Integration Guide</BaseLink>.
+
+## GitHub Actions
+
+In GitHub Actions, set `path` to the directory containing `agentsync.toml` or
+`.agents/agentsync.toml`. For no downloads, pair `offline: "true"` with
+`archive` and pin the version and SHA-512 in a trusted workflow.

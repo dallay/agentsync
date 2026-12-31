@@ -56,6 +56,80 @@ fn run_plugin(project: &TempDir, args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
+fn subset_project(ids: &str) -> TempDir {
+    let project = setup_project();
+    let skills = project
+        .path()
+        .join("marketplace/plugins/engineering/skills");
+    fs::create_dir(skills.join("second")).unwrap();
+    let source = fs::read_to_string(skills.join("review/SKILL.md")).unwrap();
+    fs::write(
+        skills.join("second/SKILL.md"),
+        source.replace("name: review", "name: second"),
+    )
+    .unwrap();
+    let path = project.path().join(".agents/agentsync.toml");
+    let config = fs::read_to_string(&path).unwrap().replace(
+        r#"allowed_mcp = ["plugin/internal/engineering/safe-fixture"]"#,
+        &format!(r#"skill_subsets."internal/engineering" = [{ids}]"#),
+    );
+    fs::write(path, config).unwrap();
+    project
+}
+
+#[test]
+fn subset_only_installs_selected_skills_and_preserves_unmanaged_files() {
+    let project = subset_project(r#""review""#);
+    let skills = project.path().join(".agents/skills");
+    for _ in 0..2 {
+        let out = run_plugin(&project, &["add", "internal/engineering"]);
+        assert!(out.status.success(), "{out:?}");
+        assert!(!skills.join("second").exists());
+        assert!(skills.join("review/SKILL.md").is_file());
+    }
+    let out = run_plugin(&project, &["status", "--json"]);
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["skills"], 1);
+    assert_eq!(report["servers"], serde_json::json!([]));
+    fs::create_dir(skills.join("second")).unwrap();
+    fs::write(skills.join("second/local"), "mine").unwrap();
+    assert!(
+        run_plugin(&project, &["remove", "internal/engineering"])
+            .status
+            .success()
+    );
+    assert!(!skills.join("review").exists());
+    assert_eq!(
+        fs::read_to_string(skills.join("second/local")).unwrap(),
+        "mine"
+    );
+    assert!(
+        !fs::read_to_string(project.path().join(".agents/agentsync.toml"))
+            .unwrap()
+            .contains("internal/engineering")
+    );
+}
+
+#[test]
+fn subset_rejects_missing_duplicate_empty_and_occupied_names() {
+    for ids in [r#""missing""#, r#""review","review""#, "", r#""review""#] {
+        let project = subset_project(ids);
+        let agents = project.path().join(".agents");
+        if ids == r#""review""# {
+            fs::create_dir_all(agents.join("skills/review")).unwrap();
+            fs::write(agents.join("skills/review/SKILL.md"), "mine").unwrap();
+        }
+        assert!(
+            !run_plugin(&project, &["add", "internal/engineering"])
+                .status
+                .success(),
+            "{ids}"
+        );
+        assert!(!agents.join("plugins.lock.toml").exists());
+        assert!(!agents.join("skills/registry.json").exists());
+    }
+}
+
 #[test]
 fn plugin_cli_add_status_list_and_remove_are_deterministic() {
     let project = setup_project();
@@ -355,4 +429,384 @@ fn policy_checks_approved_plugin_servers_without_materializing_or_fetching() {
     );
     assert!(!root.join("marketplace").exists());
     assert!(!root.join(".mcp.json").exists());
+}
+
+fn build_valid_lockfile_contents() -> String {
+    let setup = TempDir::new().unwrap();
+    copy_tree(&fixture_root(), &setup.path().join("marketplace"));
+    let agents = setup.path().join(".agents");
+    fs::create_dir_all(&agents).unwrap();
+    fs::write(
+        agents.join("agentsync.toml"),
+        r#"
+[plugins]
+enabled = true
+lockfile = "plugins.lock.toml"
+
+[plugins.marketplaces.internal]
+source = "../marketplace"
+reference = "main"
+
+[[plugins.selections]]
+marketplace = "internal"
+plugin = "engineering"
+"#,
+    )
+    .unwrap();
+    let add = run_plugin(&setup, &["add", "internal/engineering"]);
+    assert!(
+        add.status.success(),
+        "fixture lock generation failed: {add:?}"
+    );
+    fs::read_to_string(setup.path().join(".agents/plugins.lock.toml")).unwrap()
+}
+
+#[test]
+fn plugin_cli_rejects_parent_traversal_local_marketplace_sources() {
+    let workspace = TempDir::new().unwrap();
+    let outside = workspace.path().join("outside-marketplace");
+    copy_tree(&fixture_root(), &outside);
+
+    let project = workspace.path().join("project");
+    let agents = project.join(".agents");
+    fs::create_dir_all(&agents).unwrap();
+    fs::write(
+        agents.join("agentsync.toml"),
+        r#"
+[plugins]
+enabled = true
+lockfile = "plugins.lock.toml"
+
+[plugins.marketplaces.local]
+source = "../../outside-marketplace"
+reference = "main"
+
+[[plugins.selections]]
+marketplace = "local"
+plugin = "engineering"
+"#,
+    )
+    .unwrap();
+
+    let add = Command::new(env!("CARGO_BIN_EXE_agentsync"))
+        .args([
+            "plugin",
+            "-p",
+            project.to_str().unwrap(),
+            "add",
+            "engineering@local",
+        ])
+        .output()
+        .unwrap();
+    assert!(!add.status.success(), "add unexpectedly succeeded: {add:?}");
+    assert!(
+        String::from_utf8_lossy(&add.stderr).contains("project boundary"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+    assert!(!project.join(".agents/skills/review/SKILL.md").exists());
+
+    // Pre-craft a lockfile pointing outside project_root and verify update/status/apply reject it.
+    let crafted_lock = build_valid_lockfile_contents()
+        .replace("internal/engineering", "local/engineering")
+        .replace("marketplace = \"internal\"", "marketplace = \"local\"")
+        .replace(
+            "location = \"../marketplace\"",
+            "location = \"../../outside-marketplace\"",
+        );
+    fs::write(agents.join("plugins.lock.toml"), crafted_lock).unwrap();
+
+    let update = Command::new(env!("CARGO_BIN_EXE_agentsync"))
+        .args([
+            "plugin",
+            "-p",
+            project.to_str().unwrap(),
+            "update",
+            "local/engineering",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !update.status.success(),
+        "update unexpectedly succeeded: {update:?}"
+    );
+
+    let status = Command::new(env!("CARGO_BIN_EXE_agentsync"))
+        .args(["plugin", "-p", project.to_str().unwrap(), "status"])
+        .output()
+        .unwrap();
+    assert!(
+        !status.status.success(),
+        "status unexpectedly succeeded: {status:?}"
+    );
+
+    let apply = Command::new(env!("CARGO_BIN_EXE_agentsync"))
+        .args(["apply", "-p", project.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        !apply.status.success(),
+        "apply unexpectedly succeeded: {apply:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&apply.stderr).contains("project boundary"),
+        "unexpected apply stderr: {}",
+        String::from_utf8_lossy(&apply.stderr)
+    );
+    assert!(!project.join(".agents/skills/review/SKILL.md").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn plugin_cli_rejects_symlink_escape_local_marketplace_sources() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = TempDir::new().unwrap();
+    let outside = workspace.path().join("outside-marketplace");
+    copy_tree(&fixture_root(), &outside);
+
+    let project = workspace.path().join("project");
+    let agents = project.join(".agents");
+    fs::create_dir_all(&agents).unwrap();
+    symlink(&outside, agents.join("linked-mp")).unwrap();
+    fs::write(
+        agents.join("agentsync.toml"),
+        r#"
+[plugins]
+enabled = true
+lockfile = "plugins.lock.toml"
+
+[plugins.marketplaces.linked]
+source = "linked-mp"
+reference = "main"
+
+[[plugins.selections]]
+marketplace = "linked"
+plugin = "engineering"
+"#,
+    )
+    .unwrap();
+
+    let add = Command::new(env!("CARGO_BIN_EXE_agentsync"))
+        .args([
+            "plugin",
+            "-p",
+            project.to_str().unwrap(),
+            "add",
+            "engineering@linked",
+        ])
+        .output()
+        .unwrap();
+    assert!(!add.status.success(), "add unexpectedly succeeded: {add:?}");
+    assert!(
+        String::from_utf8_lossy(&add.stderr).contains("symlink"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+    assert!(!project.join(".agents/skills/review/SKILL.md").exists());
+
+    // Pre-craft a lockfile pointing through the in-repo symlink and verify update/status/apply reject it.
+    let crafted_lock = build_valid_lockfile_contents()
+        .replace("internal/engineering", "linked/engineering")
+        .replace("marketplace = \"internal\"", "marketplace = \"linked\"")
+        .replace("location = \"../marketplace\"", "location = \"linked-mp\"");
+    fs::write(agents.join("plugins.lock.toml"), crafted_lock).unwrap();
+
+    let update = Command::new(env!("CARGO_BIN_EXE_agentsync"))
+        .args([
+            "plugin",
+            "-p",
+            project.to_str().unwrap(),
+            "update",
+            "linked/engineering",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !update.status.success(),
+        "update unexpectedly succeeded: {update:?}"
+    );
+
+    let status = Command::new(env!("CARGO_BIN_EXE_agentsync"))
+        .args(["plugin", "-p", project.to_str().unwrap(), "status"])
+        .output()
+        .unwrap();
+    assert!(
+        !status.status.success(),
+        "status unexpectedly succeeded: {status:?}"
+    );
+
+    let apply = Command::new(env!("CARGO_BIN_EXE_agentsync"))
+        .args(["apply", "-p", project.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        !apply.status.success(),
+        "apply unexpectedly succeeded: {apply:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&apply.stderr).contains("symlink"),
+        "unexpected apply stderr: {}",
+        String::from_utf8_lossy(&apply.stderr)
+    );
+    assert!(!project.join(".agents/skills/review/SKILL.md").exists());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod frozen {
+    use super::*;
+
+    fn run(project: &TempDir, args: &[&str]) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_agentsync"))
+            .current_dir(project.path())
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn clean() -> TempDir {
+        let project = setup_project();
+        let added = run_plugin(&project, &["add", "internal/engineering"]);
+        assert!(added.status.success(), "{added:?}");
+        let locked = run(&project, &["lock", "generate"]);
+        assert!(locked.status.success(), "{locked:?}");
+        fs::rename(
+            project.path().join(".agents/skills"),
+            project.path().join("expected"),
+        )
+        .unwrap();
+        project
+    }
+
+    fn locks(project: &TempDir) -> [Vec<u8>; 2] {
+        ["agentsync.lock.json", "plugins.lock.toml"]
+            .map(|file| fs::read(project.path().join(".agents").join(file)).unwrap())
+    }
+
+    fn install(project: &TempDir) -> std::process::Output {
+        run(project, &["package", "install", "--frozen"])
+    }
+
+    #[test]
+    fn requires_explicit_native_mode_and_rejects_linked_marketplace() {
+        let project = clean();
+        let before = locks(&project);
+        assert!(!run(&project, &["package", "install"]).status.success());
+        assert!(
+            !run(&project, &["package", "install", "--apm", "--frozen"])
+                .status
+                .success()
+        );
+        let market = project.path().join("marketplace");
+        let original = project.path().join("original");
+        fs::rename(&market, &original).unwrap();
+        std::os::unix::fs::symlink(original, market).unwrap();
+        assert!(!install(&project).status.success());
+        assert!(!project.path().join(".agents/skills").exists());
+        assert_eq!(locks(&project), before);
+    }
+
+    #[test]
+    fn subset_survives_frozen_restore() {
+        let project = subset_project(r#""second""#);
+        assert!(
+            run_plugin(&project, &["add", "internal/engineering"])
+                .status
+                .success()
+        );
+        assert!(run(&project, &["lock", "generate"]).status.success());
+        let before = locks(&project);
+        let skills = project.path().join(".agents/skills");
+        fs::rename(&skills, project.path().join("expected")).unwrap();
+        let out = install(&project);
+        assert!(out.status.success(), "{out:?}");
+        assert!(skills.join("second/SKILL.md").is_file());
+        assert!(!skills.join("review").exists());
+        assert_eq!(locks(&project), before);
+    }
+
+    #[test]
+    fn restores_clean_checkout_offline_and_keeps_locks_identical() {
+        let project = clean();
+        let before = locks(&project);
+        let out = install(&project);
+        assert!(out.status.success(), "{out:?}");
+        let root = project.path();
+        assert_eq!(
+            fs::read(root.join("expected/review/SKILL.md")).unwrap(),
+            fs::read(root.join(".agents/skills/review/SKILL.md")).unwrap()
+        );
+        assert!(
+            run(
+                &project,
+                &["lock", "verify", "--offline", "--fail-on-drift"]
+            )
+            .status
+            .success()
+        );
+        assert_eq!(locks(&project), before);
+        assert!(!root.join(".mcp.json").exists());
+        assert_eq!(install(&project).status.code(), Some(1));
+        assert_eq!(locks(&project), before);
+    }
+
+    #[test]
+    fn missing_lock_source_and_drift_do_not_publish_anything() {
+        for name in [
+            ".agents/plugins.lock.toml",
+            ".agents/agentsync.lock.json",
+            "marketplace",
+        ] {
+            let project = clean();
+            fs::rename(project.path().join(name), project.path().join("missing")).unwrap();
+            assert_eq!(install(&project).status.code(), Some(1));
+            assert!(!project.path().join(name).exists());
+            assert!(!project.path().join(".agents/skills").exists());
+        }
+        for name in ["marketplace/revision.txt", ".agents/agentsync.toml"] {
+            let project = clean();
+            let before = locks(&project);
+            fs::write(project.path().join(name), "CANARY").unwrap();
+            let result = install(&project);
+            assert_eq!(result.status.code(), Some(1));
+            assert!(!String::from_utf8_lossy(&result.stderr).contains("CANARY"));
+            assert_eq!(locks(&project), before);
+            assert!(!project.path().join(".agents/skills").exists());
+        }
+    }
+
+    #[test]
+    fn staged_receipt_mismatch_rolls_back_without_publication() {
+        use agentsync::lock::{EnvLock, LockCategory};
+        let project = clean();
+        let mut lock = EnvLock::load(project.path()).unwrap();
+        lock.entries.get_mut(&LockCategory::Skill).unwrap()[0].hash = "0".repeat(64);
+        lock.save(project.path()).unwrap();
+        let before = locks(&project);
+        let result = install(&project);
+        assert_eq!(result.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&result.stderr).contains("staged"));
+        assert_eq!(locks(&project), before);
+        assert!(!project.path().join(".agents/skills").exists());
+    }
+
+    #[test]
+    fn existing_and_symlinked_destinations_are_untouched() {
+        let project = clean();
+        let skills = project.path().join(".agents/skills");
+        let outside = TempDir::new().unwrap();
+        std::os::unix::fs::symlink(outside.path(), &skills).unwrap();
+        assert_eq!(install(&project).status.code(), Some(1));
+        assert!(skills.is_symlink());
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+        fs::remove_file(&skills).unwrap();
+        fs::create_dir(&skills).unwrap();
+        fs::write(skills.join("unmanaged"), "original").unwrap();
+        assert_eq!(install(&project).status.code(), Some(1));
+        assert_eq!(
+            fs::read_to_string(skills.join("unmanaged")).unwrap(),
+            "original"
+        );
+        assert_eq!(fs::read_dir(skills).unwrap().count(), 1);
+    }
 }

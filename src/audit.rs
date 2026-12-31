@@ -781,6 +781,7 @@ pub fn audit_mcp_server(
     // Check env values
     for (key, value) in &server.env {
         if is_sensitive_key(key)
+            && !crate::secrets::is_op_reference(value)
             && matches!(
                 classify_value(key, value),
                 SecretClassification::OpaqueSensitiveLiteral

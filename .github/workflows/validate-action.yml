@@ -40,3 +40,19 @@ jobs:
           curl -q -fsS --max-time 60 -o "$RUNNER_TEMP/cli.tgz" \
             "https://registry.npmjs.org/@dallay/agentsync-linux-x64/-/agentsync-linux-x64-$version.tgz"
           bash test.sh "$RUNNER_TEMP/cli.tgz" "$version" "$integrity"
+      - name: Validate optional checks and local SARIF output
+        id: gates
+        uses: ./.github/actions/validate
+        with:
+          path: fixture
+          agent: opencode
+          archive: ${{ runner.temp }}/cli.tgz
+          offline: "true"
+          checks: audit,plugins
+          sarif: "true"
+      - name: Check report without uploading
+        env:
+          REPORT: ${{ steps.gates.outputs.sarif-file }}
+        run: |
+          jq -e '.version == "2.1.0" and .runs[0].results == []' "$REPORT"
+          test ! -L fixture/AGENTS.md

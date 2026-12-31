@@ -471,7 +471,7 @@ impl crate::Linker {
         selected.sort_by_key(McpAgent::id);
         let root = self.project_root();
         let store = McpOwnershipStore::open(root)?;
-        let mut servers = config.mcp_servers.clone();
+        let mut plugins = BTreeMap::new();
         let inventory = crate::plugins::PluginManager::new(
             root.to_owned(),
             self.config_path().to_owned(),
@@ -481,17 +481,41 @@ impl crate::Linker {
         for entry in inventory.servers {
             if matches!(entry.approval, crate::plugins::PluginMcpApproval::Allowed) {
                 anyhow::ensure!(
-                    servers.get(&entry.name).is_none_or(|v| v == &entry.server),
+                    plugins.get(&entry.name).is_none_or(|v| v == &entry.server),
                     "Conflicting plugin MCP server"
                 );
-                servers.insert(entry.name, entry.server);
+                config.mcp.secret_mode.check_plugin(&entry.server)?;
+                plugins.insert(entry.name, entry.server);
             }
         }
-        let generator = McpGenerator::new(servers, config.mcp.merge_strategy);
-        let enabled = generator.get_enabled_servers();
+
         let mut seen = BTreeSet::new();
         let mut checks = Vec::new();
         for agent in selected {
+            let Some((_, settings)) = config
+                .agents
+                .iter()
+                .find(|(id, settings)| settings.enabled && McpAgent::from_id(id) == Some(agent))
+            else {
+                continue;
+            };
+            if !settings.effective_mcp_enabled(config.mcp.enabled) {
+                continue;
+            }
+            let mut servers = config.project_servers(settings);
+            for (name, server) in &plugins {
+                anyhow::ensure!(
+                    servers.get(name).is_none_or(|v| v == server),
+                    "Conflicting plugin MCP server"
+                );
+                servers.insert(name.clone(), server.clone());
+            }
+            config.mcp.secret_mode.prepare(agent, &mut servers)?;
+            let generator = McpGenerator::new(
+                servers,
+                settings.effective_mcp_merge_strategy(config.mcp.merge_strategy, false),
+            );
+            let enabled = generator.get_enabled_servers();
             let Some(path) = config_path_for_doctor(agent, root, &store) else {
                 checks.push(McpCheck::unresolved(agent));
                 continue;

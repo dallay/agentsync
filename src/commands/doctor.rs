@@ -144,17 +144,33 @@ fn check_mcp_servers(linker: &Linker) -> usize {
     if !linker.config().mcp.enabled {
         return 0;
     }
+    match linker.config().validate_mcp_secrets(None) {
+        Err(error) => {
+            println!("  {} {error}", "✗".red());
+            return 1;
+        }
+        Ok(true) if !command_exists("op") => {
+            println!(
+                "  {} Install 1Password CLI on the MCP client and authorize access before launch.",
+                "✗".red()
+            );
+            issues += 1;
+        }
+        Ok(_) => {}
+    }
     for (name, server) in &linker.config().mcp_servers {
         if server.disabled {
             continue;
         }
         if let Some(cmd) = &server.command {
+            let display = agentsync::secrets::redact_args(std::slice::from_ref(cmd));
+            let shown = display.first().map(String::as_str).unwrap_or("<redacted>");
             if !command_exists(cmd) {
                 println!(
                     "  {} MCP server {} command not found in PATH: {}",
                     "✗".red(),
                     name.bold(),
-                    cmd.bold()
+                    shown.bold()
                 );
                 issues += 1;
             } else {
@@ -162,7 +178,7 @@ fn check_mcp_servers(linker: &Linker) -> usize {
                     "  {} MCP server {} command executable: {}",
                     "✔".green(),
                     name.bold(),
-                    cmd.dimmed()
+                    shown.dimmed()
                 );
             }
         } else {

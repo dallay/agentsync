@@ -1415,46 +1415,50 @@ fn run_suggest_install(
     provider: &SuggestInstallProvider,
     output_mode: SuggestInstallOutputMode,
 ) -> Result<SuggestInstallJsonResponse> {
+    let max_concurrency = agentsync::skills::suggest::DEFAULT_BATCH_INSTALL_CONCURRENCY;
     match output_mode {
         SuggestInstallOutputMode::Json => {
             let (mode, selected_skill_ids) = resolve_install_mode_and_ids(args, response)?;
             let mut reporter = NoopInstallReporter;
-            service.install_selected_with_reporter(
+            service.install_selected_concurrent_with_reporter(
                 project_root,
                 response,
                 provider,
                 mode,
                 &selected_skill_ids,
+                max_concurrency,
                 &mut reporter,
-                install_skill_callback,
+                install_skill_deferred_registry_callback,
             )
         }
         SuggestInstallOutputMode::HumanLine { use_color } => {
             let (mode, selected_skill_ids) = resolve_install_mode_and_ids(args, response)?;
             print_suggest_install_batch_start(mode, selected_skill_ids.len(), use_color);
             let mut reporter = SuggestInstallLineReporter::new(use_color);
-            service.install_selected_with_reporter(
+            service.install_selected_concurrent_with_reporter(
                 project_root,
                 response,
                 provider,
                 mode,
                 &selected_skill_ids,
+                max_concurrency,
                 &mut reporter,
-                install_skill_callback,
+                install_skill_deferred_registry_callback,
             )
         }
         SuggestInstallOutputMode::HumanLive { use_color } => {
             let (mode, selected_skill_ids) = resolve_install_mode_and_ids(args, response)?;
             print_suggest_install_batch_start(mode, selected_skill_ids.len(), use_color);
             let mut reporter = SuggestInstallLiveReporter::new(use_color);
-            let result = service.install_selected_with_reporter(
+            let result = service.install_selected_concurrent_with_reporter(
                 project_root,
                 response,
                 provider,
                 mode,
                 &selected_skill_ids,
+                max_concurrency,
                 &mut reporter,
-                install_skill_callback,
+                install_skill_deferred_registry_callback,
             );
             reporter.finalize();
             result
@@ -1462,10 +1466,20 @@ fn run_suggest_install(
     }
 }
 
-/// Reusable install callback that bridges into the blocking skill installer.
-fn install_skill_callback(skill_id: &str, source: &str, target_root: &Path) -> Result<()> {
-    agentsync::skills::install::blocking_fetch_and_install_skill(skill_id, source, target_root)
-        .map_err(|error| anyhow::anyhow!(error))
+/// Reusable install callback that bridges into the blocking skill installer without writing
+/// `registry.json` per skill, allowing concurrent batch installs to commit the registry once.
+fn install_skill_deferred_registry_callback(
+    skill_id: &str,
+    source: &str,
+    target_root: &Path,
+) -> Result<Option<agentsync::skills::registry::SkillEntry>> {
+    agentsync::skills::install::blocking_fetch_and_install_skill_deferred_registry(
+        skill_id,
+        source,
+        target_root,
+    )
+    .map(Some)
+    .map_err(|error| anyhow::anyhow!(error))
 }
 
 /// No-op reporter for JSON output mode (results collected, no progress display).

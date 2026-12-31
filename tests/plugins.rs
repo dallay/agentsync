@@ -131,7 +131,18 @@ fn plugin_add_registers_a_missing_selection_in_project_config() {
 
 #[test]
 fn identical_skills_are_deduplicated_and_removed_only_after_last_owner() {
-    let (project, config) = setup_project();
+    check_shared_owners(false);
+    check_shared_owners(true);
+}
+
+fn check_shared_owners(subset: bool) {
+    let (project, mut config) = setup_project();
+    if subset {
+        config
+            .plugins
+            .skill_subsets
+            .insert("internal/engineering".into(), vec!["review".into()]);
+    }
     let manifest_path = project
         .path()
         .join("marketplace/.agents/plugins/marketplace.json");

@@ -106,6 +106,52 @@ When using the `--wizard` flag, AgentSync will guide you through the same initia
 10. Run a post-init validation summary that warns if a selected skills target is configured with `symlink-contents` while the destination is already a directory symlink to `.agents/skills`
 11. Optionally create backups of original files (after user confirmation, only for files that were copied)
 
+**Non-destructive Merge Behavior**:
+If `.agents/agentsync.toml` already exists without `[agents.*]` sections (or only contains minimal agent scaffolds created by `agentsync import --apply`), `agentsync init` and `agentsync init --wizard` merge the missing template `[agents.*]` definitions into `.agents/agentsync.toml` while preserving all existing `[mcp_servers.*]` tables and comments. When `.agents/agentsync.toml` is already fully initialized and contains `[mcp_servers.*]` entries, `init` preserves the file and warns explicitly that `--force` would overwrite and erase imported MCP servers.
+
+---
+
+### `import`
+
+Discovers and imports native MCP server configurations from supported AI assistants (such as `.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`, `.codex/config.toml`, `.gemini/settings.json`, and `opencode.json`) into `.agents/agentsync.toml`.
+
+By default, `agentsync import` runs in **dry-run preview mode** and does not modify any files on disk. Pass `--apply` to write the merged `[mcp_servers.<name>]` entries into `.agents/agentsync.toml`. Source native MCP files are never modified or deleted.
+
+```bash
+agentsync import [OPTIONS]
+```
+
+**Options**:
+- `-t, --targets <TARGETS>`: Comma-separated MCP agent IDs to import (e.g., `claude,cursor`). Defaults to auto-discovering project-level native MCP config files.
+- `--dry-run`: Preview discovered MCP servers and diffs without writing to disk (default unless `--apply` is passed; conflicts with `--apply`).
+- `--apply`: Write merged `[mcp_servers.<name>]` entries into `.agents/agentsync.toml`.
+- `--on-conflict <POLICY>`: Conflict resolution policy for existing entries and cross-agent server name collisions: `keep` (default), `overwrite`, or `skip`.
+- `--json`: Emit machine-readable JSON output with per-agent counts and redacted server diffs.
+- `--redact-secrets[=<BOOL>]`: Replace plaintext secret literals with `${ENV_VAR}` placeholders when writing config (default: `true`). Pass `--redact-secrets=false` to keep literal values.
+- `-p, --project-root <PROJECT_ROOT>`: Project root directory (defaults to current working directory).
+
+**Onboarding Workflow (`import`, `init`, and `apply`)**:
+You can run `init` or `import` in either order:
+
+1. **`import` first, then `apply` (or `init`)**:
+   - Preview native MCP servers:
+     ```bash
+     agentsync import --targets claude,cursor
+     ```
+     The dry-run preview prints an exact follow-up `agentsync import --apply ...` command with your supplied flags preserved.
+   - Apply the import:
+     ```bash
+     agentsync import --apply --targets claude,cursor
+     ```
+     When `.agents/agentsync.toml` does not exist yet, `agentsync import --apply` creates it with both the imported `[mcp_servers.*]` tables and minimal enabled `[agents.<id>]` sections for each discovered agent target so a follow-up `agentsync apply` reconciles downstream MCP configs immediately.
+   - Optionally run `agentsync init` later to add `.agents/AGENTS.md` and full agent symlink templates — `init` merges the missing template `[agents.*]` sections non-destructively while keeping all imported `[mcp_servers.*]` entries intact.
+2. **`init` first, then `import`, then `apply`**:
+   - Run `agentsync init` (or `agentsync init --wizard`) to scaffold `.agents/agentsync.toml` and `.agents/AGENTS.md`.
+   - Run `agentsync import --apply` to merge existing native MCP servers into `.agents/agentsync.toml` while preserving comments and existing `[agents.*]` blocks.
+   - Run `agentsync apply` to generate symlinks and reconcile downstream MCP configurations.
+
+If `.agents/agentsync.toml` already exists with zero enabled `[agents.*]` targets, `agentsync import --apply` and `agentsync apply` emit a warning explaining that no downstream MCP configs will be synced until at least one `[agents.<id>]` target is enabled or `agentsync init` is run.
+
 ---
 
 ### `apply`
@@ -438,6 +484,15 @@ Resolve the configured marketplace reference, validate the selected plugin, writ
 agentsync plugin add <MARKETPLACE/PLUGIN> [--json]
 ```
 
+To install only selected skills, add this table to the existing plugin configuration before running `plugin add internal/engineering`.
+
+```toml
+[plugins.skill_subsets]
+"internal/engineering" = ["review"]
+```
+
+Keep the matching `[[plugins.selections]]` entry. Use unique, nonempty lists of exact skill IDs. Missing IDs, unmanaged collisions and MCP approvals for this plugin fail the operation. Hooks and commands remain unsupported. The plugin lock pins the entire source. The environment lock covers the selection and installed files. Run `plugin remove` before narrowing an existing selection, then configure it again, add the plugin and regenerate the environment lock. Shared files remain until their last owner is removed. Omit the table for full plugin behavior.
+
 **Options**:
 - `--json`: Output machine-readable JSON.
 
@@ -538,13 +593,45 @@ guidance = "Team writing guide"
 instructions = "AGENTS.md"
 ```
 
-`allowed_source_hosts` requires schema 2; current validators reject it in schema 1. Older AgentSync
-releases ignore unknown policy fields and can return success without enforcing this rule. Pin an
-exact release that supports schema 2 in CI. Roll back the binary and policy packs together.
+`allowed_source_hosts` requires schema 2; current validators reject it in schema 1. Schema 3 adds
+policy inheritance and requires an exact `pack_version` in `X.Y.Z` form. Older AgentSync releases
+can ignore unknown policy fields and return success without enforcing them. Pin an exact release
+that supports the policy schema in CI. Roll back the binary and policy packs together.
 
-Each pack is evaluated independently in filename order. A denial in any pack wins.
-A profile can change configuration but cannot waive a policy. To make an exception,
-change the originating pack in a reviewed commit and record the reason there.
+For schema 3, `extends` entries refer only to `.agents/policies/<name>.toml`. Each parent reference
+pins the exact `pack_version` and lowercase SHA-256 of the parent file bytes. Parent resolution is
+local and offline. Missing or disabled parents, cycles, duplicate references, pin mismatches and
+conflicts fail the check. No command downloads a parent or writes a lock.
+
+The digest covers the exact bytes stored in the parent file. Line endings and the final newline are
+significant; AgentSync does not normalize them before hashing.
+
+`.agents/policies/org-base.toml`:
+
+```toml
+schema_version = 3
+pack_version = "2.1.0"
+required_skills = ["secure-review"]
+```
+
+`.agents/policies/project.toml`:
+
+```toml
+schema_version = 3
+pack_version = "1.3.0"
+extends = [{ name = "org-base", version = "2.1.0", sha256 = "6971561293e30249a422720a9aa9ad084af6bdcda75cc8d03cd9fe8ed42f1eef" }]
+```
+
+The reference version and digest must match the exact parent file bytes, including line endings and
+the final newline. Parents and child must use schema 3. Required rules and denials accumulate;
+non-empty allowlists intersect; numeric
+limits take the minimum; required booleans use OR. Different values for the same expected
+destination, an empty effective allowlist, or a required rule that is denied or not allowed is a
+conflict. A project pack can tighten an organizational rule but cannot weaken it.
+
+Each listed pack is checked as a root; a child check includes all of its resolved parents. A profile
+can change configuration but cannot waive a policy. To make an exception, change the originating
+pack in a reviewed commit and record the reason there.
 
 - Schema 2 treats allowlists, denials, limits, missing requirements and destination mismatches
   as errors. Empty allowlists impose no restriction. Agent and server limits count configured
@@ -558,14 +645,17 @@ change the originating pack in a reviewed commit and record the reason there.
   Required skills use `.agents/skills/ID/SKILL.md` or `.agents/skills/ID.md`.
   `required_targets` applies to enabled agents. Expected destinations check declared
   paths before links exist. Use forward slashes and avoid parent components.
-- `guidance` is a public label for advisory material. It emits a warning without fetching
-  documents or certifying model behavior or compliance with a writing standard.
+- `guidance` is local advisory metadata. AgentSync emits a generic warning and does not include the
+  label or source TOML in JSON. It does not fetch documents or certify model behavior or compliance
+  with a writing standard.
 - Unknown fields, unsupported versions and packs explicitly disabled with `enabled = false`
-  are reported as errors. No packs means no checks. JSON output schema 1 returns
-  `policies` for list and `passed` with `reports` for check. Findings include the pack name
-  at report level, rule ID, severity, target and relative source path. Operational errors
-  return `passed: false` and an `error` message. Exit codes are 0 for success, 1 for
-  violations or input failures and 2 for invalid CLI arguments.
+  are reported as errors. No packs means no checks. `policy list --json` uses output schema 1;
+  `policy check --json` uses output schema 2 and adds `effective_rules`, with each normalized rule
+  and its contributing pack name, version and relative path. The output omits source TOML and
+  `guidance` values; AgentSync secret redaction also applies to effective strings and diagnostic
+  text. Findings include the pack name at report level, rule ID, severity, target and relative
+  source path. Operational check errors return `passed: false` and an `error` message.
+  Exit codes are 0 for success, 1 for violations or input failures and 2 for invalid CLI arguments.
 
 ### `lock`
 
@@ -591,6 +681,14 @@ separately before verifying. The environment lock never installs dependencies, c
 local installation paths. Local files are checked by content, with no guarantee that
 they are tracked by Git. Missing registered skills and unpinned remote skill URLs stop
 generation. A content digest is not a privacy control. Keep credentials out of skill files.
+
+### GitHub Actions
+
+The [validation Action](https://github.com/dallay/agentsync/tree/main/.github/actions/validate)
+runs `inspect --strict --json` first. Use `checks: audit,plugins` to add
+`audit --all --format json` and `plugin status --json`. Use `fail-on: warning`
+to reject warnings. Reserve `status` for projects with materialized links.
+`sarif: "true"` requires audit and generates a local report without uploading it.
 
 ### `audit`
 
@@ -644,6 +742,66 @@ agentsync audit --plugin internal/example --format json
 
 ---
 
+### `package inspect`
+
+```bash
+agentsync package inspect --json
+agentsync package inspect --apm --project-root ./demo
+```
+
+Read selected plugin receipts from the default `.agents/agentsync.lock.json`
+(v2) and `.agents/plugins.lock.toml` (v1). Each selected plugin must match its
+environment fingerprint. Custom plugin lock locations are outside this command.
+With `--apm`, use the manifest and lock pair instead. Resolve any findings from
+`apm inspect --lock` first. Only the recorded parent is available for each
+transitive APM dependency. The report cannot infer omitted edges.
+
+JSON schema 1 lists packages with opaque identity fingerprints, source kind,
+direct status, presence of a requested ref and pin, and selected skill count.
+Edges point from parent to dependency. Zero selected names can mean all skills
+in APM. No paths, executable settings or raw refs are printed. The graph is
+derived in memory. It grants no ownership or MCP approval and creates no lock.
+Recompute it from the original pair after upgrades. Unsupported input versions
+require migration by the source tool. Exit 0 means the projection succeeded,
+1 means missing, inconsistent or unsupported inputs. Files are limited to
+256 KiB each. No installed content is checked or fetched.
+
+### `package plan`
+
+```bash
+agentsync package plan --json
+agentsync package plan --apm --project-root ./demo
+```
+
+Order already locked packages, with dependencies before their parents.
+Uses the same inputs and opaque identifiers as `package inspect`. JSON schema 1
+returns `order`. Independent packages are ordered by identifier. Shared rows
+must agree on source, pin, version, content hash and selected skills.
+
+The planner checks recorded Git constraints against the locked version. It
+supports exact full versions and Cargo-style caret, tilde and comparator
+requirements. It cannot infer missing APM edges, choose new versions or
+verify cached package bytes. No network or installation is attempted.
+Exit 0 returns the complete order. Missing receipts, conflicts, cycles,
+unsupported constraints or more than 2,048 rows or 8,192 edges fail with
+exit 1 and no partial plan.
+
+### `package install --frozen`
+
+```bash
+agentsync package install --frozen --project-root ./demo
+```
+
+On Linux and macOS, restore a missing `.agents/skills` from trusted local or
+cached native plugins selected in `.agents/agentsync.toml`. Both default locks
+(`agentsync.lock.json` v2 and `plugins.lock.toml` v1) must be present in
+`.agents/`. Plugins must reproduce the entire locked skill inventory.
+
+Use a temporary directory on the same filesystem as the project. AgentSync
+verifies the staged inventory before publishing it atomically. Drift or an
+existing destination causes exit 1. The command leaves locks unchanged,
+does not activate agents and cannot install APM packages.
+
 ### `apm inspect`
 
 ```bash
@@ -653,7 +811,7 @@ agentsync apm inspect --project-root ./demo --json
 
 Inspect the project's `apm.yml` offline. This reads a subset of the Microsoft APM
 1.0.2 manifest format. It never installs dependencies, runs scripts, contacts MCP
-servers or reads lockfiles. No AgentSync configuration is required.
+servers or reads lockfiles by default. No AgentSync configuration is required.
 
 JSON schema 1 returns `mappings` with a safe field location, state and optional
 canonical target. `equivalent` covers only a recognized ID. `lossy` flags a partial
@@ -666,6 +824,104 @@ Exit 1 indicates an unreadable or rejected manifest. Use a single UTF-8 document
 (up to 256 KiB) with string name and version. Duplicate keys, anchors, aliases,
 symlinked manifests and unsafe relative paths are rejected. This is a portability
 report, not full schema validation or proof of package integrity.
+
+#### Compare the APM lock
+
+```bash
+agentsync apm inspect --lock --json
+agentsync apm inspect --lock --lock-sha256 "$EXPECTED_SHA256"
+```
+
+With `--lock`, read `apm.lock.yaml` next to the manifest. Each file has the same
+256 KiB limit. Supported lock versions are the strings `"1"`, `"2"` and `"4"`.
+Without this flag the lock is ignored, even when it is malformed.
+
+The version 1 JSON report nests the original `manifest` report. Each row in
+`dependencies` has an origin, depth, optional Git commit, declaration location
+and a zero-based parent index when unambiguous. Depth 0 means the project,
+1 a direct dependency and higher values a transitive dependency. URLs and
+MCP credentials are omitted. Git comparisons use the manifest's `default_host`
+or github.com, virtual paths, development scope, refs and selected skills.
+MCP comparison covers declared names only. Local paths are compared as text, without opening them. Missing local content
+hashes are flagged. Registry sources are reported as unsupported. No resolver, package content or deployment paths
+are accessed.
+
+Exit 0 means the report was generated. Check `findings` for missing pins,
+unmatched declarations, changed refs or incomplete evidence. Exit 1 covers
+unreadable inputs, unsupported versions, malformed revisions or hashes and
+digest mismatches. Hash syntax alone cannot detect a valid-looking replacement.
+Supply 64 lowercase hex digits from an independently trusted source to check
+the exact lock bytes, including line endings. `digest_checked` refers only to
+this comparison. A match does not establish package integrity or ownership.
+
+### `apm marketplace search`
+
+```bash
+agentsync apm marketplace search engineering --source https://github.com/example/marketplace --ref main
+agentsync apm marketplace search engineering --source https://github.com/example/marketplace --ref main --json
+```
+
+Search package names in an explicitly selected GitHub marketplace. Each invocation
+requires an HTTPS GitHub repository URL and a branch, tag or full commit in `--ref`.
+`HEAD` is not accepted. The command resolves the requested ref to a full commit SHA
+and reads `marketplace.json` from `.agents/plugins/marketplace.json` or
+`.claude-plugin/marketplace.json`. It does not use marketplace aliases from project
+configuration. The query is a case-insensitive substring of the package name.
+
+The catalog must declare a `plugins` array with unique names and local package
+paths. Packages sharing `./` can select individual skills with a `skills` array of
+`./skills/<name>` paths. Missing selections fail the preview. Inline hooks and
+inline MCP definitions are reported as unsupported. Remote package descriptors,
+multiple catalogs, `metadata.pluginRoot` and HTTP redirects are rejected. If a
+repository moved, use its current URL. The publisher is self-declared and does not
+establish trust.
+
+Text is the default output. Use `--json` for deterministic JSON schema version 1.
+The report includes `query`, `source`, `requested_ref`, `resolved_revision`,
+`warnings` and `results`. Each result includes `name`, `version`, `publisher`,
+`marketplace_path` and `components`. If the catalog omits `owner`,
+`publisher` is `null` and the report includes a warning. If `owner` is present, it
+must contain a valid `name` or catalog validation fails. `components` separates
+compatible skills, MCP servers requiring approval and unsupported components. An empty
+`results` array means that no package matched. Duplicate JSON keys, duplicate package names,
+malformed entries and unsafe package paths are rejected.
+
+This command is read-only. It does not install packages, approve MCP servers, run
+package scripts, or change configuration or lockfiles. The catalog limit is 256 KiB.
+The archive download limit is 100 MiB; extraction is limited to 10,000 entries and
+500 MiB uncompressed. Set `GITHUB_TOKEN` in the environment when GitHub access needs
+authentication; do not put credentials in `--source`. The token is not included in
+the report or diagnostics.
+`apm inspect` and `apm inspect --lock` remain offline.
+
+### `mcp test`
+
+In `references` and `onepassword` modes, `apply --dry-run` checks references without
+resolving them. It checks only enabled servers on selected, enabled agents that receive
+MCP configuration. `--no-mcp` skips validation. Unsupported bindings cause exit 1 only
+within that scope. A successful preview does not validate every target.
+
+`doctor` checks for the `op` executable without running it. In these modes, an authorized
+`mcp test` reports `native_secret_binding_required` for nonempty `env` or `headers` or
+references in the command, arguments or URL. Test the connection in the client.
+
+```bash
+agentsync mcp test demo --allow-http
+agentsync mcp test local --allow-spawn --timeout 3
+agentsync mcp test --all --allow-http --allow-spawn --json
+```
+
+Run at the project root. Select an exact name or up to 16 enabled servers with `--all`.
+Uses the profiled project configuration without per-agent overrides. Checks MCP 2025-11-25
+initialization only. Supports Streamable HTTP with JSON responses and, on Linux and macOS,
+stdio. Checks run sequentially with a per-server deadline of 1–15 seconds (default 5)
+and a 64 KiB initialization response limit.
+
+JSON v1 contains `protocol_version`, `error` and `servers`. Each row identifies the server by
+one-based `index` in name order and includes `transport`, `state` and `elapsed_ms`.
+Exit 0 means every selected server was `healthy`. Exit 1 indicates configuration, consent
+or initialization failure, including `auth_denied`, `timeout`, `protocol_mismatch`,
+`handshake_failed`, `executable_not_found` or `unreachable`. Exit 2 means invalid arguments.
 
 ### `mcp search`
 

@@ -709,6 +709,112 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn multi_symlink_sync_runs_maintain_manifest_parity() {
+        let temp = TempDir::new().unwrap();
+        let project_root = temp.path().join("project");
+        let data_root = temp.path().join("data");
+        let skills_dir = project_root.join(".agents/skills");
+        fs::create_dir_all(&skills_dir).unwrap();
+        for i in 0..8 {
+            fs::write(
+                skills_dir.join(format!("skill-{i:02}.md")),
+                format!("# Skill {i}\n"),
+            )
+            .unwrap();
+        }
+        let config_path = project_root.join("agentsync.toml");
+        let config = Config {
+            source_dir: ".agents".into(),
+            agents: BTreeMap::from([(
+                "test".into(),
+                AgentConfig {
+                    targets: BTreeMap::from([(
+                        "skills".into(),
+                        TargetConfig {
+                            source: "skills".into(),
+                            destination: "links".into(),
+                            sync_type: SyncType::SymlinkContents,
+                            pattern: None,
+                            exclude: Vec::new(),
+                            mappings: Vec::new(),
+                        },
+                    )]),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+
+        let first = Linker::new(config.clone(), config_path.clone())
+            .with_mcp_ownership_data_root_for_tests(data_root.clone());
+        let first_result = first.sync(&SyncOptions::default()).unwrap();
+        assert_eq!(first_result.created, 8);
+        assert_eq!(first_result.errors, 0);
+        drop(first);
+
+        let store = McpOwnershipStore::open_at(&project_root, &data_root).unwrap();
+        let config_id = store.config_path_id(&project_root, &config_path);
+        let first_manifest = store.read_existing_read_only().unwrap().unwrap();
+        let first_targets = first_manifest.managed_symlink_targets[&config_id].clone();
+        assert_eq!(first_targets.len(), 8);
+        for i in 0..8 {
+            let key = format!("links/skill-{i:02}.md");
+            let record = first_targets
+                .get(&key)
+                .unwrap_or_else(|| panic!("missing manifest entry for {key}"));
+            assert_eq!(
+                record.agent_ids,
+                std::collections::BTreeSet::from(["test".to_string()])
+            );
+            assert_eq!(
+                record.expected_target,
+                format!("../.agents/skills/skill-{i:02}.md")
+            );
+            assert_eq!(record.pending_target, None);
+            assert_eq!(record.backup_identity, None);
+            assert_eq!(record.pending_backup_identity, None);
+        }
+
+        // Second sync with identical state should skip all symlinks and keep manifest identical.
+        let second = Linker::new(config.clone(), config_path.clone())
+            .with_mcp_ownership_data_root_for_tests(data_root.clone());
+        let second_result = second.sync(&SyncOptions::default()).unwrap();
+        assert_eq!(second_result.created, 0);
+        assert_eq!(second_result.updated, 0);
+        assert_eq!(second_result.skipped, 8);
+        assert_eq!(second_result.errors, 0);
+        drop(second);
+
+        let second_manifest = store.read_existing_read_only().unwrap().unwrap();
+        assert_eq!(
+            second_manifest.managed_symlink_targets[&config_id],
+            first_targets
+        );
+
+        // Add one more file and re-sync; manifest should gain only the new entry.
+        fs::write(skills_dir.join("skill-08.md"), "# Skill 8\n").unwrap();
+        let third =
+            Linker::new(config, config_path).with_mcp_ownership_data_root_for_tests(data_root);
+        let third_result = third.sync(&SyncOptions::default()).unwrap();
+        assert_eq!(third_result.created, 1);
+        assert_eq!(third_result.skipped, 8);
+        assert_eq!(third_result.errors, 0);
+        drop(third);
+
+        let third_manifest = store.read_existing_read_only().unwrap().unwrap();
+        let third_targets = &third_manifest.managed_symlink_targets[&config_id];
+        assert_eq!(third_targets.len(), 9);
+        assert_eq!(
+            third_targets["links/skill-08.md"].expected_target,
+            "../.agents/skills/skill-08.md"
+        );
+        for (key, record) in &first_targets {
+            assert_eq!(third_targets.get(key), Some(record));
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn shared_destination_updates_when_all_owners_select_the_same_target() {
         let temp = TempDir::new().unwrap();
         let project_root = temp.path().join("project");
