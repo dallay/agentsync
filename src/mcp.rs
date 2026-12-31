@@ -618,7 +618,6 @@ fn merge_standard_mcp(
 fn merge_standard_mcp_filtered(
     existing_servers: BTreeMap<String, Value>,
     new_servers: &BTreeMap<&str, &McpServerConfig>,
-    _context_msg: &str,
     server_to_value: fn(&McpServerConfig) -> Value,
 ) -> Result<String> {
     let mut existing = existing_servers;
@@ -727,7 +726,7 @@ macro_rules! impl_standard_mcp_formatter {
                         .into_iter()
                         .filter(|(name, _)| new_servers.contains_key(name.as_str()))
                         .collect();
-                    merge_standard_mcp_filtered(filtered_existing, new_servers, $parse_context, $server_to_value)
+                    merge_standard_mcp_filtered(filtered_existing, new_servers, $server_to_value)
                 }
             }
 

@@ -130,7 +130,6 @@ pub struct SymlinkContentsChildExpectation {
 /// Performs the synchronization of agent configurations
 pub struct Linker {
     config: Config,
-    #[allow(dead_code)]
     config_path: PathBuf,
     project_root: PathBuf,
     source_dir: PathBuf,

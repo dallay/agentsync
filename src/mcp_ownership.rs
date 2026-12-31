@@ -320,7 +320,8 @@ impl McpOwnershipStore {
         Ok(Some(manifest))
     }
 
-    pub(crate) fn project_id(&self) -> &str {
+    #[cfg(test)]
+    fn project_id(&self) -> &str {
         &self.project_id
     }
 
@@ -334,6 +335,7 @@ impl LockedOwnership {
         &self.manifest
     }
 
+    #[cfg(test)]
     pub(crate) fn manifest_mut(&mut self) -> &mut OwnershipManifest {
         &mut self.manifest
     }
@@ -477,6 +479,7 @@ impl LockedOwnership {
         self.has_pending_symlink_intents
     }
 
+    #[cfg(test)]
     pub(crate) fn record_before_write(
         &mut self,
         project_root: &Path,
