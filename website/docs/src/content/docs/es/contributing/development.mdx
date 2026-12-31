@@ -63,10 +63,11 @@ El workspace de JS actúa como wrapper y facilita la instalación mediante `pnpm
 ### Comandos habituales
 
 ```bash
-pnpm install        # Instala dependencias
-pnpm run             # Muestra los scripts disponibles
-pnpm --filter @dallay/agentsync run build
-pnpm --filter @dallay/agentsync run typecheck
+pnpm install                                   # Instala dependencias
+pnpm run                                       # Muestra los scripts disponibles
+pnpm --filter @dallay/agentsync run typecheck  # Verifica tipos con tsc --noEmit
+pnpm --filter @dallay/agentsync run build      # Compila TypeScript y marca lib/cli.js como ejecutable
+pnpm --filter @dallay/agentsync run test       # Ejecuta typecheck, build y node --test test/*.test.js
 ```
 
 ### Pruebas y calidad

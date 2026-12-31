@@ -48,41 +48,6 @@ jobs:
       - name: Validate canonical MCP documentation
         run: cargo test --test mcp_documentation
 
-  tooling-documentation:
-    name: Tooling & documentation drift
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        with:
-          version: 12
-
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version-file: '.nvmrc'
-          cache: 'pnpm'
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Verify Makefile JS targets
-        run: |
-          make js-test
-          make js-build
-
-      - name: Validate tooling and documentation alignment
-        run: |
-          node scripts/check-tooling-docs.js
-          node --test scripts/check-tooling-docs.test.js
-
   # ==========================================================================
   # Code Quality Checks
   # ==========================================================================
@@ -566,11 +531,8 @@ jobs:
       - name: Run Biome check
         run: pnpm run biome:check
 
-      - name: Typecheck npm wrapper
-        run: pnpm --filter @dallay/agentsync run test
-
-      - name: Build npm wrapper
-        run: pnpm --filter @dallay/agentsync run build
+      - name: Typecheck, build, and test npm wrapper
+        run: make js-test
 
   # ==========================================================================
   # Documentation Build

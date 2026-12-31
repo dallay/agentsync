@@ -61,13 +61,13 @@ The JS workspace acts as a wrapper to provide an easy installation path via `pnp
 
 ### Common Commands
 
-`npm/agentsync/package.json` uses TypeScript (`tsc --noEmit` for `typecheck`/`test` and `tsc` for `build`). Run these from the repository root with a scoped `pnpm` filter or via `make` targets:
+`npm/agentsync/package.json` uses TypeScript and Node's built-in test runner (`typecheck` runs `tsc --noEmit`, `build` compiles with `tsc` and sets executable permissions on `lib/cli.js`, and `test` runs `typecheck`, `build`, and `node --test test/*.test.js`). Run these from the repository root with a scoped `pnpm` filter or via `make` targets:
 
 ```bash
 pnpm install                                  # Install dependencies
 pnpm --filter @dallay/agentsync run typecheck # Verify TypeScript types (tsc --noEmit)
-pnpm --filter @dallay/agentsync run build     # Compile TypeScript to JS (tsc)
-pnpm --filter @dallay/agentsync run test      # Run package test script (tsc --noEmit)
+pnpm --filter @dallay/agentsync run build     # Compile TypeScript to JS and chmod lib/cli.js
+pnpm --filter @dallay/agentsync run test      # Run typecheck, build, and Node.js tests (node --test test/*.test.js)
 # Or via Make targets:
 make js-test
 make js-build
