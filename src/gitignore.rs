@@ -19,60 +19,218 @@ pub fn managed_markers(marker: &str) -> (String, String) {
 /// For regular repositories, returns `project_root/.git/info/exclude`.
 /// For worktrees, reads the `commondir` file from the worktree's gitdir to find
 /// the main repository's `.git` directory, then returns `commondir/info/exclude`.
-/// For submodules, returns `project_root/.git/info/exclude`.
+/// For submodules, returns `<gitdir>/info/exclude`.
+///
+/// Rejects symlinked `.git`, `gitdir`, `commondir`, and `info` paths, and verifies
+/// Git directory structure before returning a target path.
 ///
 /// Returns `None` if no Git repository is found.
 fn resolve_git_exclude_path(project_root: &Path) -> Result<Option<PathBuf>> {
-    let git_dir = project_root.join(".git");
-
-    if !git_dir.exists() {
-        return Ok(None);
-    }
-
-    if git_dir.is_file() {
-        // Worktree or submodule: .git is a file pointing to the actual gitdir
-        let content = fs::read_to_string(&git_dir)
-            .with_context(|| format!("Failed to read .git file: {}", git_dir.display()))?;
-
-        if let Some(line) = content.lines().next()
-            && let Some(path_str) = line.strip_prefix("gitdir: ")
-        {
-            let gitdir_path = if Path::new(path_str).is_absolute() {
-                Path::new(path_str).to_path_buf()
-            } else {
-                project_root.join(path_str)
-            };
-
-            // Try to read commondir for worktrees (located at gitdir/commondir)
-            let commondir_path = gitdir_path.join("commondir");
-            if commondir_path.exists() {
-                let commondir_content = fs::read_to_string(&commondir_path).with_context(|| {
-                    format!("Failed to read commondir: {}", commondir_path.display())
-                })?;
-
-                let common_path = commondir_content.trim();
-                let common_dir = if Path::new(common_path).is_absolute() {
-                    Path::new(common_path).to_path_buf()
-                } else {
-                    // commondir is relative to the gitdir parent
-                    gitdir_path
-                        .parent()
-                        .map(|p| p.join(common_path))
-                        .unwrap_or_else(|| PathBuf::from(common_path))
-                };
-
-                return Ok(Some(common_dir.join("info").join("exclude")));
-            }
-
-            // Fallback: use the gitdir's info/exclude
-            return Ok(Some(gitdir_path.join("info").join("exclude")));
+    let git_entry = project_root.join(".git");
+    let metadata = match fs::symlink_metadata(&git_entry) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("Failed to inspect .git entry: {}", git_entry.display()));
         }
+    };
 
-        return Ok(None);
+    if metadata.file_type().is_symlink() {
+        anyhow::bail!(
+            "Refusing to use symlinked .git entry: {}",
+            git_entry.display()
+        );
     }
 
-    // Regular repository
-    Ok(Some(git_dir.join("info").join("exclude")))
+    let resolved_git_dir = if metadata.file_type().is_dir() {
+        git_entry
+    } else if metadata.file_type().is_file() {
+        resolve_gitdir_from_file(project_root, &git_entry)?
+    } else {
+        anyhow::bail!(
+            "Refusing to use unsupported .git entry: {}",
+            git_entry.display()
+        );
+    };
+
+    Ok(Some(validate_info_dir(&resolved_git_dir)?))
+}
+
+fn parse_git_path_value<'a>(raw: &'a str, label: &str) -> Result<&'a str> {
+    if raw.trim().is_empty() {
+        anyhow::bail!("{label} path must not be empty");
+    }
+    if raw.contains(['\0', '\n', '\r']) {
+        anyhow::bail!("{label} path contains invalid control characters");
+    }
+
+    let trimmed = raw.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return Ok(&raw[..1]);
+    }
+    #[cfg(windows)]
+    if trimmed.ends_with(':') && raw.len() > trimmed.len() {
+        return Ok(&raw[..trimmed.len() + 1]);
+    }
+    Ok(trimmed)
+}
+
+fn ensure_real_directory(path: &Path, label: &str) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)
+        .with_context(|| format!("Failed to inspect {label}: {}", path.display()))?;
+    if metadata.file_type().is_symlink() {
+        anyhow::bail!("Refusing to follow symlinked {label}: {}", path.display());
+    }
+    if !metadata.file_type().is_dir() {
+        anyhow::bail!("Expected {label} to be a directory: {}", path.display());
+    }
+    Ok(())
+}
+
+fn ensure_real_file(path: &Path, label: &str) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)
+        .with_context(|| format!("Failed to inspect {label}: {}", path.display()))?;
+    if metadata.file_type().is_symlink() {
+        anyhow::bail!("Refusing to follow symlinked {label}: {}", path.display());
+    }
+    if !metadata.file_type().is_file() {
+        anyhow::bail!("Expected {label} to be a regular file: {}", path.display());
+    }
+    Ok(())
+}
+
+fn validate_info_dir(git_dir: &Path) -> Result<PathBuf> {
+    let info_dir = git_dir.join("info");
+    match fs::symlink_metadata(&info_dir) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            anyhow::bail!(
+                "Refusing to use symlinked Git info directory: {}",
+                info_dir.display()
+            );
+        }
+        Ok(metadata) if !metadata.file_type().is_dir() => {
+            anyhow::bail!(
+                "Expected Git info path to be a directory: {}",
+                info_dir.display()
+            );
+        }
+        Ok(_) => Ok(info_dir.join("exclude")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(info_dir.join("exclude")),
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "Failed to inspect Git info directory: {}",
+                info_dir.display()
+            )
+        }),
+    }
+}
+
+fn resolve_gitdir_from_file(project_root: &Path, git_file: &Path) -> Result<PathBuf> {
+    let content = fs::read_to_string(git_file)
+        .with_context(|| format!("Failed to read .git file: {}", git_file.display()))?;
+
+    let raw_gitdir = content
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("gitdir: "))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Invalid .git file (missing 'gitdir: ' entry): {}",
+                git_file.display()
+            )
+        })?;
+    let gitdir_str = parse_git_path_value(raw_gitdir, "gitdir")?;
+
+    let gitdir_path = if Path::new(gitdir_str).is_absolute() {
+        PathBuf::from(gitdir_str)
+    } else {
+        project_root.join(gitdir_str)
+    };
+
+    ensure_real_directory(&gitdir_path, "Git directory")?;
+    ensure_real_file(&gitdir_path.join("HEAD"), "Git HEAD file")?;
+
+    let commondir_path = gitdir_path.join("commondir");
+    match fs::symlink_metadata(&commondir_path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            anyhow::bail!(
+                "Refusing to read symlinked commondir file: {}",
+                commondir_path.display()
+            );
+        }
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            anyhow::bail!(
+                "Expected commondir to be a regular file: {}",
+                commondir_path.display()
+            );
+        }
+        Ok(_) => resolve_commondir(&gitdir_path, &commondir_path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            ensure_real_directory(&gitdir_path.join("objects"), "Git objects directory")?;
+            ensure_real_directory(&gitdir_path.join("refs"), "Git refs directory")?;
+            Ok(gitdir_path)
+        }
+        Err(error) => Err(error)
+            .with_context(|| format!("Failed to inspect commondir: {}", commondir_path.display())),
+    }
+}
+
+fn resolve_commondir(gitdir_path: &Path, commondir_path: &Path) -> Result<PathBuf> {
+    let commondir_content = fs::read_to_string(commondir_path)
+        .with_context(|| format!("Failed to read commondir: {}", commondir_path.display()))?;
+    let common_path = parse_git_path_value(commondir_content.trim(), "commondir")?;
+
+    let common_dir = if Path::new(common_path).is_absolute() {
+        PathBuf::from(common_path)
+    } else {
+        // Git resolves relative commondir paths against the worktree's gitdir.
+        gitdir_path.join(common_path)
+    };
+
+    ensure_real_directory(&common_dir, "Git common directory")?;
+    ensure_real_file(&common_dir.join("HEAD"), "Git common HEAD file")?;
+    ensure_real_directory(&common_dir.join("objects"), "Git common objects directory")?;
+
+    Ok(common_dir)
+}
+
+fn resolve_direct_git_exclude_path(project_root: &Path) -> Result<Option<PathBuf>> {
+    let git_dir = project_root.join(".git");
+    match fs::symlink_metadata(&git_dir) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            anyhow::bail!(
+                "Refusing to access symlinked .git entry: {}",
+                git_dir.display()
+            );
+        }
+        Ok(metadata) if metadata.file_type().is_dir() => {}
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("Failed to inspect .git entry: {}", git_dir.display()));
+        }
+    }
+
+    let info_dir = git_dir.join("info");
+    match fs::symlink_metadata(&info_dir) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            anyhow::bail!(
+                "Refusing to access symlinked Git info directory: {}",
+                info_dir.display()
+            );
+        }
+        Ok(metadata) if metadata.file_type().is_dir() => Ok(Some(info_dir.join("exclude"))),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "Failed to inspect Git info directory: {}",
+                info_dir.display()
+            )
+        }),
+    }
 }
 
 /// Update .gitignore or .git/info/exclude with managed entries
@@ -101,19 +259,11 @@ pub fn update_gitignore(
             .with_context(|| "Failed to resolve Git exclude path")?;
 
         match exclude_path {
-            Some(path) => {
-                // Ensure .git/info directory exists
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent).with_context(|| {
-                        format!("Failed to create directory: {}", parent.display())
-                    })?;
-                }
-                (
-                    path,
-                    ".git/info/exclude",
-                    Some(project_root.join(".gitignore")),
-                )
-            }
+            Some(path) => (
+                path,
+                ".git/info/exclude",
+                Some(project_root.join(".gitignore")),
+            ),
             None => {
                 anyhow::bail!(
                     "Cannot use local gitignore mode: no Git repository found at {}",
@@ -125,7 +275,7 @@ pub fn update_gitignore(
         (
             project_root.join(".gitignore"),
             ".gitignore",
-            Some(project_root.join(".git/info/exclude")),
+            resolve_direct_git_exclude_path(project_root)?,
         )
     };
 
@@ -163,7 +313,8 @@ pub fn update_gitignore(
     // Clean up the opposite file if it has managed entries (mode switch)
     // This runs in all modes including dry_run to show the planned cleanup
     let opposite_needs_cleanup = if let Some(ref opposite) = opposite_path {
-        if opposite.exists() {
+        let opposite_permissions = reject_gitignore_symlink(opposite)?;
+        if opposite_permissions.is_some() {
             let opposite_content = fs::read_to_string(opposite)
                 .with_context(|| format!("Failed to read opposite file: {}", opposite.display()))?;
             let cleaned = remove_managed_section(&opposite_content, &start_marker, &end_marker);
@@ -210,6 +361,11 @@ pub fn update_gitignore(
             mode_suffix
         );
         return Ok(());
+    }
+
+    if local && let Some(parent) = target_path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create directory: {}", parent.display()))?;
     }
 
     write_gitignore_atomically(&target_path, &new_content, existing_permissions)?;
@@ -278,16 +434,16 @@ pub fn cleanup_gitignore(
     };
 
     let opposite_path = if local {
-        project_root.join(".gitignore")
+        Some(project_root.join(".gitignore"))
     } else {
-        project_root.join(".git").join("info").join("exclude")
+        resolve_direct_git_exclude_path(project_root)?
     };
 
     let (start_marker, end_marker) = managed_markers(marker);
 
     // Clean the primary target file
-    if target_path.exists() {
-        let existing_permissions = reject_gitignore_symlink(&target_path)?;
+    let existing_permissions = reject_gitignore_symlink(&target_path)?;
+    if existing_permissions.is_some() {
         let existing_content = fs::read_to_string(&target_path).with_context(|| {
             format!("Failed to read {}: {}", display_name, target_path.display())
         })?;
@@ -316,37 +472,39 @@ pub fn cleanup_gitignore(
     }
 
     // Also clean the opposite file if it contains managed entries (handles mode switches)
-    if opposite_path.exists() {
+    if let Some(opposite_path) = opposite_path {
         let opposite_permissions = reject_gitignore_symlink(&opposite_path)?;
-        let opposite_content = fs::read_to_string(&opposite_path).with_context(|| {
-            format!("Failed to read opposite file: {}", opposite_path.display())
-        })?;
-        let cleaned_opposite =
-            remove_managed_section(&opposite_content, &start_marker, &end_marker);
+        if opposite_permissions.is_some() {
+            let opposite_content = fs::read_to_string(&opposite_path).with_context(|| {
+                format!("Failed to read opposite file: {}", opposite_path.display())
+            })?;
+            let cleaned_opposite =
+                remove_managed_section(&opposite_content, &start_marker, &end_marker);
 
-        if opposite_content != cleaned_opposite {
-            let opposite_name = if local {
-                ".gitignore"
-            } else {
-                ".git/info/exclude"
-            };
-            if dry_run {
-                println!(
-                    "  {} Would remove orphaned managed entries from {}",
-                    "→".cyan(),
-                    opposite_name
-                );
-            } else {
-                write_gitignore_atomically(
-                    &opposite_path,
-                    &cleaned_opposite,
-                    opposite_permissions,
-                )?;
-                println!(
-                    "  {} Removed orphaned managed entries from {}",
-                    "✔".green(),
-                    opposite_name
-                );
+            if opposite_content != cleaned_opposite {
+                let opposite_name = if local {
+                    ".gitignore"
+                } else {
+                    ".git/info/exclude"
+                };
+                if dry_run {
+                    println!(
+                        "  {} Would remove orphaned managed entries from {}",
+                        "→".cyan(),
+                        opposite_name
+                    );
+                } else {
+                    write_gitignore_atomically(
+                        &opposite_path,
+                        &cleaned_opposite,
+                        opposite_permissions,
+                    )?;
+                    println!(
+                        "  {} Removed orphaned managed entries from {}",
+                        "✔".green(),
+                        opposite_name
+                    );
+                }
             }
         }
     }
@@ -1556,5 +1714,334 @@ trailing_content
     #[cfg(unix)]
     unsafe extern "C" {
         fn umask(mask: u32) -> u32;
+    }
+
+    // =============================================================================
+    // Local mode path validation & security regression tests
+    // =============================================================================
+
+    #[test]
+    fn local_mode_rejects_relative_gitdir_traversal() {
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = temp_dir.path().join("project");
+        let outside_probe = temp_dir.path().join("outside-probe");
+        fs::create_dir_all(&project_root).unwrap();
+        fs::write(project_root.join(".git"), "gitdir: ../outside-probe\n").unwrap();
+
+        let err = update_gitignore(
+            &project_root,
+            "AgentSync",
+            &["CLAUDE.md".to_string()],
+            false,
+            true,
+        )
+        .expect_err("relative gitdir traversal to non-Git directory must fail");
+        assert!(format!("{err:#}").contains("Git directory"));
+        assert!(!outside_probe.exists());
+
+        // Even if the target directory and info/exclude already exist without Git metadata,
+        // cleanup must also fail closed without touching the file.
+        let outside_exclude = outside_probe.join("info").join("exclude");
+        fs::create_dir_all(outside_exclude.parent().unwrap()).unwrap();
+        let original = "# START AgentSync\nCLAUDE.md\n# END AgentSync\n";
+        fs::write(&outside_exclude, original).unwrap();
+
+        cleanup_gitignore(&project_root, "AgentSync", false, true)
+            .expect_err("cleanup must reject non-Git gitdir target");
+        assert_eq!(fs::read_to_string(&outside_exclude).unwrap(), original);
+    }
+
+    #[test]
+    fn local_mode_rejects_absolute_commondir_redirect_to_non_git_dir() {
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = temp_dir.path().join("project");
+        let fake_gitdir = project_root.join("fake-gitdir");
+        let outside_commondir = temp_dir.path().join("outside-commondir");
+        fs::create_dir_all(&fake_gitdir).unwrap();
+        fs::create_dir_all(&outside_commondir).unwrap();
+        fs::write(project_root.join(".git"), "gitdir: fake-gitdir\n").unwrap();
+        fs::write(
+            fake_gitdir.join("commondir"),
+            format!("{}\n", outside_commondir.display()),
+        )
+        .unwrap();
+
+        // Fails first because fake-gitdir lacks HEAD
+        update_gitignore(
+            &project_root,
+            "AgentSync",
+            &["CLAUDE.md".to_string()],
+            false,
+            true,
+        )
+        .expect_err("fake-gitdir without HEAD must fail");
+        assert!(!outside_commondir.join("info").exists());
+
+        // Even with a fake HEAD in fake-gitdir, outside_commondir lacks Git metadata
+        fs::write(fake_gitdir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        update_gitignore(
+            &project_root,
+            "AgentSync",
+            &["CLAUDE.md".to_string()],
+            false,
+            true,
+        )
+        .expect_err("commondir pointing to non-Git directory must fail");
+        assert!(!outside_commondir.join("info").exists());
+    }
+
+    #[test]
+    fn local_mode_rejects_empty_and_nul_commondir_and_gitdir() {
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = temp_dir.path().join("project");
+        let gitdir = project_root.join("wt-gitdir");
+        fs::create_dir_all(&gitdir).unwrap();
+        fs::write(gitdir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        // Empty gitdir
+        fs::write(project_root.join(".git"), "gitdir:   \n").unwrap();
+        assert!(resolve_git_exclude_path(&project_root).is_err());
+
+        // NUL in gitdir
+        fs::write(project_root.join(".git"), "gitdir: wt-gitdir\0extra\n").unwrap();
+        assert!(resolve_git_exclude_path(&project_root).is_err());
+
+        // Valid gitdir pointing to empty commondir
+        fs::write(project_root.join(".git"), "gitdir: wt-gitdir\n").unwrap();
+        fs::write(gitdir.join("commondir"), "   \n").unwrap();
+        assert!(resolve_git_exclude_path(&project_root).is_err());
+
+        // NUL in commondir
+        fs::write(gitdir.join("commondir"), "..\0/bad\n").unwrap();
+        assert!(resolve_git_exclude_path(&project_root).is_err());
+    }
+
+    #[test]
+    fn local_mode_dry_run_does_not_create_info_directory() {
+        let temp_dir = TempDir::new().unwrap();
+        let project_root = temp_dir.path();
+        let git_dir = project_root.join(".git");
+        fs::create_dir_all(&git_dir).unwrap();
+        fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        assert!(!git_dir.join("info").exists());
+        update_gitignore(
+            project_root,
+            "AgentSync",
+            &["CLAUDE.md".to_string()],
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(
+            !git_dir.join("info").exists(),
+            "dry_run must not create .git/info directory on disk"
+        );
+    }
+
+    #[test]
+    fn local_mode_supports_valid_git_worktree_layout() {
+        let temp_dir = TempDir::new().unwrap();
+        let main_git = temp_dir.path().join("main-repo").join(".git");
+        let worktree_gitdir = main_git.join("worktrees").join("feature");
+        let worktree_root = temp_dir.path().join("feature-worktree");
+
+        fs::create_dir_all(main_git.join("objects")).unwrap();
+        fs::create_dir_all(main_git.join("refs")).unwrap();
+        fs::write(main_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        fs::create_dir_all(&worktree_gitdir).unwrap();
+        fs::write(worktree_gitdir.join("HEAD"), "ref: refs/heads/feature\n").unwrap();
+        fs::write(worktree_gitdir.join("commondir"), "../..\n").unwrap();
+
+        fs::create_dir_all(&worktree_root).unwrap();
+        fs::write(
+            worktree_root.join(".git"),
+            format!("gitdir: {}\n", worktree_gitdir.display()),
+        )
+        .unwrap();
+
+        update_gitignore(
+            &worktree_root,
+            "AgentSync",
+            &["CLAUDE.md".to_string()],
+            false,
+            true,
+        )
+        .unwrap();
+
+        let exclude_path = main_git.join("info").join("exclude");
+        assert!(exclude_path.exists());
+        let content = fs::read_to_string(&exclude_path).unwrap();
+        assert!(content.contains("CLAUDE.md"));
+
+        cleanup_gitignore(&worktree_root, "AgentSync", false, true).unwrap();
+        let cleaned = fs::read_to_string(&exclude_path).unwrap();
+        assert!(!cleaned.contains("CLAUDE.md"));
+    }
+
+    #[test]
+    fn local_mode_supports_valid_git_submodule_layout() {
+        let temp_dir = TempDir::new().unwrap();
+        let repo_root = temp_dir.path().join("superproject");
+        let module_gitdir = repo_root.join(".git").join("modules").join("sub");
+        let submodule_root = repo_root.join("sub");
+
+        fs::create_dir_all(module_gitdir.join("objects")).unwrap();
+        fs::create_dir_all(module_gitdir.join("refs")).unwrap();
+        fs::write(module_gitdir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        fs::create_dir_all(&submodule_root).unwrap();
+        fs::write(submodule_root.join(".git"), "gitdir: ../.git/modules/sub\n").unwrap();
+
+        update_gitignore(
+            &submodule_root,
+            "AgentSync",
+            &["CLAUDE.md".to_string()],
+            false,
+            true,
+        )
+        .unwrap();
+
+        let exclude_path = module_gitdir.join("info").join("exclude");
+        assert!(exclude_path.exists());
+        let content = fs::read_to_string(&exclude_path).unwrap();
+        assert!(content.contains("CLAUDE.md"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn local_mode_rejects_symlinked_git_and_info_directories() {
+        use std::os::unix::fs::symlink;
+
+        let temp_dir = TempDir::new().unwrap();
+        let real_git = temp_dir.path().join("real-git");
+        fs::create_dir_all(real_git.join("objects")).unwrap();
+        fs::create_dir_all(real_git.join("refs")).unwrap();
+        fs::write(real_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        // Case 1: symlinked .git entry
+        let project1 = temp_dir.path().join("project1");
+        fs::create_dir_all(&project1).unwrap();
+        symlink(&real_git, project1.join(".git")).unwrap();
+        let err = update_gitignore(
+            &project1,
+            "AgentSync",
+            &["CLAUDE.md".to_string()],
+            false,
+            true,
+        )
+        .expect_err("symlinked .git must be rejected");
+        assert!(format!("{err:#}").contains("symlinked .git"));
+        assert!(!real_git.join("info").exists());
+
+        // Case 2: symlinked info directory inside real .git
+        let project2 = temp_dir.path().join("project2");
+        let outside_info = temp_dir.path().join("outside-info");
+        fs::create_dir_all(&outside_info).unwrap();
+        fs::create_dir_all(project2.join(".git")).unwrap();
+        fs::write(project2.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        symlink(&outside_info, project2.join(".git").join("info")).unwrap();
+        let err = update_gitignore(
+            &project2,
+            "AgentSync",
+            &["CLAUDE.md".to_string()],
+            false,
+            true,
+        )
+        .expect_err("symlinked .git/info must be rejected");
+        assert!(format!("{err:#}").contains("symlinked Git info"));
+        assert!(!outside_info.join("exclude").exists());
+
+        // Case 3: .git file pointing to a symlinked gitdir (with trailing slash)
+        let project3 = temp_dir.path().join("project3");
+        fs::create_dir_all(&project3).unwrap();
+        let symlinked_gitdir = temp_dir.path().join("symlink-gitdir");
+        symlink(&real_git, &symlinked_gitdir).unwrap();
+        fs::write(
+            project3.join(".git"),
+            format!("gitdir: {}/\n", symlinked_gitdir.display()),
+        )
+        .unwrap();
+        update_gitignore(
+            &project3,
+            "AgentSync",
+            &["CLAUDE.md".to_string()],
+            false,
+            true,
+        )
+        .expect_err("symlinked gitdir target with trailing slash must be rejected");
+        assert!(!real_git.join("info").exists());
+
+        // Case 4: symlinked commondir file
+        let project4 = temp_dir.path().join("project4");
+        let wt_gitdir = project4.join("wt-gitdir");
+        let external_commondir = temp_dir.path().join("external-commondir");
+        fs::create_dir_all(&wt_gitdir).unwrap();
+        fs::write(wt_gitdir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(&external_commondir, format!("{}\n", real_git.display())).unwrap();
+        symlink(&external_commondir, wt_gitdir.join("commondir")).unwrap();
+        fs::write(project4.join(".git"), "gitdir: wt-gitdir\n").unwrap();
+        update_gitignore(
+            &project4,
+            "AgentSync",
+            &["CLAUDE.md".to_string()],
+            false,
+            true,
+        )
+        .expect_err("symlinked commondir file must be rejected");
+        assert!(!real_git.join("info").exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn non_local_mode_rejects_symlinked_git_and_info_for_opposite_cleanup() {
+        use std::os::unix::fs::symlink;
+
+        let temp_dir = TempDir::new().unwrap();
+        let outside_git = temp_dir.path().join("outside-git");
+        let outside_exclude = outside_git.join("info").join("exclude");
+        fs::create_dir_all(outside_exclude.parent().unwrap()).unwrap();
+        let original = "# START AgentSync\nCLAUDE.md\n# END AgentSync\n";
+        fs::write(&outside_exclude, original).unwrap();
+
+        // Case 1: symlinked .git when local = false
+        let project1 = temp_dir.path().join("project1");
+        fs::create_dir_all(&project1).unwrap();
+        symlink(&outside_git, project1.join(".git")).unwrap();
+
+        update_gitignore(
+            &project1,
+            "AgentSync",
+            &["CLAUDE.md".to_string()],
+            false,
+            false,
+        )
+        .expect_err("update_gitignore must reject symlinked .git during opposite-file check");
+        assert_eq!(fs::read_to_string(&outside_exclude).unwrap(), original);
+
+        cleanup_gitignore(&project1, "AgentSync", false, false)
+            .expect_err("cleanup_gitignore must reject symlinked .git during opposite-file check");
+        assert_eq!(fs::read_to_string(&outside_exclude).unwrap(), original);
+
+        // Case 2: symlinked .git/info when local = false
+        let project2 = temp_dir.path().join("project2");
+        fs::create_dir_all(project2.join(".git")).unwrap();
+        symlink(outside_git.join("info"), project2.join(".git").join("info")).unwrap();
+
+        update_gitignore(
+            &project2,
+            "AgentSync",
+            &["CLAUDE.md".to_string()],
+            false,
+            false,
+        )
+        .expect_err("update_gitignore must reject symlinked .git/info during opposite-file check");
+        assert_eq!(fs::read_to_string(&outside_exclude).unwrap(), original);
+
+        cleanup_gitignore(&project2, "AgentSync", false, false).expect_err(
+            "cleanup_gitignore must reject symlinked .git/info during opposite-file check",
+        );
+        assert_eq!(fs::read_to_string(&outside_exclude).unwrap(), original);
     }
 }
