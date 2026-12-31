@@ -1,8 +1,26 @@
-#!/usr/bin/env node
-
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+
+/**
+ * Error thrown when executing the agentsync binary fails.
+ */
+export class AgentSyncError extends Error {
+	readonly exitCode: number;
+	readonly signal: NodeJS.Signals | null;
+
+	constructor(
+		message: string,
+		exitCode = 1,
+		signal: NodeJS.Signals | null = null,
+		options?: ErrorOptions,
+	) {
+		super(message, options);
+		this.name = "AgentSyncError";
+		this.exitCode = exitCode;
+		this.signal = signal;
+	}
+}
 
 /**
  * Supported platforms and their npm package mappings
@@ -27,7 +45,7 @@ const PLATFORMS: Record<string, string> = {
  * @see https://nodejs.org/api/os.html#osplatform
  * @example "/path/to/node_modules/agentsync-darwin-arm64/bin/agentsync"
  */
-function getExePath(): string {
+export function getExePath(): string {
 	const platform = process.platform;
 	const arch = process.arch;
 
@@ -81,34 +99,55 @@ function getExePath(): string {
 }
 
 /**
- * Runs the agentsync binary with the provided arguments
+ * Runs the agentsync binary with the provided arguments.
+ *
+ * Rejects with an `AgentSyncError` if the binary fails to spawn, is terminated
+ * by a signal, or exits with a non-zero exit code.
  */
-function run(): void {
-	let binaryPath: string;
-
+export function main(args: string[] = process.argv.slice(2)): Promise<void> {
 	try {
-		binaryPath = getExePath();
+		const binaryPath = getExePath();
+
+		const result = spawnSync(binaryPath, args, {
+			stdio: "inherit",
+			env: process.env,
+		});
+
+		if (result.error) {
+			return Promise.reject(
+				new AgentSyncError(
+					`Failed to execute agentsync: ${result.error.message}`,
+					1,
+					null,
+					{ cause: result.error },
+				),
+			);
+		}
+
+		if (result.status === null) {
+			const signalDetail = result.signal
+				? `signal ${result.signal}`
+				: "an unknown signal";
+			return Promise.reject(
+				new AgentSyncError(
+					`agentsync terminated by ${signalDetail}`,
+					1,
+					result.signal,
+				),
+			);
+		}
+
+		if (result.status !== 0) {
+			return Promise.reject(
+				new AgentSyncError(
+					`agentsync exited with code ${result.status}`,
+					result.status,
+				),
+			);
+		}
+
+		return Promise.resolve();
 	} catch (error) {
-		console.error(`Error: ${(error as Error).message}`);
-		process.exit(1);
+		return Promise.reject(error);
 	}
-
-	// Pass all arguments to the binary (skip node and script path)
-	const args = process.argv.slice(2);
-
-	const result = spawnSync(binaryPath, args, {
-		stdio: "inherit",
-		env: process.env,
-	});
-
-	// Handle spawn errors
-	if (result.error) {
-		console.error(`Failed to execute agentsync: ${result.error.message}`);
-		process.exit(1);
-	}
-
-	// Exit with the same code as the binary
-	process.exit(result.status ?? 1);
 }
-
-run();
