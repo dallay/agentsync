@@ -1649,8 +1649,8 @@ impl ResolvedSource {
 }
 
 #[derive(Debug, Clone)]
-struct DiscoveredSkill {
-    id: String,
+pub(crate) struct DiscoveredSkill {
+    pub(crate) id: String,
     path: PathBuf,
     relative_path: String,
     content_sha256: String,
@@ -1956,7 +1956,39 @@ fn discover_plugin(root: &Path, marketplace: &str, plugin_name: &str) -> Result<
         })
         .ok_or_else(|| anyhow::anyhow!("plugin entry has no local source: {plugin_name}"))?;
     let relative_plugin_path = normalize_relative_path(&source_path)?;
-    let plugin_root = root.join(&relative_plugin_path);
+    let components = read_plugin_components(root, &relative_plugin_path)?;
+    let version = components.version.or_else(|| {
+        entry
+            .get("version")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    });
+
+    let content_sha256 = hash_tree(&root.join(&relative_plugin_path))?;
+    Ok(DiscoveredPlugin {
+        version,
+        plugin_path: relative_plugin_path,
+        marketplace_manifest: manifest_path,
+        content_sha256,
+        skills: components.skills,
+        mcp_servers: components.mcp_servers,
+        unsupported_components: components.unsupported_components,
+    })
+}
+
+pub(crate) struct PluginComponents {
+    pub(crate) version: Option<String>,
+    pub(crate) skills: Vec<DiscoveredSkill>,
+    pub(crate) mcp_servers: BTreeMap<String, McpServerConfig>,
+    pub(crate) unsupported_components: Vec<String>,
+}
+
+pub(crate) fn read_plugin_components(
+    root: &Path,
+    relative_plugin_path: &str,
+) -> Result<PluginComponents> {
+    validate_relative_path(relative_plugin_path)?;
+    let plugin_root = root.join(relative_plugin_path);
     let plugin_metadata = fs::symlink_metadata(&plugin_root)
         .with_context(|| format!("plugin source is not accessible: {}", plugin_root.display()))?;
     ensure!(
@@ -1991,22 +2023,29 @@ fn discover_plugin(root: &Path, marketplace: &str, plugin_name: &str) -> Result<
     };
 
     let mut unsupported_components = BTreeSet::new();
-    for component in ["agents", "commands", "hooks", "lsp", "apps"] {
+    let conventional_components = ["agents", "commands", "hooks", "lsp", "apps"];
+    for component in conventional_components {
         if plugin_root.join(component).exists() {
             unsupported_components.insert(component.to_string());
         }
-        if plugin_manifest
-            .as_ref()
-            .is_some_and(|manifest| manifest.get(component).is_some())
-        {
-            unsupported_components.insert(format!("plugin.json:{component}"));
-        }
     }
-    if plugin_manifest
-        .as_ref()
-        .is_some_and(|manifest| manifest.get("mcpServers").is_some())
-    {
-        unsupported_components.insert("plugin.json:mcpServers".to_string());
+    match fs::symlink_metadata(plugin_root.join(".lsp.json")) {
+        Ok(metadata) if metadata.is_file() => {
+            unsupported_components.insert(".lsp.json".to_string());
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("failed to inspect plugin .lsp.json"),
+    }
+    if let Some(manifest) = &plugin_manifest {
+        for component in conventional_components
+            .into_iter()
+            .chain(["lspServers", "mcpServers"])
+        {
+            if manifest.get(component).is_some() {
+                unsupported_components.insert(format!("plugin.json:{component}"));
+            }
+        }
     }
 
     let skills = discover_skills(&plugin_root)?;
@@ -2015,19 +2054,9 @@ fn discover_plugin(root: &Path, marketplace: &str, plugin_name: &str) -> Result<
         .as_ref()
         .and_then(|manifest| manifest.get("version"))
         .and_then(Value::as_str)
-        .map(str::to_string)
-        .or_else(|| {
-            entry
-                .get("version")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        });
-
-    Ok(DiscoveredPlugin {
+        .map(str::to_string);
+    Ok(PluginComponents {
         version,
-        plugin_path: relative_plugin_path,
-        marketplace_manifest: manifest_path,
-        content_sha256: hash_tree(&plugin_root)?,
         skills,
         mcp_servers,
         unsupported_components: unsupported_components.into_iter().collect(),

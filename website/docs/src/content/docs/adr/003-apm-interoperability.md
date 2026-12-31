@@ -14,6 +14,15 @@ maintainer explicitly transfers responsibility. Never let both tools update the
 same destination. Teams that need transitive installation today can keep using
 APM and inspect separate AgentSync-managed paths.
 
+Keep `agentsync apm inspect` and `agentsync apm inspect --lock` strictly offline.
+Allow network access only in the separate, explicit
+`agentsync apm marketplace search <query> --source <github-url> --ref <revision>`
+command. It accepts HTTPS GitHub repositories, resolves the requested ref to a full
+commit, reads one supported `marketplace.json` location and previews matching
+components from a temporary archive. It never installs packages, approves MCP
+servers, executes scripts, or writes project configuration or locks. A declared
+publisher comes only from the catalog; do not infer one from repository ownership.
+
 The comparison pins AgentSync [v1.57.0](https://github.com/dallay/agentsync/tree/dc2ba18919159ff33ad392fe4c6963687f1ebab0)
 and Microsoft APM [v1.0.2](https://github.com/microsoft/apm/tree/c4c9fcdd194174e9fa0079ce7183516e1d837d62).
 The following mapping is a design for future readers. No APM files are loaded by
@@ -25,7 +34,7 @@ AgentSync v1.57.0.
 | --- | --- | --- |
 | Explicit target IDs | [Adapter reports](https://github.com/dallay/agentsync/pull/843) | Equivalent ID for a known assistant. Report unsupported IDs individually. Dynamic target detection and `all` are lossy. |
 | Instructions, prompts, commands and agent definitions | [Native generation](https://github.com/dallay/agentsync/pull/845) and managed links | Lossy. Scoping and compilation depend on the target. Preserve the original source. |
-| Git dependencies, selected skills and marketplace plugins | [Inventory](https://github.com/dallay/agentsync/issues/687), [skill validation](https://github.com/dallay/agentsync/issues/695) and plugin pins | Lossy. A branch is mutable. A skill subset is not a complete package. Remote acquisition requires approval. |
+| Git dependencies, selected skills and marketplace plugins | [Inventory](https://github.com/dallay/agentsync/issues/687), [skill validation](https://github.com/dallay/agentsync/issues/695) and plugin pins | Lossy. A branch is mutable. A skill subset is not a complete package. Marketplace preview requires an explicit source and ref; it does not install. |
 | MCP declarations | [Import](https://github.com/dallay/agentsync/pull/853) and [registry search](https://github.com/dallay/agentsync/pull/858) | Approval required. Keep references opaque under ADR-002. Never resolve credentials or contact a server. |
 | Development dependencies and target restrictions | [Profiles](https://github.com/dallay/agentsync/pull/831) | Lossy. Do not select a profile implicitly. |
 | Transitive graph, package hashes and deployed file receipts | [Environment lock](https://github.com/dallay/agentsync/pull/840) and plugin lock | Unsupported as native pins. Preserve evidence separately. A receipt grants no permission to overwrite or revert. |
@@ -45,7 +54,7 @@ as implementation detail. A stable third-party compiler extension API remains un
 | Option | Cost and maintenance | Trust boundary and decision |
 | --- | --- | --- |
 | Coexist only | Low | Separate paths work today. Manual migration remains. |
-| Offline readers | Medium, pinned schema fixtures | Choose first. No remote resolution or write authority. |
+| Offline readers | Medium, pinned schema fixtures | Keep the manifest and lock readers offline. The separate explicit marketplace preview has no write authority. |
 | Import and export | High, bidirectional version matrix | Defer until reviewers can see every omitted field and approve a diff. |
 | Delegate to APM | High, subprocess and installer lifecycle | Defer. The [Python project](https://github.com/microsoft/apm/blob/c4c9fcdd194174e9fa0079ce7183516e1d837d62/pyproject.toml) requires Python 3.11 or later. Keep the Rust CLI independent. |
 | Upstream collaboration | Variable | Report confirmed schema gaps with minimal fixtures. No release dependency. |
