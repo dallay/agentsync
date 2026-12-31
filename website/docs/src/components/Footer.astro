@@ -129,11 +129,16 @@ const copyrightLabel = isSpanish
 
     .as-footer-copy a {
         color: var(--as-text-secondary, #9aa7b3);
-        text-decoration: none;
+        text-decoration: underline;
+        text-underline-offset: 0.15em;
+        text-decoration-thickness: 1px;
     }
 
-    .as-footer-copy a:hover {
-        color: var(--as-primary, #00e5c4);
+    .as-footer-copy a:hover,
+    .as-footer-copy a:focus-visible {
+        color: var(--sl-color-text-accent, var(--as-primary, #00e5c4));
+        text-decoration: underline;
+        text-decoration-thickness: 2px;
     }
 
     @media (min-width: 640px) {
