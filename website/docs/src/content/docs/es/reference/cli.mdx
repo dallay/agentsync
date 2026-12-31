@@ -723,11 +723,14 @@ línea. No verifica el contenido ni la propiedad de los paquetes.
 
 ### `mcp test`
 
-Con `mcp.secret_mode` en `references` u `onepassword`, `apply --dry-run` valida
-las referencias sin resolverlas. Un destino incompatible hace que `apply` termine
-con código 1. `doctor` comprueba si existe `op` sin ejecutarlo. Para un servidor con
-`env` o `headers` en estos modos, `mcp test` informa de
-`native_secret_binding_required` tras recibir permiso. Prueba la conexión desde el cliente.
+Con `mcp.secret_mode` en `references` u `onepassword`, `apply --dry-run` valida sin resolver
+las referencias de los servidores activos de los agentes seleccionados y habilitados para MCP.
+`--no-mcp` omite esta validación. Un destino incompatible dentro de la selección produce el código 1.
+La vista previa puede completarse aunque haya destinos incompatibles fuera de la selección.
+
+`doctor` comprueba si existe `op` sin ejecutarlo. En estos modos, una vez autorizado,
+`mcp test` devuelve `native_secret_binding_required` si hay valores en `env` o `headers`
+o referencias en el comando, sus argumentos o la URL. Usa el cliente para probar la conexión.
 
 ```bash
 agentsync mcp test demo --allow-http

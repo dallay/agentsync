@@ -27,6 +27,8 @@ mod apply;
 mod clean;
 mod discovery;
 mod enumerate;
+#[cfg(test)]
+mod linker_timing;
 mod paths;
 mod quarantine;
 #[cfg(test)]
