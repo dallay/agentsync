@@ -22,39 +22,17 @@ fn make_target(source: &str, destination: &str, sync_type: SyncType) -> TargetCo
 }
 
 fn make_linker(temp: &TempDir, target: TargetConfig) -> Linker {
-    let config = make_config_with_target(target);
-    Linker::new(config, temp.path().join("project/agentsync.toml"))
-        .with_mcp_ownership_data_root_for_tests(temp.path().join("data"))
-}
-
-/// Helper to create a config with one agent and one target.
-fn make_config_with_target(target: TargetConfig) -> Config {
-    let mut targets = BTreeMap::new();
-    targets.insert("target".to_string(), target);
-
-    let agent_config = AgentConfig {
-        enabled: true,
-        description: String::new(),
-        targets,
+    let agent = AgentConfig {
+        targets: BTreeMap::from([("target".to_string(), target)]),
         ..Default::default()
     };
-
-    let mut agents = BTreeMap::new();
-    agents.insert("test".to_string(), agent_config);
-
-    Config {
+    let config = Config {
         source_dir: ".agents".to_string(),
-        resolved_source_dir: None,
-        compress_agents_md: false,
-        default_agents: vec![],
-        profiles: Default::default(),
-        agents,
-        agent_definitions: Default::default(),
-        gitignore: Default::default(),
-        mcp: Default::default(),
-        mcp_servers: Default::default(),
-        plugins: Default::default(),
-    }
+        agents: BTreeMap::from([("test".to_string(), agent)]),
+        ..Default::default()
+    };
+    Linker::new(config, temp.path().join("project/agentsync.toml"))
+        .with_mcp_ownership_data_root_for_tests(temp.path().join("data"))
 }
 
 #[test]
