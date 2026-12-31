@@ -6,6 +6,7 @@ pub mod catalog;
 pub mod detect;
 pub mod install;
 pub mod manifest;
+pub mod paths;
 pub mod provider;
 pub mod registry;
 pub mod suggest;

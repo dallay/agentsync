@@ -480,7 +480,7 @@ impl SuggestionService {
             }
         }
 
-        let target_root = project_root.join(".agents").join("skills");
+        let target_root = crate::skills::paths::validate_skill_target_root(project_root)?;
         std::fs::create_dir_all(&target_root)?;
         let registry_path = target_root.join("registry.json");
         let mut installed_state = read_installed_skill_states(&registry_path)?;
@@ -638,7 +638,7 @@ impl SuggestionService {
             }
         }
 
-        let target_root = project_root.join(".agents").join("skills");
+        let target_root = crate::skills::paths::validate_skill_target_root(project_root)?;
         std::fs::create_dir_all(&target_root)?;
         let registry_path = target_root.join("registry.json");
 

@@ -145,12 +145,32 @@ fn install_from_dir_deferred_registry(
         }
     }
 
+    validate_install_target_paths(target_root, skill_id)?;
+
     // Create a temporary directory for rollback if anything fails
     let temp_skill_dir = tempfile::TempDir::new().map_err(SkillInstallError::Io)?;
     let staging_dir = temp_skill_dir.path();
 
     copy_dir_recursively(src_dir, staging_dir)?;
     install_staged_without_registry(skill_id, staging_dir, target_root, src_dir)
+}
+
+fn validate_install_target_paths(
+    target_root: &Path,
+    skill_id: &str,
+) -> Result<(), SkillInstallError> {
+    let skill_dir = target_root.join(skill_id);
+    let backup = target_root.join(format!("{}.backup", skill_id));
+    let registry_path = target_root.join("registry.json");
+
+    crate::skills::paths::validate_skill_target_path(target_root, &skill_dir)
+        .map_err(|e| SkillInstallError::Validation(e.to_string()))?;
+    crate::skills::paths::validate_skill_target_path(target_root, &backup)
+        .map_err(|e| SkillInstallError::Validation(e.to_string()))?;
+    crate::skills::paths::validate_skill_target_path(target_root, &registry_path)
+        .map_err(|e| SkillInstallError::Validation(e.to_string()))?;
+
+    Ok(())
 }
 
 fn install_staged(
@@ -172,10 +192,15 @@ fn install_staged_without_registry(
     target_root: &Path,
     source: &Path,
 ) -> Result<SkillEntry, SkillInstallError> {
+    validate_install_target_paths(target_root, skill_id)?;
+
     let skill_dir = target_root.join(skill_id);
     // Validate manifest
     let manifest_path = staging_dir.join("SKILL.md");
     let parsed = crate::skills::manifest::parse_skill_manifest(&manifest_path)?;
+
+    // Re-validate immediately before destructive backup/install operations
+    validate_install_target_paths(target_root, skill_id)?;
 
     // If validation passes, move to final location
     let mut backup_path: Option<PathBuf> = None;
@@ -3018,5 +3043,118 @@ mod tests {
         );
         assert!(dest.path().join("SKILL.md").is_file());
         assert!(dest.path().join("c/f3.md").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_rejects_symlink_at_agents_skills_and_leaves_outside_untouched() {
+        use std::os::unix::fs::symlink;
+
+        let workspace = TempDir::new().unwrap();
+        let project = workspace.path().join("project");
+        let outside = workspace.path().join("outside");
+        let src = workspace.path().join("src");
+        std::fs::create_dir_all(project.join(".agents")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("SKILL.md"),
+            "---\nname: probe-skill\nversion: 1.0.0\n---\n",
+        )
+        .unwrap();
+
+        let target_root = project.join(".agents/skills");
+        symlink(&outside, &target_root).unwrap();
+
+        let err = install_from_dir("probe-skill", &src, &target_root).unwrap_err();
+        assert!(matches!(err, SkillInstallError::Validation(_)));
+        assert!(!outside.join("probe-skill/SKILL.md").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_rejects_symlink_at_agents_dir() {
+        use std::os::unix::fs::symlink;
+
+        let workspace = TempDir::new().unwrap();
+        let project = workspace.path().join("project");
+        let outside = workspace.path().join("outside");
+        let src = workspace.path().join("src");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(outside.join("skills")).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("SKILL.md"),
+            "---\nname: probe-skill\nversion: 1.0.0\n---\n",
+        )
+        .unwrap();
+
+        symlink(&outside, project.join(".agents")).unwrap();
+        let target_root = project.join(".agents/skills");
+
+        let err = install_from_dir("probe-skill", &src, &target_root).unwrap_err();
+        assert!(matches!(err, SkillInstallError::Validation(_)));
+        assert!(!outside.join("skills/probe-skill/SKILL.md").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_rejects_symlink_at_skill_dir_backup_and_registry() {
+        use std::os::unix::fs::symlink;
+
+        let workspace = TempDir::new().unwrap();
+        let outside = workspace.path().join("outside");
+        let src = workspace.path().join("src");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("SKILL.md"),
+            "---\nname: probe-skill\nversion: 1.0.0\n---\n",
+        )
+        .unwrap();
+
+        // 1. Symlink at <skill_id>
+        let project1 = workspace.path().join("project1");
+        let target1 = project1.join(".agents/skills");
+        std::fs::create_dir_all(&target1).unwrap();
+        let outside_skill = outside.join("existing-skill");
+        std::fs::create_dir_all(&outside_skill).unwrap();
+        std::fs::write(outside_skill.join("sentinel.txt"), "keep").unwrap();
+        symlink(&outside_skill, target1.join("probe-skill")).unwrap();
+
+        let err = install_from_dir("probe-skill", &src, &target1).unwrap_err();
+        assert!(matches!(err, SkillInstallError::Validation(_)));
+        assert_eq!(
+            std::fs::read_to_string(outside_skill.join("sentinel.txt")).unwrap(),
+            "keep"
+        );
+
+        // 2. Symlink at <skill_id>.backup
+        let project2 = workspace.path().join("project2");
+        let target2 = project2.join(".agents/skills");
+        std::fs::create_dir_all(target2.join("probe-skill")).unwrap();
+        let outside_backup = outside.join("outside-backup");
+        std::fs::create_dir_all(&outside_backup).unwrap();
+        std::fs::write(outside_backup.join("keep.txt"), "safe").unwrap();
+        symlink(&outside_backup, target2.join("probe-skill.backup")).unwrap();
+
+        let err = install_from_dir("probe-skill", &src, &target2).unwrap_err();
+        assert!(matches!(err, SkillInstallError::Validation(_)));
+        assert!(outside_backup.join("keep.txt").exists());
+
+        // 3. Symlink at registry.json
+        let project3 = workspace.path().join("project3");
+        let target3 = project3.join(".agents/skills");
+        std::fs::create_dir_all(&target3).unwrap();
+        let outside_reg = outside.join("outside-registry.json");
+        std::fs::write(&outside_reg, "{\"sentinel\":true}").unwrap();
+        symlink(&outside_reg, target3.join("registry.json")).unwrap();
+
+        let err = install_from_dir("probe-skill", &src, &target3).unwrap_err();
+        assert!(matches!(err, SkillInstallError::Validation(_)));
+        assert_eq!(
+            std::fs::read_to_string(&outside_reg).unwrap(),
+            "{\"sentinel\":true}"
+        );
     }
 }

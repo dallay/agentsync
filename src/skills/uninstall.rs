@@ -66,6 +66,11 @@ pub fn uninstall_skill(skill_id: &str, target_root: &Path) -> Result<(), SkillUn
     let skill_dir = target_root.join(skill_id);
     let registry_path = target_root.join("registry.json");
 
+    crate::skills::paths::validate_skill_target_path(target_root, &skill_dir)
+        .map_err(|e| SkillUninstallError::Validation(e.to_string()))?;
+    crate::skills::paths::validate_skill_target_path(target_root, &registry_path)
+        .map_err(|e| SkillUninstallError::Validation(e.to_string()))?;
+
     // Check if the skill directory exists
     if !skill_dir.exists() {
         return Err(SkillUninstallError::NotFound(skill_id.to_string()));
@@ -77,6 +82,10 @@ pub fn uninstall_skill(skill_id: &str, target_root: &Path) -> Result<(), SkillUn
     if registry_path.exists() {
         remove_registry_entry(&registry_path, skill_id)?;
     }
+
+    // Re-validate immediately before destructive removal
+    crate::skills::paths::validate_skill_target_path(target_root, &skill_dir)
+        .map_err(|e| SkillUninstallError::Validation(e.to_string()))?;
 
     // Then remove the skill directory
     if let Err(e) = fs::remove_dir_all(&skill_dir) {
@@ -94,7 +103,10 @@ pub fn uninstall_skill(skill_id: &str, target_root: &Path) -> Result<(), SkillUn
 /// Remove a skill entry from the registry.
 /// Only rewrites the registry file if the skill_id was actually present.
 fn remove_registry_entry(registry_path: &Path, skill_id: &str) -> Result<(), SkillUninstallError> {
-    use crate::skills::registry::{Registry, read_registry};
+    use crate::skills::registry::{Registry, read_registry, write_registry_atomic};
+
+    crate::skills::paths::validate_registry_file_path(registry_path)
+        .map_err(|e| SkillUninstallError::Validation(e.to_string()))?;
 
     let mut reg: Registry =
         read_registry(registry_path).map_err(|e| SkillUninstallError::Registry(e.to_string()))?;
@@ -106,7 +118,7 @@ fn remove_registry_entry(registry_path: &Path, skill_id: &str) -> Result<(), Ski
 
             let body = serde_json::to_string_pretty(&reg)
                 .map_err(|e| SkillUninstallError::Registry(e.to_string()))?;
-            fs::write(registry_path, body)
+            write_registry_atomic(registry_path, &body)
                 .map_err(|e| SkillUninstallError::Registry(e.to_string()))?;
         }
         // If skill_id wasn't present, return Ok without writing
@@ -196,5 +208,58 @@ mod tests {
         // '..' should be rejected
         let result = uninstall_skill("..", target_root);
         assert!(matches!(result, Err(SkillUninstallError::Validation(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_uninstall_rejects_symlinks_and_preserves_outside_files() {
+        use std::os::unix::fs::symlink;
+
+        let workspace = TempDir::new().unwrap();
+        let outside = workspace.path().join("outside");
+        let outside_probe = outside.join("delete-probe");
+        fs::create_dir_all(&outside_probe).unwrap();
+        fs::write(outside_probe.join("keep.txt"), "do not delete").unwrap();
+
+        // 1. Symlink at .agents/skills
+        let project1 = workspace.path().join("project1");
+        fs::create_dir_all(project1.join(".agents")).unwrap();
+        let target1 = project1.join(".agents/skills");
+        symlink(&outside, &target1).unwrap();
+
+        let err = uninstall_skill("delete-probe", &target1).unwrap_err();
+        assert!(matches!(err, SkillUninstallError::Validation(_)));
+        assert!(outside_probe.join("keep.txt").exists());
+
+        // 2. Symlink at <skill_id>
+        let project2 = workspace.path().join("project2");
+        let target2 = project2.join(".agents/skills");
+        fs::create_dir_all(&target2).unwrap();
+        symlink(&outside_probe, target2.join("delete-probe")).unwrap();
+
+        let err = uninstall_skill("delete-probe", &target2).unwrap_err();
+        assert!(matches!(err, SkillUninstallError::Validation(_)));
+        assert!(outside_probe.join("keep.txt").exists());
+
+        // 3. Symlink at registry.json
+        let project3 = workspace.path().join("project3");
+        let target3 = project3.join(".agents/skills");
+        fs::create_dir_all(target3.join("delete-probe")).unwrap();
+        let outside_reg = outside.join("outside-registry.json");
+        fs::write(
+            &outside_reg,
+            r#"{"schemaVersion":1,"skills":{"delete-probe":{"name":"Probe"}}}"#,
+        )
+        .unwrap();
+        symlink(&outside_reg, target3.join("registry.json")).unwrap();
+
+        let err = uninstall_skill("delete-probe", &target3).unwrap_err();
+        assert!(matches!(err, SkillUninstallError::Validation(_)));
+        assert!(
+            fs::read_to_string(&outside_reg)
+                .unwrap()
+                .contains("delete-probe")
+        );
+        assert!(target3.join("delete-probe").exists());
     }
 }
