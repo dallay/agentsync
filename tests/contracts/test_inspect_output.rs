@@ -1581,6 +1581,46 @@ command = "/bin/true"
 }
 
 #[test]
+fn inspect_compares_plugins_with_agent_only_declarations() {
+    let project = inspect_plugin_project();
+    let path = project.path().join(".agents/agentsync.toml");
+    let base = std::fs::read_to_string(&path).unwrap();
+    let name = "plugin/internal/engineering/safe-fixture";
+    for (command, conflict) in [("/bin/false", false), ("/bin/true", true)] {
+        std::fs::write(
+            &path,
+            format!(
+                r#"{base}
+[agents.opencode.mcp_servers."{name}"]
+command = "{command}"
+args = ["--fixture"]
+env = {{ FIXTURE = "true" }}
+"#
+            ),
+        )
+        .unwrap();
+        let out = inspect(&project, "opencode", false);
+        assert!(out.status.success());
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let included = report["mcp"]["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["name"] == name && s["included"] == true)
+            .count();
+        assert_eq!(included, 1);
+        assert_eq!(
+            report["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == "mcp-name-collision"),
+            conflict
+        );
+    }
+}
+
+#[test]
 fn inspect_deduplicates_identical_explicit_and_plugin_mcp_declarations() {
     let project = inspect_plugin_project();
     let config_path = project.path().join(".agents/agentsync.toml");

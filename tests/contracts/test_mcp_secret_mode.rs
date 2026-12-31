@@ -76,7 +76,6 @@ enabled=true
 command="demo-server"
 env={ API_TOKEN="${PRIVATE_699}" }
 [mcp_servers.remote]
-type="http"
 url="https://example.invalid/mcp"
 headers={ Authorization="Bearer ${PRIVATE_699}" }
 "#,
@@ -87,6 +86,7 @@ headers={ Authorization="Bearer ${PRIVATE_699}" }
         doc["mcpServers"]["demo"]["env"]["API_TOKEN"],
         "${PRIVATE_699}"
     );
+    assert_eq!(doc["mcpServers"]["remote"]["type"], "http");
     assert_eq!(
         doc["mcpServers"]["remote"]["headers"]["Authorization"],
         "Bearer ${PRIVATE_699}"
@@ -214,4 +214,79 @@ fn profiles_cannot_retarget_provider_and_lock_tracks_identity() {
         "{out:?}"
     );
     assert!(!dir.path().join("repo/.mcp.json").exists());
+}
+
+#[test]
+fn probes_reject_references_outside_maps_before_transport() {
+    let dir = fixture(
+        r#"
+[mcp]
+secret_mode = "references"
+[mcp_servers.command]
+command = "${PRIVATE_699}"
+[mcp_servers.args]
+command = "demo-server"
+args = ["--input=op://PRIVATE_699/item/token"]
+[mcp_servers.remote]
+url = "http://127.0.0.1:0/${PRIVATE_699}"
+"#,
+    );
+    let out = run(
+        &dir,
+        &[
+            "mcp",
+            "test",
+            "--all",
+            "--allow-spawn",
+            "--allow-http",
+            "--json",
+        ],
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let rows = doc["servers"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for row in rows {
+        assert_eq!(row["state"], "native_secret_binding_required");
+    }
+}
+
+#[test]
+fn inspect_reports_agent_only_bindings_and_local_enablement() {
+    for global in [true, false] {
+        let dir = fixture(&format!(
+            r#"
+[mcp]
+secret_mode = "references"
+enabled = {global}
+[agents.claude]
+enabled = true
+[agents.claude.mcp]
+enabled = true
+[agents.claude.mcp_servers.local]
+command = "demo-server"
+env = {{ API_TOKEN = "${{PRIVATE_699}}" }}
+"#
+        ));
+        let out = success(&dir, &["inspect", "--agent", "claude", "--json"]);
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["mcp"]["servers"][0]["name"], "local");
+        assert_eq!(doc["mcp"]["capability"], "managed");
+        assert_eq!(doc["mcp"]["enabled"], true);
+    }
+}
+
+#[test]
+fn inspect_skips_strict_bindings_for_inactive_targets() {
+    for target in [
+        "",
+        "[agents.cursor]\nenabled=false",
+        "[agents.cursor]\nenabled=true\n[agents.cursor.mcp]\nenabled=false",
+    ] {
+        let dir = fixture(&format!("{DECLARATION}\n{target}"));
+        let out = success(&dir, &["inspect", "--agent", "cursor", "--json"]);
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["mcp"]["enabled"], false);
+        assert_eq!(doc["mcp"]["servers"], serde_json::json!([]));
+        assert_eq!(doc["mcp"]["capability"], "not-configured");
+    }
 }

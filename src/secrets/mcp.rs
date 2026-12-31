@@ -103,7 +103,24 @@ impl crate::config::Config {
     }
 }
 
+fn has_transport_reference(server: &McpServerConfig) -> bool {
+    server
+        .command
+        .iter()
+        .chain(&server.args)
+        .chain(&server.url)
+        .any(|value| value.contains('$') || value.contains("op://"))
+}
+
 impl McpSecretMode {
+    /// Probes must not forward strict references or resolve native bindings.
+    pub fn requires_native_binding(self, server: &McpServerConfig) -> bool {
+        self != Self::Legacy
+            && (!server.env.is_empty()
+                || !server.headers.is_empty()
+                || has_transport_reference(server))
+    }
+
     // A project may approve a plugin server without authorizing vault access.
     pub(crate) fn check_plugin(self, server: &McpServerConfig) -> Result<()> {
         ensure!(
@@ -130,11 +147,7 @@ impl McpSecretMode {
 
     pub(crate) fn prepare_server(self, agent: McpAgent, s: &mut McpServerConfig) -> Result<()> {
         ensure!(
-            !s.command
-                .iter()
-                .chain(&s.args)
-                .chain(&s.url)
-                .any(|v| v.contains('$') || v.contains("op://"))
+            !has_transport_reference(s)
                 && !super::has_opaque_sensitive_argument(&s.args)
                 && !s
                     .command
@@ -172,6 +185,7 @@ impl McpSecretMode {
                     "1Password references are supported only in stdio env"
                 );
             }
+            s.transport_type.get_or_insert_with(|| "http".into());
             return Ok(());
         }
         ensure!(
