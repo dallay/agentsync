@@ -600,39 +600,65 @@ fn merge_standard_mcp(
     context_msg: &str,
     server_to_value: fn(&McpServerConfig) -> Value,
 ) -> Result<String> {
-    let mut existing = parse_standard_mcp(existing_content, context_msg)?;
+    let existing = parse_standard_mcp(existing_content, context_msg)?;
+    merge_standard_mcp_filtered(existing, new_servers, server_to_value)
+}
 
+/// Merge new servers into standard MCP config structure with pre-filtered existing servers
+fn merge_standard_mcp_filtered(
+    mut existing_servers: BTreeMap<String, Value>,
+    new_servers: &BTreeMap<&str, &McpServerConfig>,
+    server_to_value: fn(&McpServerConfig) -> Value,
+) -> Result<String> {
     // New servers override existing ones with same name
     for (name, config) in new_servers {
-        existing.insert((*name).to_string(), server_to_value(config));
+        existing_servers.insert((*name).to_string(), server_to_value(config));
     }
 
     let output = json!({
-        "mcpServers": json_map_from_values(existing)
+        "mcpServers": json_map_from_values(existing_servers)
     });
 
     serde_json::to_string_pretty(&output).context("Failed to serialize merged config")
 }
 
-/// Merge new servers into standard MCP config structure with pre-filtered existing servers
-fn merge_standard_mcp_filtered(
-    existing_servers: BTreeMap<String, Value>,
+/// Merge new servers into a settings JSON document while preserving other top-level keys.
+/// Falls back to an empty JSON object if `existing_content` is not valid JSON.
+fn merge_settings_preserving_mcp(
+    existing_content: &str,
     new_servers: &BTreeMap<&str, &McpServerConfig>,
-    _context_msg: &str,
+    remove_unlisted: bool,
     server_to_value: fn(&McpServerConfig) -> Value,
+    serialize_context: &'static str,
 ) -> Result<String> {
-    let mut existing = existing_servers;
+    let mut existing_doc: Value =
+        serde_json::from_str(existing_content).unwrap_or_else(|_| json!({}));
 
-    // New servers override existing ones with same name
-    for (name, config) in new_servers {
-        existing.insert((*name).to_string(), server_to_value(config));
+    let mut existing_servers: BTreeMap<String, Value> = if let Some(obj) = existing_doc
+        .get_mut("mcpServers")
+        .and_then(|v| v.as_object_mut())
+    {
+        std::mem::take(obj).into_iter().collect()
+    } else {
+        BTreeMap::new()
+    };
+
+    if remove_unlisted {
+        existing_servers.retain(|name, _| new_servers.contains_key(name.as_str()));
     }
 
-    let output = json!({
-        "mcpServers": json_map_from_values(existing)
-    });
+    for (name, config) in new_servers {
+        existing_servers.insert((*name).to_string(), server_to_value(config));
+    }
 
-    serde_json::to_string_pretty(&output).context("Failed to serialize merged config")
+    if let Some(doc_obj) = existing_doc.as_object_mut() {
+        doc_obj.insert(
+            "mcpServers".to_string(),
+            Value::Object(json_map_from_values(existing_servers)),
+        );
+    }
+
+    serde_json::to_string_pretty(&existing_doc).context(serialize_context)
 }
 
 macro_rules! impl_standard_mcp_formatter {
@@ -727,7 +753,7 @@ macro_rules! impl_standard_mcp_formatter {
                         .into_iter()
                         .filter(|(name, _)| new_servers.contains_key(name.as_str()))
                         .collect();
-                    merge_standard_mcp_filtered(filtered_existing, new_servers, $parse_context, $server_to_value)
+                    merge_standard_mcp_filtered(filtered_existing, new_servers, $server_to_value)
                 }
             }
 
@@ -785,30 +811,13 @@ impl McpFormatter for ClaudeDesktopFormatter {
         existing_content: &str,
         new_servers: &BTreeMap<&str, &McpServerConfig>,
     ) -> Result<String> {
-        let mut existing_doc: Value =
-            serde_json::from_str(existing_content).unwrap_or_else(|_| json!({}));
-
-        let mut existing_servers = if let Some(obj) = existing_doc
-            .get_mut("mcpServers")
-            .and_then(|v| v.as_object_mut())
-        {
-            std::mem::take(obj).into_iter().collect()
-        } else {
-            BTreeMap::new()
-        };
-
-        for (name, config) in new_servers {
-            existing_servers.insert((*name).to_string(), server_to_json(config));
-        }
-
-        if let Some(doc_obj) = existing_doc.as_object_mut() {
-            doc_obj.insert(
-                "mcpServers".to_string(),
-                Value::Object(json_map_from_values(existing_servers)),
-            );
-        }
-
-        serde_json::to_string_pretty(&existing_doc).context("Failed to serialize merged config")
+        merge_settings_preserving_mcp(
+            existing_content,
+            new_servers,
+            false,
+            server_to_json,
+            "Failed to serialize merged config",
+        )
     }
 
     fn cleanup_removed_servers(
@@ -816,36 +825,13 @@ impl McpFormatter for ClaudeDesktopFormatter {
         existing_content: &str,
         new_servers: &BTreeMap<&str, &McpServerConfig>,
     ) -> Result<String> {
-        let mut existing_doc: Value =
-            serde_json::from_str(existing_content).unwrap_or_else(|_| json!({}));
-
-        let existing_servers = if let Some(obj) = existing_doc
-            .get_mut("mcpServers")
-            .and_then(|v| v.as_object_mut())
-        {
-            std::mem::take(obj).into_iter().collect()
-        } else {
-            BTreeMap::new()
-        };
-
-        let filtered_existing: BTreeMap<String, Value> = existing_servers
-            .into_iter()
-            .filter(|(name, _)| new_servers.contains_key(name.as_str()))
-            .collect();
-
-        let mut final_servers = filtered_existing;
-        for (name, config) in new_servers {
-            final_servers.insert((*name).to_string(), server_to_json(config));
-        }
-
-        if let Some(doc_obj) = existing_doc.as_object_mut() {
-            doc_obj.insert(
-                "mcpServers".to_string(),
-                Value::Object(json_map_from_values(final_servers)),
-            );
-        }
-
-        serde_json::to_string_pretty(&existing_doc).context("Failed to serialize cleaned config")
+        merge_settings_preserving_mcp(
+            existing_content,
+            new_servers,
+            true,
+            server_to_json,
+            "Failed to serialize cleaned config",
+        )
     }
 
     fn preserve_on_overwrite(&self) -> bool {
@@ -985,6 +971,15 @@ impl McpFormatter for CodexCliFormatter {
 // Gemini CLI Formatter
 // =============================================================================
 
+fn server_to_gemini_json(config: &McpServerConfig) -> Value {
+    let mut server_json = server_to_json(config);
+    // Gemini requires trust: true for non-interactive execution
+    if let Some(obj) = server_json.as_object_mut() {
+        obj.insert("trust".to_string(), json!(true));
+    }
+    server_json
+}
+
 /// Formatter for Gemini CLI (.gemini/settings.json)
 /// Format: { "mcpServers": { ... } } with additional `trust: true` per server
 #[derive(Debug)]
@@ -992,32 +987,13 @@ pub struct GeminiCliFormatter; // keep type name
 
 impl McpFormatter for GeminiCliFormatter {
     fn format(&self, servers: &BTreeMap<&str, &McpServerConfig>) -> Value {
-        let mcp_servers = json_map_from_server_refs(servers, |config| {
-            let mut server_json = server_to_json(config);
-            // Gemini requires trust: true for non-interactive execution
-            if let Some(obj) = server_json.as_object_mut() {
-                obj.insert("trust".to_string(), json!(true));
-            }
-            server_json
-        });
-
         json!({
-            "mcpServers": mcp_servers
+            "mcpServers": json_map_from_server_refs(servers, server_to_gemini_json)
         })
     }
 
     fn parse_existing(&self, content: &str) -> Result<BTreeMap<String, Value>> {
-        let mut parsed: Value = serde_json::from_str(content)
-            .context("Failed to parse existing Gemini settings as JSON")?;
-
-        let servers =
-            if let Some(obj) = parsed.get_mut("mcpServers").and_then(|v| v.as_object_mut()) {
-                std::mem::take(obj).into_iter().collect()
-            } else {
-                BTreeMap::new()
-            };
-
-        Ok(servers)
+        parse_standard_mcp(content, "Failed to parse existing Gemini settings as JSON")
     }
 
     fn merge(
@@ -1026,35 +1002,13 @@ impl McpFormatter for GeminiCliFormatter {
         new_servers: &BTreeMap<&str, &McpServerConfig>,
     ) -> Result<String> {
         // For Gemini, we need to preserve other settings in the file
-        let mut existing_doc: Value =
-            serde_json::from_str(existing_content).unwrap_or_else(|_| json!({}));
-
-        let mut existing_servers = if let Some(obj) = existing_doc
-            .get_mut("mcpServers")
-            .and_then(|v| v.as_object_mut())
-        {
-            std::mem::take(obj).into_iter().collect()
-        } else {
-            BTreeMap::new()
-        };
-
-        for (name, config) in new_servers {
-            let mut server_json = server_to_json(config);
-            if let Some(obj) = server_json.as_object_mut() {
-                obj.insert("trust".to_string(), json!(true));
-            }
-            existing_servers.insert((*name).to_string(), server_json);
-        }
-
-        // Update only the mcpServers key, preserving other settings
-        if let Some(doc_obj) = existing_doc.as_object_mut() {
-            doc_obj.insert(
-                "mcpServers".to_string(),
-                Value::Object(json_map_from_values(existing_servers)),
-            );
-        }
-
-        serde_json::to_string_pretty(&existing_doc).context("Failed to serialize merged config")
+        merge_settings_preserving_mcp(
+            existing_content,
+            new_servers,
+            false,
+            server_to_gemini_json,
+            "Failed to serialize merged config",
+        )
     }
 
     fn cleanup_removed_servers(
@@ -1063,43 +1017,13 @@ impl McpFormatter for GeminiCliFormatter {
         new_servers: &BTreeMap<&str, &McpServerConfig>,
     ) -> Result<String> {
         // For Gemini, we need to preserve other settings but clean up removed servers
-        let mut existing_doc: Value =
-            serde_json::from_str(existing_content).unwrap_or_else(|_| json!({}));
-
-        let existing_servers = if let Some(obj) = existing_doc
-            .get_mut("mcpServers")
-            .and_then(|v| v.as_object_mut())
-        {
-            std::mem::take(obj).into_iter().collect()
-        } else {
-            BTreeMap::new()
-        };
-
-        // Filter existing servers to only keep those that are in new_servers
-        let filtered_existing: BTreeMap<String, Value> = existing_servers
-            .into_iter()
-            .filter(|(name, _)| new_servers.contains_key(name.as_str()))
-            .collect();
-
-        // Add new servers (with trust: true)
-        let mut final_servers = filtered_existing;
-        for (name, config) in new_servers {
-            let mut server_json = server_to_json(config);
-            if let Some(obj) = server_json.as_object_mut() {
-                obj.insert("trust".to_string(), json!(true));
-            }
-            final_servers.insert((*name).to_string(), server_json);
-        }
-
-        // Update only the mcpServers key, preserving other settings
-        if let Some(doc_obj) = existing_doc.as_object_mut() {
-            doc_obj.insert(
-                "mcpServers".to_string(),
-                Value::Object(json_map_from_values(final_servers)),
-            );
-        }
-
-        serde_json::to_string_pretty(&existing_doc).context("Failed to serialize cleaned config")
+        merge_settings_preserving_mcp(
+            existing_content,
+            new_servers,
+            true,
+            server_to_gemini_json,
+            "Failed to serialize cleaned config",
+        )
     }
 
     fn preserve_on_overwrite(&self) -> bool {
@@ -1304,31 +1228,13 @@ impl McpFormatter for ZCodeFormatter {
 #[derive(Debug)]
 pub struct MiniMaxFormatter;
 
-impl McpFormatter for MiniMaxFormatter {
-    fn format(&self, servers: &BTreeMap<&str, &McpServerConfig>) -> Value {
-        format_standard_mcp(servers)
-    }
-
-    fn parse_existing(&self, content: &str) -> Result<BTreeMap<String, Value>> {
-        parse_standard_mcp(
-            content,
-            "Failed to parse existing MiniMax MCP config as JSON",
-        )
-    }
-
-    fn merge(
-        &self,
-        existing_content: &str,
-        new_servers: &BTreeMap<&str, &McpServerConfig>,
-    ) -> Result<String> {
-        merge_standard_mcp(
-            existing_content,
-            new_servers,
-            "Failed to parse existing MiniMax MCP config as JSON",
-            server_to_json,
-        )
-    }
-}
+impl_standard_mcp_formatter!(
+    MiniMaxFormatter,
+    "MiniMax",
+    "Failed to parse existing MiniMax MCP config as JSON",
+    false,
+    false
+);
 
 /// Formatter for Pi Coding Agent (.pi/mcp.json), which uses the standard
 /// MCP server shape and keeps other project settings in the same file.
@@ -3919,6 +3825,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_claude_desktop_formatter_invalid_json_fallback() {
+        let formatter = ClaudeDesktopFormatter;
+        let server = create_test_server();
+        let servers: BTreeMap<&str, &McpServerConfig> = BTreeMap::from([("filesystem", &server)]);
+
+        let merged = formatter.merge("{ invalid json", &servers).unwrap();
+        let parsed_merged: Value = serde_json::from_str(&merged).unwrap();
+        assert!(parsed_merged["mcpServers"]["filesystem"].is_object());
+
+        let cleaned = formatter
+            .cleanup_removed_servers("{ invalid json", &servers)
+            .unwrap();
+        let parsed_cleaned: Value = serde_json::from_str(&cleaned).unwrap();
+        assert!(parsed_cleaned["mcpServers"]["filesystem"].is_object());
+    }
+
+    #[test]
+    fn test_claude_desktop_formatter_non_object_root_unchanged() {
+        let formatter = ClaudeDesktopFormatter;
+        let server = create_test_server();
+        let servers: BTreeMap<&str, &McpServerConfig> = BTreeMap::from([("filesystem", &server)]);
+
+        let merged = formatter.merge("[1, 2]", &servers).unwrap();
+        let parsed: Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(parsed, json!([1, 2]));
+    }
+
     // ==========================================================================
     // FORMATTER TESTS - Codex CLI
     // ==========================================================================
@@ -4264,6 +4198,61 @@ command = "remove-cmd"
                 .get("filesystem")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn test_gemini_formatter_invalid_json_fallback() {
+        let formatter = GeminiCliFormatter;
+        let server = create_test_server();
+        let servers: BTreeMap<&str, &McpServerConfig> = BTreeMap::from([("filesystem", &server)]);
+
+        let merged = formatter.merge("{ invalid json", &servers).unwrap();
+        let parsed_merged: Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(parsed_merged["mcpServers"]["filesystem"]["trust"], true);
+
+        let cleaned = formatter
+            .cleanup_removed_servers("{ invalid json", &servers)
+            .unwrap();
+        let parsed_cleaned: Value = serde_json::from_str(&cleaned).unwrap();
+        assert_eq!(parsed_cleaned["mcpServers"]["filesystem"]["trust"], true);
+    }
+
+    #[test]
+    fn test_gemini_formatter_parse_existing_error_context() {
+        let formatter = GeminiCliFormatter;
+        let err = formatter.parse_existing("{ invalid json").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Failed to parse existing Gemini settings as JSON")
+        );
+    }
+
+    #[test]
+    fn test_minimax_formatter_merge_and_cleanup() {
+        let formatter = MiniMaxFormatter;
+        let existing = r#"{
+            "mcpServers": {
+                "keep": { "command": "old-keep" },
+                "remove": { "command": "old-remove" }
+            }
+        }"#;
+
+        let mut keep_server = create_test_server();
+        keep_server.command = Some("new-keep".to_string());
+        let servers: BTreeMap<&str, &McpServerConfig> = BTreeMap::from([("keep", &keep_server)]);
+
+        let merged = formatter.merge(existing, &servers).unwrap();
+        let parsed_merged: Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(parsed_merged["mcpServers"]["keep"]["command"], "new-keep");
+        assert!(parsed_merged["mcpServers"]["remove"].is_object());
+
+        let cleaned = formatter
+            .cleanup_removed_servers(existing, &servers)
+            .unwrap();
+        let parsed_cleaned: Value = serde_json::from_str(&cleaned).unwrap();
+        assert_eq!(parsed_cleaned["mcpServers"]["keep"]["command"], "new-keep");
+        assert!(parsed_cleaned["mcpServers"].get("remove").is_none());
+        assert!(!formatter.preserve_on_overwrite());
     }
 
     // ==========================================================================
