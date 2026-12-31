@@ -91,6 +91,7 @@ make fmt
 
 ```bash
 cargo test --all-features
+cargo test --test mcp_documentation
 make rust-test
 pnpm --filter @dallay/agentsync run test      # TypeScript typecheck only
 pnpm --filter @dallay/agentsync run typecheck
@@ -128,13 +129,16 @@ cargo test test_name_substring -- --nocapture
 ## CI/Pre-commit Hooks
 
 - Pre-commit: `cargo fmt --all -- --check`,
-  `cargo clippy --all-targets --all-features -- -D warnings`
-- Pre-push: `cargo test --all-features`
+  `cargo clippy --all-targets --all-features -- -D warnings`, plus file-scoped
+  `pnpm run biome:check`, `pnpm --filter @dallay/agentsync run test`, and
+  `cargo test --test mcp_documentation`
+- Pre-push: `cargo test --all-features`, plus file-scoped
+  `pnpm --filter @dallay/agentsync run build` and `pnpm run docs:build`
 - CI: Rust (`cargo check --all-targets --all-features`, `cargo fmt --all -- --check`,
   `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --all-features`,
-  `cargo build --release`, security audit, E2E), JS/TS (`js-check`: `pnpm run biome:check`,
-  `pnpm --filter @dallay/agentsync run test`, `pnpm --filter @dallay/agentsync run build`), and
-  docs (`docs-build`: `pnpm run docs:build`)
+  `cargo test --test mcp_documentation`, `cargo build --release`, security audit, E2E), JS/TS
+  (`js-check`: `pnpm run biome:check`, `pnpm --filter @dallay/agentsync run test`,
+  `pnpm --filter @dallay/agentsync run build`), and docs (`docs-build`: `pnpm run docs:build`)
 - PR titles: semantic (enforced by workflow)
 
 ## Code Style: Rust
