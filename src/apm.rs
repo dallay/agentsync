@@ -1,6 +1,7 @@
 //! Offline, deliberately partial OpenAPM manifest projection.
 //! Manifest values are redacted. Lock reports additionally expose validated Git revisions.
 pub mod lock;
+pub mod marketplace;
 use crate::agent_ids::canonical_any_agent_id;
 use crate::diagnostics::open_root_directory;
 use anyhow::{Result, anyhow, ensure};
