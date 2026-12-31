@@ -88,22 +88,28 @@ pub fn sync_curated_registry(manifest_path: &Path, lock_path: &Path) -> Result<(
         .ok_or_else(|| anyhow::anyhow!("lockfile path has no parent: {}", lock_path.display()))?;
     fs::create_dir_all(parent)
         .with_context(|| format!("failed to create lockfile directory: {}", parent.display()))?;
-    let temporary = tempfile::NamedTempFile::new_in(parent).with_context(|| {
-        format!(
-            "failed to create temporary lockfile in {}",
-            parent.display()
-        )
-    })?;
+    persist_atomic_file(parent, &safe_lock_path, &body, "lockfile", lock_path)
+}
+
+fn persist_atomic_file(
+    parent: &Path,
+    dest_path: &Path,
+    body: &str,
+    label: &str,
+    display_path: &Path,
+) -> Result<()> {
+    let temporary = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("failed to create temporary {label} in {}", parent.display()))?;
     fs::write(temporary.path(), body).with_context(|| {
         format!(
-            "failed to write temporary lockfile: {}",
+            "failed to write temporary {label}: {}",
             temporary.path().display()
         )
     })?;
     temporary
-        .persist(&safe_lock_path)
+        .persist(dest_path)
         .map_err(|error| error.error)
-        .with_context(|| format!("failed to replace lockfile: {}", lock_path.display()))?;
+        .with_context(|| format!("failed to replace {label}: {}", display_path.display()))?;
     Ok(())
 }
 
@@ -270,7 +276,7 @@ fn is_hex(value: &str, length: usize) -> bool {
     value.len() == length && value.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub struct SkillEntry {
     pub name: Option<String>,
     pub version: Option<String>,
@@ -318,23 +324,7 @@ pub(crate) fn write_registry_atomic(path: &Path, body: &str) -> Result<()> {
         .with_context(|| format!("failed to create registry dir: {}", parent.display()))?;
     crate::skills::paths::validate_registry_file_path(path)?;
 
-    let temporary = tempfile::NamedTempFile::new_in(parent).with_context(|| {
-        format!(
-            "failed to create temporary registry file in {}",
-            parent.display()
-        )
-    })?;
-    fs::write(temporary.path(), body).with_context(|| {
-        format!(
-            "failed to write temporary registry file: {}",
-            temporary.path().display()
-        )
-    })?;
-    temporary
-        .persist(path)
-        .map_err(|error| error.error)
-        .with_context(|| format!("failed to replace registry: {}", path.display()))?;
-    Ok(())
+    persist_atomic_file(parent, path, body, "registry file", path)
 }
 
 pub fn write_registry(path: &Path) -> Result<()> {
@@ -441,17 +431,7 @@ mod symlink_tests {
         SkillEntry {
             name: Some("probe-skill".to_string()),
             version: Some("1.0.0".to_string()),
-            description: None,
-            provider: None,
-            source: None,
-            installed_at: None,
-            files: None,
-            manifest_hash: None,
-            marketplace: None,
-            plugin: None,
-            plugin_revision: None,
-            content_sha256: None,
-            plugin_owners: None,
+            ..Default::default()
         }
     }
 

@@ -35,73 +35,8 @@ pub fn validate_path_within_project_root(project_root: &Path, target: &Path) -> 
         })?
     };
 
-    let mut current = project_root.to_path_buf();
-    let mut missing_ancestor = false;
-    for component in relative.components() {
-        match component {
-            Component::Normal(part) => {
-                current.push(part);
-                if !missing_ancestor {
-                    match fs::symlink_metadata(&current) {
-                        Ok(metadata) => {
-                            if metadata.file_type().is_symlink() {
-                                anyhow::bail!(
-                                    "Refusing to follow symbolic link: {}",
-                                    current.display()
-                                );
-                            }
-                        }
-                        Err(err) if err.kind() == ErrorKind::NotFound => {
-                            missing_ancestor = true;
-                        }
-                        Err(err) => {
-                            return Err(err).with_context(|| {
-                                format!("Failed to inspect path: {}", current.display())
-                            });
-                        }
-                    }
-                }
-            }
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                anyhow::bail!("Path resolves outside project root: {}", target.display());
-            }
-        }
-    }
-
-    let root_for_canonical = if project_root.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        project_root
-    };
-    let canonical_project_root = fs::canonicalize(root_for_canonical).with_context(|| {
-        format!(
-            "Failed to canonicalize project root: {}",
-            root_for_canonical.display()
-        )
-    })?;
-
-    let existing_ancestor = find_nearest_existing_ancestor(target).with_context(|| {
-        format!(
-            "Failed to resolve path within project root: {}",
-            target.display()
-        )
-    })?;
-    let ancestor_for_canonical = if existing_ancestor.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        existing_ancestor
-    };
-    let canonical_ancestor = fs::canonicalize(ancestor_for_canonical).with_context(|| {
-        format!(
-            "Failed to canonicalize path ancestor: {}",
-            ancestor_for_canonical.display()
-        )
-    })?;
-
-    if !canonical_ancestor.starts_with(&canonical_project_root) {
-        anyhow::bail!("Path resolves outside project root: {}", target.display());
-    }
+    walk_and_reject_symlinks(project_root, relative, target, "project root")?;
+    verify_canonical_containment(project_root, target, "project root")?;
 
     Ok(target.to_path_buf())
 }
@@ -132,7 +67,22 @@ pub fn validate_skill_target_path(target_root: &Path, target: &Path) -> Result<(
         )
     })?;
 
-    let mut current = target_root.to_path_buf();
+    walk_and_reject_symlinks(target_root, relative, target, "skill target root")?;
+
+    if fs::symlink_metadata(target_root).is_ok() {
+        verify_canonical_containment(target_root, target, "skill target root")?;
+    }
+
+    Ok(())
+}
+
+fn walk_and_reject_symlinks(
+    root: &Path,
+    relative: &Path,
+    target: &Path,
+    root_label: &str,
+) -> Result<()> {
+    let mut current = root.to_path_buf();
     let mut missing_ancestor = false;
     for component in relative.components() {
         match component {
@@ -161,39 +111,46 @@ pub fn validate_skill_target_path(target_root: &Path, target: &Path) -> Result<(
             }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                anyhow::bail!(
-                    "Path resolves outside skill target root: {}",
-                    target.display()
-                );
+                anyhow::bail!("Path resolves outside {root_label}: {}", target.display());
             }
         }
     }
+    Ok(())
+}
 
-    if fs::symlink_metadata(target_root).is_ok() {
-        let canonical_target_root = fs::canonicalize(target_root).with_context(|| {
-            format!(
-                "Failed to canonicalize skill target root: {}",
-                target_root.display()
-            )
-        })?;
-        let existing_ancestor = find_nearest_existing_ancestor(target).with_context(|| {
-            format!(
-                "Failed to resolve path within skill target root: {}",
-                target.display()
-            )
-        })?;
-        let canonical_ancestor = fs::canonicalize(existing_ancestor).with_context(|| {
-            format!(
-                "Failed to canonicalize path ancestor: {}",
-                existing_ancestor.display()
-            )
-        })?;
-        if !canonical_ancestor.starts_with(&canonical_target_root) {
-            anyhow::bail!(
-                "Path resolves outside skill target root: {}",
-                target.display()
-            );
-        }
+fn verify_canonical_containment(root: &Path, target: &Path, root_label: &str) -> Result<()> {
+    let root_for_canonical = if root.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        root
+    };
+    let canonical_root = fs::canonicalize(root_for_canonical).with_context(|| {
+        format!(
+            "Failed to canonicalize {root_label}: {}",
+            root_for_canonical.display()
+        )
+    })?;
+
+    let existing_ancestor = find_nearest_existing_ancestor(target).with_context(|| {
+        format!(
+            "Failed to resolve path within {root_label}: {}",
+            target.display()
+        )
+    })?;
+    let ancestor_for_canonical = if existing_ancestor.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        existing_ancestor
+    };
+    let canonical_ancestor = fs::canonicalize(ancestor_for_canonical).with_context(|| {
+        format!(
+            "Failed to canonicalize path ancestor: {}",
+            ancestor_for_canonical.display()
+        )
+    })?;
+
+    if !canonical_ancestor.starts_with(&canonical_root) {
+        anyhow::bail!("Path resolves outside {root_label}: {}", target.display());
     }
 
     Ok(())
