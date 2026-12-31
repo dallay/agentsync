@@ -27,6 +27,8 @@ mod apply;
 mod clean;
 mod discovery;
 mod enumerate;
+#[cfg(test)]
+mod linker_timing;
 mod paths;
 mod quarantine;
 #[cfg(test)]
@@ -1119,12 +1121,9 @@ impl Linker {
                 options.mcp_overwrite,
             );
 
-            let mut servers = self.config.mcp_servers.clone();
-            for (server_name, override_cfg) in &agent_config.mcp_servers {
-                let merged = override_cfg.apply_to(servers.get(server_name));
-                servers.insert(server_name.clone(), merged);
-            }
+            let mut servers = self.config.project_servers(agent_config);
             for (name, server) in plugin_servers {
+                self.config.mcp.secret_mode.check_plugin(server)?;
                 if let Some(existing) = servers.get(name) {
                     anyhow::ensure!(
                         existing == server,
@@ -1135,6 +1134,10 @@ impl Linker {
                 }
             }
 
+            self.config
+                .mcp
+                .secret_mode
+                .prepare(mcp_agent, &mut servers)?;
             resolved_agents.push(ResolvedAgentMcpConfig {
                 agent: mcp_agent,
                 config_agent_name: agent_name.clone(),
@@ -1144,6 +1147,23 @@ impl Linker {
         }
 
         if resolved_agents.is_empty() {
+            if self.has_mcp_sync_work(plugin_servers) {
+                let warning = match agents_filter {
+                    Some(filter) if !filter.is_empty() => format!(
+                        "No downstream MCP files were synced because zero enabled agent targets matched --agents {}. Enable a matching [agents.<id>] target in .agents/agentsync.toml or run `agentsync init`.",
+                        filter.join(",")
+                    ),
+                    _ => "No downstream MCP files were synced because zero enabled [agents.*] targets matched. Enable an agent target in .agents/agentsync.toml (for example `[agents.claude]` with `enabled = true`) or run `agentsync init`.".to_string(),
+                };
+                tracing::warn!(
+                    config_path = %self.config_path.display(),
+                    "{warning}"
+                );
+                return Ok(crate::mcp::McpSyncResult {
+                    warnings: vec![warning],
+                    ..Default::default()
+                });
+            }
             return Ok(crate::mcp::McpSyncResult::default());
         }
 

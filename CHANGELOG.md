@@ -2,6 +2,8 @@
 
 ### Features
 
+* **mcp:** add opt-in reference validation and client-side 1Password delegation for stdio servers (#699)
+
 * **mcp:** add opt-in HTTP and stdio initialization diagnostics with redacted JSON reports (#692)
 
 * **epic-686:** trusted, reproducible cross-agent configuration platform ([#686](https://github.com/dallay/agentsync/issues/686))

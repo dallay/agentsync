@@ -106,6 +106,52 @@ When using the `--wizard` flag, AgentSync will guide you through the same initia
 10. Run a post-init validation summary that warns if a selected skills target is configured with `symlink-contents` while the destination is already a directory symlink to `.agents/skills`
 11. Optionally create backups of original files (after user confirmation, only for files that were copied)
 
+**Non-destructive Merge Behavior**:
+If `.agents/agentsync.toml` already exists without `[agents.*]` sections (or only contains minimal agent scaffolds created by `agentsync import --apply`), `agentsync init` and `agentsync init --wizard` merge the missing template `[agents.*]` definitions into `.agents/agentsync.toml` while preserving all existing `[mcp_servers.*]` tables and comments. When `.agents/agentsync.toml` is already fully initialized and contains `[mcp_servers.*]` entries, `init` preserves the file and warns explicitly that `--force` would overwrite and erase imported MCP servers.
+
+---
+
+### `import`
+
+Discovers and imports native MCP server configurations from supported AI assistants (such as `.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`, `.codex/config.toml`, `.gemini/settings.json`, and `opencode.json`) into `.agents/agentsync.toml`.
+
+By default, `agentsync import` runs in **dry-run preview mode** and does not modify any files on disk. Pass `--apply` to write the merged `[mcp_servers.<name>]` entries into `.agents/agentsync.toml`. Source native MCP files are never modified or deleted.
+
+```bash
+agentsync import [OPTIONS]
+```
+
+**Options**:
+- `-t, --targets <TARGETS>`: Comma-separated MCP agent IDs to import (e.g., `claude,cursor`). Defaults to auto-discovering project-level native MCP config files.
+- `--dry-run`: Preview discovered MCP servers and diffs without writing to disk (default unless `--apply` is passed; conflicts with `--apply`).
+- `--apply`: Write merged `[mcp_servers.<name>]` entries into `.agents/agentsync.toml`.
+- `--on-conflict <POLICY>`: Conflict resolution policy for existing entries and cross-agent server name collisions: `keep` (default), `overwrite`, or `skip`.
+- `--json`: Emit machine-readable JSON output with per-agent counts and redacted server diffs.
+- `--redact-secrets[=<BOOL>]`: Replace plaintext secret literals with `${ENV_VAR}` placeholders when writing config (default: `true`). Pass `--redact-secrets=false` to keep literal values.
+- `-p, --project-root <PROJECT_ROOT>`: Project root directory (defaults to current working directory).
+
+**Onboarding Workflow (`import`, `init`, and `apply`)**:
+You can run `init` or `import` in either order:
+
+1. **`import` first, then `apply` (or `init`)**:
+   - Preview native MCP servers:
+     ```bash
+     agentsync import --targets claude,cursor
+     ```
+     The dry-run preview prints an exact follow-up `agentsync import --apply ...` command with your supplied flags preserved.
+   - Apply the import:
+     ```bash
+     agentsync import --apply --targets claude,cursor
+     ```
+     When `.agents/agentsync.toml` does not exist yet, `agentsync import --apply` creates it with both the imported `[mcp_servers.*]` tables and minimal enabled `[agents.<id>]` sections for each discovered agent target so a follow-up `agentsync apply` reconciles downstream MCP configs immediately.
+   - Optionally run `agentsync init` later to add `.agents/AGENTS.md` and full agent symlink templates — `init` merges the missing template `[agents.*]` sections non-destructively while keeping all imported `[mcp_servers.*]` entries intact.
+2. **`init` first, then `import`, then `apply`**:
+   - Run `agentsync init` (or `agentsync init --wizard`) to scaffold `.agents/agentsync.toml` and `.agents/AGENTS.md`.
+   - Run `agentsync import --apply` to merge existing native MCP servers into `.agents/agentsync.toml` while preserving comments and existing `[agents.*]` blocks.
+   - Run `agentsync apply` to generate symlinks and reconcile downstream MCP configurations.
+
+If `.agents/agentsync.toml` already exists with zero enabled `[agents.*]` targets, `agentsync import --apply` and `agentsync apply` emit a warning explaining that no downstream MCP configs will be synced until at least one `[agents.<id>]` target is enabled or `agentsync init` is run.
+
 ---
 
 ### `apply`
@@ -547,13 +593,45 @@ guidance = "Team writing guide"
 instructions = "AGENTS.md"
 ```
 
-`allowed_source_hosts` requires schema 2; current validators reject it in schema 1. Older AgentSync
-releases ignore unknown policy fields and can return success without enforcing this rule. Pin an
-exact release that supports schema 2 in CI. Roll back the binary and policy packs together.
+`allowed_source_hosts` requires schema 2; current validators reject it in schema 1. Schema 3 adds
+policy inheritance and requires an exact `pack_version` in `X.Y.Z` form. Older AgentSync releases
+can ignore unknown policy fields and return success without enforcing them. Pin an exact release
+that supports the policy schema in CI. Roll back the binary and policy packs together.
 
-Each pack is evaluated independently in filename order. A denial in any pack wins.
-A profile can change configuration but cannot waive a policy. To make an exception,
-change the originating pack in a reviewed commit and record the reason there.
+For schema 3, `extends` entries refer only to `.agents/policies/<name>.toml`. Each parent reference
+pins the exact `pack_version` and lowercase SHA-256 of the parent file bytes. Parent resolution is
+local and offline. Missing or disabled parents, cycles, duplicate references, pin mismatches and
+conflicts fail the check. No command downloads a parent or writes a lock.
+
+The digest covers the exact bytes stored in the parent file. Line endings and the final newline are
+significant; AgentSync does not normalize them before hashing.
+
+`.agents/policies/org-base.toml`:
+
+```toml
+schema_version = 3
+pack_version = "2.1.0"
+required_skills = ["secure-review"]
+```
+
+`.agents/policies/project.toml`:
+
+```toml
+schema_version = 3
+pack_version = "1.3.0"
+extends = [{ name = "org-base", version = "2.1.0", sha256 = "6971561293e30249a422720a9aa9ad084af6bdcda75cc8d03cd9fe8ed42f1eef" }]
+```
+
+The reference version and digest must match the exact parent file bytes, including line endings and
+the final newline. Parents and child must use schema 3. Required rules and denials accumulate;
+non-empty allowlists intersect; numeric
+limits take the minimum; required booleans use OR. Different values for the same expected
+destination, an empty effective allowlist, or a required rule that is denied or not allowed is a
+conflict. A project pack can tighten an organizational rule but cannot weaken it.
+
+Each listed pack is checked as a root; a child check includes all of its resolved parents. A profile
+can change configuration but cannot waive a policy. To make an exception, change the originating
+pack in a reviewed commit and record the reason there.
 
 - Schema 2 treats allowlists, denials, limits, missing requirements and destination mismatches
   as errors. Empty allowlists impose no restriction. Agent and server limits count configured
@@ -567,14 +645,17 @@ change the originating pack in a reviewed commit and record the reason there.
   Required skills use `.agents/skills/ID/SKILL.md` or `.agents/skills/ID.md`.
   `required_targets` applies to enabled agents. Expected destinations check declared
   paths before links exist. Use forward slashes and avoid parent components.
-- `guidance` is a public label for advisory material. It emits a warning without fetching
-  documents or certifying model behavior or compliance with a writing standard.
+- `guidance` is local advisory metadata. AgentSync emits a generic warning and does not include the
+  label or source TOML in JSON. It does not fetch documents or certify model behavior or compliance
+  with a writing standard.
 - Unknown fields, unsupported versions and packs explicitly disabled with `enabled = false`
-  are reported as errors. No packs means no checks. JSON output schema 1 returns
-  `policies` for list and `passed` with `reports` for check. Findings include the pack name
-  at report level, rule ID, severity, target and relative source path. Operational errors
-  return `passed: false` and an `error` message. Exit codes are 0 for success, 1 for
-  violations or input failures and 2 for invalid CLI arguments.
+  are reported as errors. No packs means no checks. `policy list --json` uses output schema 1;
+  `policy check --json` uses output schema 2 and adds `effective_rules`, with each normalized rule
+  and its contributing pack name, version and relative path. The output omits source TOML and
+  `guidance` values; AgentSync secret redaction also applies to effective strings and diagnostic
+  text. Findings include the pack name at report level, rule ID, severity, target and relative
+  source path. Operational check errors return `passed: false` and an `error` message.
+  Exit codes are 0 for success, 1 for violations or input failures and 2 for invalid CLI arguments.
 
 ### `lock`
 
@@ -600,6 +681,14 @@ separately before verifying. The environment lock never installs dependencies, c
 local installation paths. Local files are checked by content, with no guarantee that
 they are tracked by Git. Missing registered skills and unpinned remote skill URLs stop
 generation. A content digest is not a privacy control. Keep credentials out of skill files.
+
+### GitHub Actions
+
+The [validation Action](https://github.com/dallay/agentsync/tree/main/.github/actions/validate)
+runs `inspect --strict --json` first. Use `checks: audit,plugins` to add
+`audit --all --format json` and `plugin status --json`. Use `fail-on: warning`
+to reject warnings. Reserve `status` for projects with materialized links.
+`sarif: "true"` requires audit and generates a local report without uploading it.
 
 ### `audit`
 
@@ -765,7 +854,56 @@ Supply 64 lowercase hex digits from an independently trusted source to check
 the exact lock bytes, including line endings. `digest_checked` refers only to
 this comparison. A match does not establish package integrity or ownership.
 
+### `apm marketplace search`
+
+```bash
+agentsync apm marketplace search engineering --source https://github.com/example/marketplace --ref main
+agentsync apm marketplace search engineering --source https://github.com/example/marketplace --ref main --json
+```
+
+Search package names in an explicitly selected GitHub marketplace. Each invocation
+requires an HTTPS GitHub repository URL and a branch, tag or full commit in `--ref`.
+`HEAD` is not accepted. The command resolves the requested ref to a full commit SHA
+and reads `marketplace.json` from `.agents/plugins/marketplace.json` or
+`.claude-plugin/marketplace.json`. It does not use marketplace aliases from project
+configuration. The query is a case-insensitive substring of the package name.
+
+The catalog must declare a `plugins` array with unique names and local package
+paths. Packages sharing `./` can select individual skills with a `skills` array of
+`./skills/<name>` paths. Missing selections fail the preview. Inline hooks and
+inline MCP definitions are reported as unsupported. Remote package descriptors,
+multiple catalogs, `metadata.pluginRoot` and HTTP redirects are rejected. If a
+repository moved, use its current URL. The publisher is self-declared and does not
+establish trust.
+
+Text is the default output. Use `--json` for deterministic JSON schema version 1.
+The report includes `query`, `source`, `requested_ref`, `resolved_revision`,
+`warnings` and `results`. Each result includes `name`, `version`, `publisher`,
+`marketplace_path` and `components`. If the catalog omits `owner`,
+`publisher` is `null` and the report includes a warning. If `owner` is present, it
+must contain a valid `name` or catalog validation fails. `components` separates
+compatible skills, MCP servers requiring approval and unsupported components. An empty
+`results` array means that no package matched. Duplicate JSON keys, duplicate package names,
+malformed entries and unsafe package paths are rejected.
+
+This command is read-only. It does not install packages, approve MCP servers, run
+package scripts, or change configuration or lockfiles. The catalog limit is 256 KiB.
+The archive download limit is 100 MiB; extraction is limited to 10,000 entries and
+500 MiB uncompressed. Set `GITHUB_TOKEN` in the environment when GitHub access needs
+authentication; do not put credentials in `--source`. The token is not included in
+the report or diagnostics.
+`apm inspect` and `apm inspect --lock` remain offline.
+
 ### `mcp test`
+
+In `references` and `onepassword` modes, `apply --dry-run` checks references without
+resolving them. It checks only enabled servers on selected, enabled agents that receive
+MCP configuration. `--no-mcp` skips validation. Unsupported bindings cause exit 1 only
+within that scope. A successful preview does not validate every target.
+
+`doctor` checks for the `op` executable without running it. In these modes, an authorized
+`mcp test` reports `native_secret_binding_required` for nonempty `env` or `headers` or
+references in the command, arguments or URL. Test the connection in the client.
 
 ```bash
 agentsync mcp test demo --allow-http

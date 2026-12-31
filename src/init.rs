@@ -9,7 +9,7 @@ use cap_std::fs::{Dir as CapabilityDir, OpenOptions as CapabilityOpenOptions};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use crate::config::{Config, SyncType, TargetConfig};
@@ -822,6 +822,23 @@ impl ScopedDir {
         Ok(current)
     }
 
+    fn read_file_to_string_nofollow(&self, name: &OsStr) -> Result<String> {
+        validate_single_name(name)?;
+        let rel = self.child_rel_path(name);
+        let mut options = CapabilityOpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No);
+        let mut file = self.dir.open_with(name, &options).with_context(|| {
+            format!(
+                "Refusing or failed to read '{}' without following symlinks",
+                rel.display()
+            )
+        })?;
+        let mut content = String::new();
+        file.read_to_string(&mut content)
+            .with_context(|| format!("Failed to read '{}'", rel.display()))?;
+        Ok(content)
+    }
+
     fn write_file_nofollow(&self, name: &OsStr, bytes: &[u8], force: bool) -> Result<()> {
         validate_single_name(name)?;
         let rel = self.child_rel_path(name);
@@ -940,6 +957,209 @@ fn create_directory_if_missing(directory: &Path) -> Result<()> {
     Ok(())
 }
 
+fn has_mcp_servers_entries(doc: &toml_edit::DocumentMut) -> bool {
+    doc.get("mcp_servers")
+        .and_then(toml_edit::Item::as_table)
+        .is_some_and(|table| !table.is_empty())
+}
+
+fn needs_agent_template_merge(doc: &toml_edit::DocumentMut) -> bool {
+    if !has_mcp_servers_entries(doc) {
+        return false;
+    }
+    let Some(agents_table) = doc.get("agents").and_then(toml_edit::Item::as_table) else {
+        return true;
+    };
+    if agents_table.is_empty() {
+        return true;
+    }
+    !agents_table.iter().any(|(_, item)| {
+        item.as_table()
+            .is_some_and(|agent_table| agent_table.contains_key("targets"))
+    })
+}
+
+fn existing_config_needs_merge_in(
+    agents_dir: &ScopedDir,
+    file_name: &OsStr,
+    state: EntryState,
+) -> bool {
+    if state != EntryState::RegularFile {
+        return false;
+    }
+    let Ok(content) = agents_dir.read_file_to_string_nofollow(file_name) else {
+        return false;
+    };
+    let Ok(doc) = content.parse::<toml_edit::DocumentMut>() else {
+        return false;
+    };
+    needs_agent_template_merge(&doc)
+}
+
+fn merge_agent_tables(
+    existing_agents: &mut toml_edit::Table,
+    template_agents: &toml_edit::Table,
+) -> Vec<String> {
+    let mut merged_agents = Vec::new();
+    for (agent_id, template_agent_item) in template_agents.iter() {
+        let Some(existing_agent_item) = existing_agents.get_mut(agent_id) else {
+            existing_agents.insert(agent_id, template_agent_item.clone());
+            merged_agents.push(agent_id.to_string());
+            continue;
+        };
+        let (Some(existing_agent), Some(template_agent)) = (
+            existing_agent_item.as_table_mut(),
+            template_agent_item.as_table(),
+        ) else {
+            continue;
+        };
+        if existing_agent.contains_key("targets") {
+            continue;
+        }
+        let mut updated = false;
+        for (field, value) in template_agent.iter() {
+            if !existing_agent.contains_key(field) {
+                existing_agent.insert(field, value.clone());
+                updated = true;
+            }
+        }
+        if updated {
+            merged_agents.push(agent_id.to_string());
+        }
+    }
+    merged_agents
+}
+
+fn merge_template_into_existing_toml(
+    existing_toml: &str,
+    template_toml: &str,
+) -> Result<(String, Vec<String>)> {
+    let mut existing_doc = existing_toml
+        .parse::<toml_edit::DocumentMut>()
+        .context("Failed to parse existing agentsync.toml with toml_edit")?;
+    let template_doc = template_toml
+        .parse::<toml_edit::DocumentMut>()
+        .context("Failed to parse template agentsync.toml with toml_edit")?;
+
+    for (key, item) in template_doc.iter() {
+        if key == "agents" || key == "mcp_servers" || existing_doc.contains_key(key) {
+            continue;
+        }
+        existing_doc.insert(key, item.clone());
+    }
+
+    let mut merged_agents = Vec::new();
+    if let Some(template_agents) = template_doc
+        .get("agents")
+        .and_then(toml_edit::Item::as_table)
+    {
+        let existing_agents_entry = existing_doc.entry("agents").or_insert_with(|| {
+            let mut tbl = toml_edit::Table::new();
+            tbl.set_implicit(true);
+            toml_edit::Item::Table(tbl)
+        });
+        let existing_agents = existing_agents_entry
+            .as_table_mut()
+            .context("[agents] in agentsync.toml must be a TOML table")?;
+        merged_agents = merge_agent_tables(existing_agents, template_agents);
+    }
+
+    if let Some(template_mcp) = template_doc
+        .get("mcp_servers")
+        .and_then(toml_edit::Item::as_table)
+        && !template_mcp.is_empty()
+    {
+        let existing_mcp_entry = existing_doc.entry("mcp_servers").or_insert_with(|| {
+            let mut tbl = toml_edit::Table::new();
+            tbl.set_implicit(true);
+            toml_edit::Item::Table(tbl)
+        });
+        let existing_mcp = existing_mcp_entry
+            .as_table_mut()
+            .context("[mcp_servers] in agentsync.toml must be a TOML table")?;
+        for (server_name, server_item) in template_mcp.iter() {
+            if !existing_mcp.contains_key(server_name) {
+                existing_mcp.insert(server_name, server_item.clone());
+            }
+        }
+    }
+
+    Ok((existing_doc.to_string(), merged_agents))
+}
+
+fn print_existing_config_preserved(config_path: &Path, existing_toml: &str) {
+    use colored::Colorize;
+    let has_mcp = existing_toml
+        .parse::<toml_edit::DocumentMut>()
+        .ok()
+        .is_some_and(|doc| has_mcp_servers_entries(&doc));
+
+    if has_mcp {
+        println!(
+            "  {} Config already exists: {}",
+            "!".yellow(),
+            config_path.display()
+        );
+        println!(
+            "  {} Existing [mcp_servers.*] entries were preserved. Warning: passing --force will overwrite this file and erase imported [mcp_servers.*] entries.",
+            "⚠".yellow()
+        );
+    } else {
+        println!(
+            "  {} Config already exists: {} (use --force to overwrite)",
+            "!".yellow(),
+            config_path.display()
+        );
+    }
+}
+
+fn write_or_merge_config_in(
+    agents_dir: &ScopedDir,
+    file_name: &OsStr,
+    state: EntryState,
+    config_content: &str,
+    force: bool,
+) -> Result<ManagedFileOutcome> {
+    use colored::Colorize;
+
+    let config_path = agents_dir.child_display_path(file_name);
+
+    if state == EntryState::RegularFile && !force {
+        let existing_toml = agents_dir.read_file_to_string_nofollow(file_name)?;
+        if let Ok(doc) = existing_toml.parse::<toml_edit::DocumentMut>()
+            && needs_agent_template_merge(&doc)
+        {
+            let had_mcp = has_mcp_servers_entries(&doc);
+            let (merged_toml, merged_agents) =
+                merge_template_into_existing_toml(&existing_toml, config_content)?;
+            agents_dir.write_file_nofollow(file_name, merged_toml.as_bytes(), true)?;
+            if had_mcp {
+                println!(
+                    "  {} Merged {} template agent section(s) into {} while preserving existing [mcp_servers.*]",
+                    "✔".green(),
+                    merged_agents.len(),
+                    config_path.display()
+                );
+            } else {
+                println!(
+                    "  {} Merged {} template agent section(s) into {}",
+                    "✔".green(),
+                    merged_agents.len(),
+                    config_path.display()
+                );
+            }
+            return Ok(ManagedFileOutcome::Written);
+        }
+
+        print_existing_config_preserved(&config_path, &existing_toml);
+        return Ok(ManagedFileOutcome::Preserved);
+    }
+
+    agents_dir.write_file_nofollow(file_name, config_content.as_bytes(), force)?;
+    println!("  {} Created: {}", "✔".green(), config_path.display());
+    Ok(ManagedFileOutcome::Written)
+}
+
 /// Initialize a new configuration in the given directory
 pub fn init(project_root: &Path, force: bool, config_content: &str) -> Result<()> {
     use colored::Colorize;
@@ -960,20 +1180,16 @@ pub fn init(project_root: &Path, force: bool, config_content: &str) -> Result<()
     let config_state = ensure_writable_managed_file_state(&agents_dir, config_name)?;
     let agents_md_state = ensure_writable_managed_file_state(&agents_dir, agents_md_name)?;
 
-    let config_path = agents_dir.child_display_path(config_name);
     let agents_md_path = agents_dir.child_display_path(agents_md_name);
 
-    // Create config file
-    if config_state == EntryState::RegularFile && !force {
-        println!(
-            "  {} Config already exists: {} (use --force to overwrite)",
-            "!".yellow(),
-            config_path.display()
-        );
-    } else {
-        agents_dir.write_file_nofollow(config_name, config_content.as_bytes(), force)?;
-        println!("  {} Created: {}", "✔".green(), config_path.display());
-    }
+    // Create or non-destructively merge config file
+    write_or_merge_config_in(
+        &agents_dir,
+        config_name,
+        config_state,
+        config_content,
+        force,
+    )?;
 
     // Create AGENTS.md
     if agents_md_state == EntryState::RegularFile && !force {
@@ -3481,16 +3697,10 @@ fn write_wizard_config_in(
     let state = ensure_writable_managed_file_state(agents_dir, file_name)?;
     let config_path = agents_dir.child_display_path(file_name);
 
-    if state == EntryState::RegularFile && !force {
-        println!(
-            "  {} Config already exists: {} (use --force to overwrite)",
-            "!".yellow(),
-            config_path.display()
-        );
+    let outcome = write_or_merge_config_in(agents_dir, file_name, state, rendered_config, force)?;
+    if matches!(outcome, ManagedFileOutcome::Preserved) {
         return Ok(ManagedFileOutcome::Preserved);
     }
-    agents_dir.write_file_nofollow(file_name, rendered_config.as_bytes(), force)?;
-    println!("  {} Created: {}", "✔".green(), config_path.display());
 
     let selected_skill_agents = skills_choices
         .iter()
@@ -4010,7 +4220,9 @@ fn init_wizard_with_renderer(
     let config_name = OsStr::new("agentsync.toml");
     let config_state = ensure_writable_managed_file_state(&agents_dir, config_name)?;
     let config_path = agents_dir.child_display_path(config_name);
-    let can_write_config = force || config_state == EntryState::Missing;
+    let can_write_config = force
+        || config_state == EntryState::Missing
+        || existing_config_needs_merge_in(&agents_dir, config_name, config_state);
     let skills_choices =
         build_skills_wizard_choices(project_root, &skills_dir.display_path, &files_to_migrate);
     let skills_modes = select_wizard_skills_modes(renderer, &skills_choices, can_write_config)?;
@@ -4049,7 +4261,12 @@ fn init_wizard_with_renderer(
 
     // Preview and merge selected native MCP servers into rendered_config before writing
     if !selected_mcp_agents.is_empty() && can_write_config {
-        let base_config: Config = toml::from_str(&rendered_config).unwrap_or_default();
+        let base_config: Config = if config_path.exists() && !force {
+            Config::load_without_agent_definitions(&config_path)
+                .unwrap_or_else(|_| toml::from_str(&rendered_config).unwrap_or_default())
+        } else {
+            toml::from_str(&rendered_config).unwrap_or_default()
+        };
         match crate::import::plan_mcp_import_for_agents(
             project_root,
             &selected_mcp_agents,

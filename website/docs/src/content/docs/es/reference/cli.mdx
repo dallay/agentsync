@@ -484,15 +484,48 @@ guidance = "Team writing guide"
 instructions = "AGENTS.md"
 ```
 
-`allowed_source_hosts` requiere el esquema 2; las versiones actuales lo rechazan en el esquema 1. Las
-versiones anteriores de AgentSync ignoran los campos de política desconocidos y pueden devolver éxito
-sin aplicar esta regla. Fija en CI una versión exacta que admita el esquema 2. Revierte juntos el
-binario y los packs de políticas.
+`allowed_source_hosts` requiere el esquema 2; las versiones actuales lo rechazan en el esquema 1. El
+esquema 3 añade herencia y requiere un `pack_version` exacto con formato `X.Y.Z`. Las versiones
+anteriores de AgentSync pueden ignorar campos desconocidos y terminar con éxito sin aplicar las
+reglas. Fija en CI una versión exacta que admita el esquema usado. Revierte juntos el binario y los
+packs de políticas.
 
-Cada pack se evalúa por separado en orden de nombre. Una denegación prevalece aunque otro
-pack permita la misma entrada. Un perfil puede cambiar la configuración pero no eximirla de
-una regla. Para una excepción, modifica el pack de origen en un commit revisado y documenta
-allí el motivo.
+En el esquema 3, cada entrada `extends` solo puede referirse a
+`.agents/policies/<name>.toml`. La referencia fija el `pack_version` exacto y el SHA-256 en minúsculas
+de los bytes del archivo padre. La resolución es local y no usa red. Un padre ausente o desactivado,
+un ciclo, una referencia duplicada, un pin incorrecto o un conflicto falla la comprobación. El
+comando no descarga padres ni escribe locks.
+
+El digest se calcula sobre los bytes exactos guardados en el archivo padre. Los finales de línea y
+el salto de línea final son significativos; AgentSync no los normaliza antes de calcularlo.
+
+`.agents/policies/org-base.toml`:
+
+```toml
+schema_version = 3
+pack_version = "2.1.0"
+required_skills = ["secure-review"]
+```
+
+`.agents/policies/project.toml`:
+
+```toml
+schema_version = 3
+pack_version = "1.3.0"
+extends = [{ name = "org-base", version = "2.1.0", sha256 = "6971561293e30249a422720a9aa9ad084af6bdcda75cc8d03cd9fe8ed42f1eef" }]
+```
+
+La versión y el digest de la referencia deben coincidir con los bytes exactos del archivo padre,
+incluidos los finales de línea y el salto final. El padre y el pack de proyecto deben usar el esquema
+3. Los requisitos y las denegaciones se acumulan;
+las listas de permitidos no vacías se intersectan; los límites numéricos toman el mínimo; los
+requisitos booleanos se combinan con OR. Destinos esperados distintos, una lista efectiva vacía o
+una regla requerida que se deniegue o no se permita produce un conflicto. Un pack de proyecto puede
+endurecer una regla de organización, pero no puede debilitarla.
+
+Cada archivo de la lista se comprueba como raíz; la comprobación de un hijo incluye todos sus padres
+resueltos. Un perfil puede cambiar la configuración, pero no eximirla de una política. Para una
+excepción, modifica el pack de origen en un commit revisado y documenta allí el motivo.
 
 - El esquema 2 trata como errores los incumplimientos de listas de permitidos, denegaciones,
   límites, requisitos y destinos. Una lista de permitidos vacía no restringe. Los límites
@@ -506,14 +539,18 @@ allí el motivo.
   dentro del proyecto. Las skills requeridas se buscan en `.agents/skills/ID/SKILL.md`
   o `.agents/skills/ID.md`. `required_targets` se aplica a agentes habilitados. Los destinos
   se verifican antes de crear enlaces. Usa rutas con barras `/` y sin componentes `..`.
-- `guidance` es una etiqueta pública de orientación. Genera un aviso sin descargar
-  documentos ni certificar el comportamiento del modelo o el cumplimiento de normas de estilo.
+- `guidance` es metadata local de orientación. AgentSync genera un aviso genérico y no incluye la
+  etiqueta ni el TOML original en JSON. No descarga documentos ni certifica el comportamiento del
+  modelo o el cumplimiento de normas de estilo.
 - Campos desconocidos, versiones incompatibles y packs desactivados con `enabled = false`
-  producen errores. Sin packs no se aplican reglas. El esquema JSON 1 devuelve `policies`
-  al listar y `passed` con `reports` al comprobar. Cada informe identifica el pack y cada
-  hallazgo su regla, gravedad, objetivo y ruta de origen relativa. Los errores operativos
-  devuelven `passed: false` y `error`. El comando termina con 0 si pasa, 1 si hay errores
-  de validación o entrada y 2 si los argumentos de la CLI son inválidos.
+  producen errores. Sin packs no se aplican reglas. `policy list --json` usa el esquema de salida 1;
+  `policy check --json` usa el esquema 2 e incluye `effective_rules`, con cada regla normalizada y
+  los nombres, versiones y rutas relativas de los packs que la aportan. La salida omite el TOML y
+  los valores de `guidance`; AgentSync también redacta secretos conocidos en valores efectivos y
+  diagnósticos. Cada informe identifica el pack y cada hallazgo su regla, gravedad, objetivo y ruta
+  de origen relativa. Los errores operativos de la comprobación devuelven
+  `passed: false` y `error`. El comando termina con 0 si pasa, 1 si hay errores de validación o
+  entrada y 2 si los argumentos de la CLI son inválidos.
 
 ### `lock`
 
@@ -540,6 +577,14 @@ enlaces generados. Para las skills instaladas se omiten fechas y rutas locales d
 Se verifica el contenido local sin garantizar que esté en Git. Una skill registrada ausente o
 una URL remota sin revisión fija impiden generar el archivo. Evita guardar credenciales en las
 skills porque las huellas de contenido no garantizan la confidencialidad.
+
+### GitHub Actions
+
+La [acción de validación](https://github.com/dallay/agentsync/tree/main/.github/actions/validate)
+ejecuta primero `inspect --strict --json`. Usa `checks: audit,plugins` para añadir
+`audit --all --format json` y `plugin status --json`. Usa `fail-on: warning` para
+rechazar avisos. Reserva `status` para proyectos con enlaces ya creados.
+`sarif: "true"` requiere auditoría y genera un informe local sin subirlo.
 
 ### `audit`
 
@@ -713,7 +758,57 @@ en minúsculas desde una fuente de confianza independiente. `digest_checked`
 solo indica la comparación de los bytes del archivo, incluidos los saltos de
 línea. No verifica el contenido ni la propiedad de los paquetes.
 
+### `apm marketplace search`
+
+```bash
+agentsync apm marketplace search engineering --source https://github.com/example/marketplace --ref main
+agentsync apm marketplace search engineering --source https://github.com/example/marketplace --ref main --json
+```
+
+Busca nombres de paquetes en un marketplace de GitHub indicado explícitamente.
+Cada ejecución requiere una URL HTTPS de un repositorio GitHub y una rama, etiqueta
+o commit completo en `--ref`. No se acepta `HEAD`. El comando resuelve la referencia
+a un SHA completo y lee `marketplace.json` desde `.agents/plugins/marketplace.json`
+o `.claude-plugin/marketplace.json`. No usa alias de marketplaces en la configuración
+del proyecto. La consulta busca una subcadena del nombre, sin distinguir mayúsculas.
+
+El catálogo debe declarar un arreglo `plugins` con nombres únicos y rutas locales.
+Los paquetes que comparten `./` pueden seleccionar skills mediante un arreglo
+`skills` con rutas `./skills/<nombre>`. Si falta una de ellas, falla la vista previa.
+Los hooks y servidores MCP declarados directamente en el catálogo se indican como
+incompatibles. Se rechazan paquetes de origen remoto, catálogos múltiples,
+`metadata.pluginRoot` y redirecciones HTTP. Si el repositorio se movió, usa su URL
+actual. La identidad del publicador procede del catálogo y no se verifica.
+
+La salida predeterminada es texto. Usa `--json` para obtener JSON determinista de
+esquema 1. El informe incluye `query`, `source`, `requested_ref`, `resolved_revision`,
+`warnings` y `results`. Cada resultado incluye `name`, `version`, `publisher`,
+`marketplace_path` y `components`. Si el catálogo omite `owner`,
+`publisher` es `null` y el informe incluye una advertencia. Si incluye `owner`, este
+debe contener un `name` válido o el catálogo no pasa la validación. `components`
+separa las skills compatibles, los servidores MCP que requieren aprobación y los
+componentes no compatibles. Un arreglo `results` vacío indica que no hubo coincidencias. Se
+rechazan claves JSON duplicadas, nombres de paquetes repetidos, entradas malformadas
+y rutas inseguras.
+
+Este comando es de solo lectura. No instala paquetes, aprueba servidores MCP,
+ejecuta scripts ni modifica configuración o archivos de bloqueo. El catálogo tiene
+un límite de 256 KiB. La descarga admite hasta 100 MiB; la extracción, 10 000 entradas
+y 500 MiB descomprimidos. Define `GITHUB_TOKEN` en el entorno si GitHub requiere
+autenticación; no incluyas credenciales en `--source`. El token no aparece en el
+informe ni en los diagnósticos. `apm inspect` y `apm inspect --lock` siguen funcionando
+sin conexión.
+
 ### `mcp test`
+
+Con `mcp.secret_mode` en `references` u `onepassword`, `apply --dry-run` valida sin resolver
+las referencias de los servidores activos de los agentes seleccionados y habilitados para MCP.
+`--no-mcp` omite esta validación. Un destino incompatible dentro de la selección produce el código 1.
+La vista previa puede completarse aunque haya destinos incompatibles fuera de la selección.
+
+`doctor` comprueba si existe `op` sin ejecutarlo. En estos modos, una vez autorizado,
+`mcp test` devuelve `native_secret_binding_required` si hay valores en `env` o `headers`
+o referencias en el comando, sus argumentos o la URL. Usa el cliente para probar la conexión.
 
 ```bash
 agentsync mcp test demo --allow-http

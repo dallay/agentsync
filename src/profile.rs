@@ -1813,7 +1813,7 @@ fn merge_profile_server(
             "env",
             &protected.env,
             &mut result.env,
-            crate::secrets::contains_environment_reference,
+            crate::secrets::contains_secret_reference,
         )?;
         preserve_referenced_map_values(
             profile_name,
@@ -1821,7 +1821,7 @@ fn merge_profile_server(
             "headers",
             &protected.headers,
             &mut result.headers,
-            crate::secrets::contains_environment_reference,
+            crate::secrets::contains_secret_reference,
         )?;
         if protected
             .command
@@ -1964,7 +1964,7 @@ fn merge_profile_agent_mcp_server(
                 "env",
                 protected_env,
                 target_env,
-                crate::secrets::contains_environment_reference,
+                crate::secrets::contains_secret_reference,
             )?;
         }
         if let Some(protected_headers) = &protected.headers {
@@ -1975,7 +1975,7 @@ fn merge_profile_agent_mcp_server(
                 "headers",
                 protected_headers,
                 target_headers,
-                crate::secrets::contains_environment_reference,
+                crate::secrets::contains_secret_reference,
             )?;
         }
         if protected
@@ -2019,7 +2019,7 @@ fn merge_profile_agent_mcp_server(
     for protected in current_global.into_iter().chain(baseline_global) {
         if let Some(target_env) = result.env.as_ref() {
             for (key, value) in &protected.env {
-                if crate::secrets::contains_environment_reference(value)
+                if crate::secrets::contains_secret_reference(value)
                     && target_env.get(key).is_some_and(|v| v != value)
                 {
                     anyhow::bail!(
@@ -2030,7 +2030,7 @@ fn merge_profile_agent_mcp_server(
         }
         if let Some(target_headers) = result.headers.as_ref() {
             for (key, value) in &protected.headers {
-                if crate::secrets::contains_environment_reference(value)
+                if crate::secrets::contains_secret_reference(value)
                     && target_headers.get(key).is_some_and(|v| v != value)
                 {
                     anyhow::bail!(

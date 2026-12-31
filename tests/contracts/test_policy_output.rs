@@ -594,6 +594,51 @@ fn policy_rejects_source_host_allowlists_in_schema_one() {
     assert_eq!(diagnostics[0]["rule_id"], "policy-parse");
     assert_eq!(
         diagnostics[0]["message"],
-        "allowed_source_hosts requires policy schema version 2"
+        "allowed_source_hosts requires policy schema version 2 or later"
     );
+}
+
+#[test]
+fn policy_cli_reports_effective_policy_provenance() {
+    use sha2::{Digest, Sha256};
+
+    let dir = fixture();
+    let parent = "schema_version = 3\npack_version = '2.0.0'\nguidance = 'GUIDANCE_SECRET_CANARY'\nrequired_skills = ['org-baseline', 'token=RULE_SECRET_CANARY']\n";
+    let digest = Sha256::digest(parent.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let child = format!(
+        "schema_version = 3\npack_version = '1.0.0'\nextends = [{{ name = 'org-base', version = '2.0.0', sha256 = '{digest}' }}]\n"
+    );
+    policy(&dir, "org-base", parent);
+    policy(&dir, "project", &child);
+    let before = snapshot(dir.path());
+
+    let out = run(&dir, &["check", "--json"]);
+
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("GUIDANCE_SECRET_CANARY")
+            && !String::from_utf8_lossy(&out.stderr).contains("GUIDANCE_SECRET_CANARY"),
+        "policy guidance leaked through JSON: {out:?}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("RULE_SECRET_CANARY")
+            && !String::from_utf8_lossy(&out.stderr).contains("RULE_SECRET_CANARY"),
+        "policy rule value leaked through JSON: {out:?}"
+    );
+    let report = json(&out);
+    assert_eq!(report["schema_version"], 2);
+    let effective_rules = report["reports"][1]["effective_rules"].as_array().unwrap();
+    let required_skills = effective_rules
+        .iter()
+        .find(|rule| rule["rule_id"] == "required_skills")
+        .unwrap();
+    assert_eq!(
+        required_skills["effective_value"]["values"],
+        serde_json::json!(["org-baseline", "token=<redacted>"])
+    );
+    assert_eq!(required_skills["sources"][0]["policy_name"], "org-base");
+    assert_eq!(snapshot(dir.path()), before);
 }

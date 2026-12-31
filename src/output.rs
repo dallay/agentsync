@@ -636,6 +636,20 @@ pub(crate) fn render_mcp_summary_with_color(
     ]
 }
 
+pub(crate) fn render_mcp_warnings_with_color(warnings: &[String], use_color: bool) -> Vec<String> {
+    warnings
+        .iter()
+        .map(|warning| {
+            let prefix = if use_color {
+                "⚠ Warning:".yellow().bold().to_string()
+            } else {
+                "⚠ Warning:".to_string()
+            };
+            format!("  {prefix} {warning}")
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

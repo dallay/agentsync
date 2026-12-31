@@ -342,6 +342,9 @@ impl Default for GitignoreConfig {
 /// Global MCP configuration settings
 #[derive(Debug, Deserialize, Clone)]
 pub struct McpGlobalConfig {
+    /// Optional strict late-binding policy for generated MCP configurations.
+    #[serde(default)]
+    pub secret_mode: crate::secrets::McpSecretMode,
     /// Enable/disable MCP propagation globally
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -367,6 +370,7 @@ impl Default for McpGlobalConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            secret_mode: Default::default(),
             merge_strategy: McpMergeStrategy::default(),
         }
     }

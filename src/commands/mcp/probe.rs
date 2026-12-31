@@ -113,6 +113,9 @@ fn check(opts: &Options) -> Outcome<Vec<Row>> {
                     _ if s.disabled => Err("disabled"),
                     "http" if !opts.allow_http => Err("http_consent_required"),
                     "stdio" if !opts.allow_spawn => Err("spawn_consent_required"),
+                    _ if config.mcp.secret_mode.requires_native_binding(s) => {
+                        Err("native_secret_binding_required")
+                    }
                     "http" => http(s).await,
                     "stdio" => stdio(s).await,
                     _ => Err("unsupported_transport"),

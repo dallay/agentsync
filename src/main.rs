@@ -39,8 +39,8 @@ use output::{
     render_apply_summary_with_color, render_clean_phase_with_color,
     render_clean_summary_with_color, render_cli_error, render_dry_run_notice,
     render_gitignore_phase_with_color, render_mcp_phase, render_mcp_summary_with_color,
-    render_revert_phase_with_color, render_revert_summary_with_color, render_sync_phase_with_color,
-    stderr_use_color,
+    render_mcp_warnings_with_color, render_revert_phase_with_color,
+    render_revert_summary_with_color, render_sync_phase_with_color, stderr_use_color,
 };
 
 fn should_spawn_update_check(command: &Commands) -> bool {
@@ -161,6 +161,28 @@ enum ApmCommand {
         #[arg(long, default_value = ".")]
         project_root: PathBuf,
     },
+    /// Search an explicitly selected external marketplace.
+    Marketplace {
+        #[command(subcommand)]
+        cmd: ApmMarketplaceCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum ApmMarketplaceCommand {
+    /// Search and preview packages from a GitHub marketplace.
+    Search {
+        /// Case-insensitive substring of the package name.
+        query: String,
+        /// HTTPS GitHub repository URL containing a marketplace.json catalog.
+        #[arg(long)]
+        source: String,
+        /// Branch, tag or full commit SHA (HEAD is not accepted).
+        #[arg(long = "ref")]
+        reference: String,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(clap::Args)]
@@ -197,7 +219,7 @@ enum Commands {
         #[command(subcommand)]
         cmd: PackageCommand,
     },
-    /// Inspect Microsoft Agent Package Manager inputs offline.
+    /// Inspect APM inputs offline or search an external marketplace explicitly.
     Apm {
         #[command(subcommand)]
         cmd: ApmCommand,
@@ -475,42 +497,65 @@ fn run(cli: Cli) -> Result<()> {
                 args.json,
             ),
         }),
-        Commands::Apm {
-            cmd:
-                ApmCommand::Inspect {
-                    json,
-                    project_root,
-                    lock,
-                    lock_sha256,
-                },
-        } => run_in_root_span("apm", || {
-            if lock {
-                let report = agentsync::apm::lock::inspect(&project_root, lock_sha256.as_deref())?;
+        Commands::Apm { cmd } => run_in_root_span("apm", || match cmd {
+            ApmCommand::Inspect {
+                json,
+                project_root,
+                lock,
+                lock_sha256,
+            } => {
+                if lock {
+                    let report =
+                        agentsync::apm::lock::inspect(&project_root, lock_sha256.as_deref())?;
+                    let mut out = std::io::stdout().lock();
+                    if json {
+                        serde_json::to_writer(&mut out, &report)?;
+                        writeln!(out)?;
+                    } else {
+                        write!(out, "{report}")?;
+                    }
+                    return Ok(());
+                }
+                let report = agentsync::apm::inspect(&project_root)?;
                 let mut out = std::io::stdout().lock();
                 if json {
                     serde_json::to_writer(&mut out, &report)?;
                     writeln!(out)?;
                 } else {
-                    write!(out, "{report}")?;
-                }
-                return Ok(());
-            }
-            let report = agentsync::apm::inspect(&project_root)?;
-            let mut out = std::io::stdout().lock();
-            if json {
-                serde_json::to_writer(&mut out, &report)?;
-                writeln!(out)?;
-            } else {
-                writeln!(out, "apm.yml — {} mappings", report.mappings.len())?;
-                for row in report.mappings {
-                    write!(out, "{} ", row.field)?;
-                    if let Some(target) = row.target {
-                        write!(out, "{target} ")?;
+                    writeln!(out, "apm.yml — {} mappings", report.mappings.len())?;
+                    for row in report.mappings {
+                        write!(out, "{} ", row.field)?;
+                        if let Some(target) = row.target {
+                            write!(out, "{target} ")?;
+                        }
+                        writeln!(out, "{}", row.state)?;
                     }
-                    writeln!(out, "{}", row.state)?;
                 }
+                Ok(())
             }
-            Ok(())
+            ApmCommand::Marketplace {
+                cmd:
+                    ApmMarketplaceCommand::Search {
+                        query,
+                        source,
+                        reference,
+                        json,
+                    },
+            } => {
+                let runtime = tokio::runtime::Runtime::new()
+                    .context("failed to create runtime for APM marketplace search")?;
+                let report = runtime.block_on(agentsync::apm::marketplace::search(
+                    &query, &source, &reference,
+                ))?;
+                let mut out = std::io::stdout().lock();
+                if json {
+                    serde_json::to_writer(&mut out, &report)?;
+                    writeln!(out)?;
+                } else {
+                    write!(out, "{}", agentsync::apm::marketplace::render_text(&report))?;
+                }
+                Ok(())
+            }
         }),
         Commands::Mcp { cmd } => run_in_root_span("mcp", || commands::mcp::run_mcp(cmd)),
         Commands::Skill { cmd, project_root } => run_in_root_span("skill", || {
@@ -554,9 +599,10 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }),
         Commands::Import { args, project_root } => run_in_root_span("import", || {
+            let explicit_project_root = project_root.clone();
             let project_root =
                 current_project_root(project_root, || env::current_dir().map_err(Into::into))?;
-            run_import(args, project_root)?;
+            run_import(args, project_root, explicit_project_root)?;
             Ok(())
         }),
         Commands::Audit { args, project_root } => run_in_root_span("audit", || {
@@ -762,6 +808,9 @@ fn handle_apply(args: ApplyArgs) -> Result<()> {
         }
         Err(error) => return Err(error),
     };
+    if !args.no_mcp {
+        config.validate_mcp_secrets(args.agents.as_deref())?;
+    }
     let adapter_reports = if args.dry_run {
         let selection = SyncOptions {
             agents: args.agents.clone(),
@@ -921,6 +970,12 @@ fn handle_apply_mcp(
     print_lines(&render_mcp_phase(mcp_options.dry_run, use_color));
     match linker.sync_mcp_with_options(mcp_options, agents, plugin_servers) {
         Ok(mcp_result) => {
+            if !mcp_result.warnings.is_empty() {
+                print_lines(&render_mcp_warnings_with_color(
+                    &mcp_result.warnings,
+                    use_color,
+                ));
+            }
             if mcp_result.created > 0
                 || mcp_result.updated > 0
                 || mcp_result.skipped > 0
@@ -1390,6 +1445,7 @@ mod tests {
             updated: 2,
             skipped: 3,
             errors: 4,
+            ..Default::default()
         });
 
         assert_eq!(

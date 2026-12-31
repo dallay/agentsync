@@ -9,6 +9,9 @@ use clap::{Parser, Subcommand};
 use serde_json::json;
 use std::path::PathBuf;
 
+const POLICY_LIST_OUTPUT_SCHEMA_VERSION: u32 = 1;
+const POLICY_CHECK_OUTPUT_SCHEMA_VERSION: u32 = 2;
+
 #[derive(Debug, Subcommand)]
 enum Action {
     /// List policy files without evaluating them.
@@ -34,11 +37,16 @@ pub struct PolicyArgs {
 /// Evaluate local policies without writes or network access.
 pub fn run_policy(args: PolicyArgs) -> Result<()> {
     let json_output = args.json;
+    let output_schema_version = if matches!(&args.action, Some(Action::List)) {
+        POLICY_LIST_OUTPUT_SCHEMA_VERSION
+    } else {
+        POLICY_CHECK_OUTPUT_SCHEMA_VERSION
+    };
     let result = execute(args);
     if json_output && let Err(error) = &result {
         println!(
             "{}",
-            json!({"schema_version":1, "passed":false, "error":error.to_string()})
+            json!({"schema_version":output_schema_version, "passed":false, "error":error.to_string()})
         );
     }
     result
@@ -53,7 +61,10 @@ fn execute(args: PolicyArgs) -> Result<()> {
     let names = list_policies(&policies_dir_for_project(&root))?;
     if matches!(args.action, Some(Action::List)) {
         if args.json {
-            println!("{}", json!({"schema_version":1,"policies":names}));
+            println!(
+                "{}",
+                json!({"schema_version":POLICY_LIST_OUTPUT_SCHEMA_VERSION,"policies":names})
+            );
         } else {
             for name in names {
                 println!("{name}");
@@ -79,7 +90,7 @@ fn execute(args: PolicyArgs) -> Result<()> {
     if args.json {
         println!(
             "{}",
-            json!({"schema_version":1, "passed":passed, "reports":reports})
+            json!({"schema_version":POLICY_CHECK_OUTPUT_SCHEMA_VERSION, "passed":passed, "reports":reports})
         );
     } else if reports.is_empty() {
         println!("No policies found in .agents/policies");
