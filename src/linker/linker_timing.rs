@@ -148,12 +148,7 @@ fn set_timing_records_discovery_for_nested_glob() {
     assert_eq!(sink_ref.target_spans()[0].sync_type, "nested-glob");
 }
 
-#[test]
-fn timing_sink_reset_clears_stale_values_between_sync_runs() {
-    // Regression: reusing the same sink across two `sync()` calls without a
-    // `reset()` in between must not silently mix stale values from the first
-    // run into the second run's report.
-    let temp = TempDir::new().unwrap();
+fn synced_linker_with_sink(temp: &TempDir) -> (Linker, Rc<RefCell<TimingSink>>) {
     let project_root = temp.path().join("project");
 
     let flat = project_root.join(".agents").join("flat");
@@ -161,13 +156,22 @@ fn timing_sink_reset_clears_stale_values_between_sync_runs() {
     fs::write(flat.join("a.md"), "content").unwrap();
 
     let target = make_target("flat", "links", SyncType::SymlinkContents);
-    let linker = make_linker(&temp, target);
+    let linker = make_linker(temp, target);
 
     let sink = Rc::new(RefCell::new(TimingSink::default()));
     linker.set_timing(Some(Rc::clone(&sink)));
-
     assert_eq!(linker.sync(&SyncOptions::default()).unwrap().errors, 0);
     assert_eq!(sink.borrow().target_spans().len(), 1);
+    (linker, sink)
+}
+
+#[test]
+fn timing_sink_reset_clears_stale_values_between_sync_runs() {
+    // Regression: reusing the same sink across two `sync()` calls without a
+    // `reset()` in between must not silently mix stale values from the first
+    // run into the second run's report.
+    let temp = TempDir::new().unwrap();
+    let (linker, sink) = synced_linker_with_sink(&temp);
 
     sink.borrow_mut().reset();
     assert!(sink.borrow().target_spans().is_empty());
@@ -181,19 +185,7 @@ fn timing_sink_reset_clears_stale_values_between_sync_runs() {
 #[test]
 fn set_timing_none_stops_recording_into_a_previously_installed_sink() {
     let temp = TempDir::new().unwrap();
-    let project_root = temp.path().join("project");
-
-    let flat = project_root.join(".agents").join("flat");
-    fs::create_dir_all(&flat).unwrap();
-    fs::write(flat.join("a.md"), "content").unwrap();
-
-    let target = make_target("flat", "links", SyncType::SymlinkContents);
-    let linker = make_linker(&temp, target);
-
-    let sink = Rc::new(RefCell::new(TimingSink::default()));
-    linker.set_timing(Some(Rc::clone(&sink)));
-    assert_eq!(linker.sync(&SyncOptions::default()).unwrap().errors, 0);
-    assert_eq!(sink.borrow().target_spans().len(), 1);
+    let (linker, sink) = synced_linker_with_sink(&temp);
 
     // Detach the sink; further syncs must not update it.
     linker.set_timing(None);
