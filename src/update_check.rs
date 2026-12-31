@@ -1,9 +1,9 @@
 use std::fs;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::thread;
 
 use anyhow::Context;
-use is_terminal::IsTerminal;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
