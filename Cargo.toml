@@ -47,7 +47,7 @@ colored = "3.0"
 dialoguer = "0.12"
 
 # File system
-walkdir = "2.5"
+walkdir = "3.0"
 
 # Path handling
 pathdiff = "0.2"
