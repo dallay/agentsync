@@ -17,7 +17,9 @@
 		"docs:start": "pnpm --filter agentsync-docs run start",
 		"docs:build": "pnpm --filter agentsync-docs run build",
 		"docs:preview": "pnpm --filter agentsync-docs run preview",
-		"docs:astro": "pnpm --filter agentsync-docs run astro"
+		"docs:astro": "pnpm --filter agentsync-docs run astro",
+		"docs:lint:e2e": "pnpm --filter agentsync-docs run lint:e2e",
+		"docs:test:e2e": "pnpm --filter agentsync-docs run test:e2e"
 	},
 	"devDependencies": {
 		"@biomejs/biome": "2.6.11",
