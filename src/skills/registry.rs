@@ -164,10 +164,10 @@ pub fn validate_curated_registry(registry: &RegistryDocument) -> Result<()> {
             &format!("entries.{key}.local_skill_id"),
             &entry.local_skill_id,
         )?;
-        validate_commit(
-            &format!("entries.{key}.source.commit"),
-            &entry.source.commit,
-        )?;
+        anyhow::ensure!(
+            crate::marketplace_catalog::is_full_commit_sha(&entry.source.commit),
+            "entries.{key}.source.commit: expected full 40-character commit SHA"
+        );
         validate_safe_path(
             &format!("entries.{key}.source.subpath"),
             &entry.source.subpath,
@@ -219,14 +219,6 @@ fn validate_id(field: &str, value: &str) -> Result<()> {
             .bytes()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'),
         "{field}: must use lowercase slug characters"
-    );
-    Ok(())
-}
-
-fn validate_commit(field: &str, value: &str) -> Result<()> {
-    anyhow::ensure!(
-        is_hex(value, 40),
-        "{field}: expected full 40-character commit SHA"
     );
     Ok(())
 }

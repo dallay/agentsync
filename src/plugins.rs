@@ -9,6 +9,10 @@ use crate::diagnostics::{
     DEFAULT_MAX_CONTENT_SIZE, DEFAULT_MAX_FILE_SIZE, DEFAULT_MAX_FILES,
     DEFAULT_MAX_TRAVERSAL_DEPTH, ScanErrorCode, open_entry_nofollow, open_root_directory,
 };
+use crate::marketplace_catalog::{
+    self, normalize_relative_source, parse_github_repo_url, validate_identifier,
+    validate_relative_path,
+};
 use anyhow::{Context, Result, bail, ensure};
 use cap_fs_ext::DirExt;
 use cap_std::fs::Dir as CapabilityDir;
@@ -1059,8 +1063,7 @@ impl PluginManager {
             });
         }
         ensure!(
-            source.revision.len() == 40
-                && source.revision.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            marketplace_catalog::is_full_commit_sha(&source.revision),
             "locked Git revision must be a full commit SHA: {}",
             source.revision
         );
@@ -1896,44 +1899,17 @@ async fn resolve_marketplace_source_async(
     })
 }
 
+/// Discover a single plugin from a marketplace root using the shared catalog manifest rules
+/// (256 KiB cap, dual-manifest rejection, duplicate-key rejection, and single-key local source
+/// enforcement). The requested plugin entry is located by name before validating its source so
+/// unrelated entries in the same manifest do not block single-plugin discovery.
 fn discover_plugin(root: &Path, marketplace: &str, plugin_name: &str) -> Result<DiscoveredPlugin> {
     validate_identifier("marketplace", marketplace)?;
     validate_identifier("plugin", plugin_name)?;
-    let manifest_candidates = [
-        (
-            ".agents/plugins/marketplace.json",
-            root.join(".agents/plugins/marketplace.json"),
-        ),
-        (
-            ".claude-plugin/marketplace.json",
-            root.join(".claude-plugin/marketplace.json"),
-        ),
-    ];
-    let mut selected_manifest = None;
-    for (relative, path) in &manifest_candidates {
-        if !ensure_regular_file_without_symlink(path)? {
-            continue;
-        }
-        // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- path is selected from validated marketplace roots
-        let content = String::from_utf8(read_plugin_file_bounded(
-            root,
-            Path::new(relative),
-            MAX_PLUGIN_CONTENT_SIZE,
-            None,
-        )?)
-        .context("marketplace manifest is not valid UTF-8")?;
-        let value = serde_json::from_str::<Value>(&content)
-            .with_context(|| format!("failed to parse marketplace manifest: {}", path.display()))?;
-        selected_manifest = Some(((*relative).to_string(), value));
-        break;
-    }
-    let (manifest_path, manifest) = selected_manifest.ok_or_else(|| {
-        anyhow::anyhow!(
-            "plugin marketplace manifest not found in {}",
-            root.display()
-        )
-    })?;
+    let manifest = marketplace_catalog::read_manifest(root)?;
+    let manifest_path = manifest.path;
     let plugins = manifest
+        .object
         .get("plugins")
         .and_then(Value::as_array)
         .ok_or_else(|| {
@@ -1943,22 +1919,15 @@ fn discover_plugin(root: &Path, marketplace: &str, plugin_name: &str) -> Result<
         .iter()
         .find(|entry| entry.get("name").and_then(Value::as_str) == Some(plugin_name))
         .with_context(|| format!("plugin not found in marketplace {marketplace}: {plugin_name}"))?;
-    let source_path = entry
-        .get("source")
-        .map(parse_plugin_source)
-        .transpose()?
-        .flatten()
-        .or_else(|| {
-            entry
-                .get("path")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
+    let entry_object = entry
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("plugin entry must be a JSON object: {plugin_name}"))?;
+    let source_path = marketplace_catalog::extract_entry_local_source(entry_object)
         .ok_or_else(|| anyhow::anyhow!("plugin entry has no local source: {plugin_name}"))?;
-    let relative_plugin_path = normalize_relative_path(&source_path)?;
+    let relative_plugin_path = normalize_relative_source(source_path)?;
     let components = read_plugin_components(root, &relative_plugin_path)?;
     let version = components.version.or_else(|| {
-        entry
+        entry_object
             .get("version")
             .and_then(Value::as_str)
             .map(str::to_string)
@@ -2023,8 +1992,7 @@ pub(crate) fn read_plugin_components(
     };
 
     let mut unsupported_components = BTreeSet::new();
-    let conventional_components = ["agents", "commands", "hooks", "lsp", "apps"];
-    for component in conventional_components {
+    for &component in marketplace_catalog::UNSUPPORTED_CONVENTIONAL_COMPONENTS {
         if plugin_root.join(component).exists() {
             unsupported_components.insert(component.to_string());
         }
@@ -2038,9 +2006,9 @@ pub(crate) fn read_plugin_components(
         Err(error) => return Err(error).context("failed to inspect plugin .lsp.json"),
     }
     if let Some(manifest) = &plugin_manifest {
-        for component in conventional_components
-            .into_iter()
-            .chain(["lspServers", "mcpServers"])
+        for &component in marketplace_catalog::UNSUPPORTED_CONVENTIONAL_COMPONENTS
+            .iter()
+            .chain(marketplace_catalog::UNSUPPORTED_MANIFEST_SERVER_KEYS)
         {
             if manifest.get(component).is_some() {
                 unsupported_components.insert(format!("plugin.json:{component}"));
@@ -2192,20 +2160,6 @@ pub(crate) fn is_environment_reference(value: &str) -> bool {
 
 fn is_header_environment_reference(value: &str) -> bool {
     crate::secrets::is_header_environment_reference(value)
-}
-
-fn parse_plugin_source(value: &Value) -> Result<Option<String>> {
-    if let Some(source) = value.as_str() {
-        return Ok(Some(source.to_string()));
-    }
-    if let Some(object) = value.as_object() {
-        for key in ["source", "path"] {
-            if let Some(source) = object.get(key).and_then(Value::as_str) {
-                return Ok(Some(source.to_string()));
-            }
-        }
-    }
-    Ok(None)
 }
 
 fn validate_skill_for_materialization(
@@ -2769,63 +2723,16 @@ fn validate_source(source: &LockedSource) -> Result<()> {
                 source.location.starts_with("https://"),
                 "Git plugin source must use HTTPS"
             );
-            validate_commit(&source.revision)?;
+            marketplace_catalog::validate_commit_sha(&source.revision, "Git revision")?;
         }
     }
     Ok(())
-}
-
-fn validate_identifier(kind: &str, value: &str) -> Result<()> {
-    ensure!(!value.is_empty(), "{kind} must not be empty");
-    ensure!(
-        value
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric()
-                || matches!(character, '-' | '_' | '.')),
-        "invalid {kind}: {value}"
-    );
-    ensure!(value != "." && value != "..", "invalid {kind}: {value}");
-    Ok(())
-}
-
-fn validate_relative_path(path: &str) -> Result<()> {
-    ensure!(!path.is_empty(), "path must not be empty");
-    ensure!(
-        !is_absolute_path(path),
-        "absolute paths are not allowed: {path}"
-    );
-    ensure!(
-        !path.contains(':'),
-        "drive-prefixed paths are not allowed: {path}"
-    );
-    // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- this only inspects path components; no filesystem access occurs
-    for component in Path::new(path).components() {
-        ensure!(
-            !matches!(component, Component::ParentDir),
-            "path traversal is not allowed: {path}"
-        );
-    }
-    Ok(())
-}
-
-fn normalize_relative_path(path: &str) -> Result<String> {
-    let normalized = path.strip_prefix("./").unwrap_or(path);
-    validate_relative_path(normalized)?;
-    Ok(normalized.to_string())
 }
 
 fn validate_hash(field: &str, value: &str) -> Result<()> {
     ensure!(
         value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()),
         "{field} must be a SHA-256 hash"
-    );
-    Ok(())
-}
-
-fn validate_commit(value: &str) -> Result<()> {
-    ensure!(
-        value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        "Git revision must be a full 40-character commit SHA"
     );
     Ok(())
 }
@@ -3282,10 +3189,10 @@ async fn resolve_git_reference(repository: &str, reference: &str) -> Result<Stri
         !reference.trim().eq_ignore_ascii_case("HEAD"),
         "Git reference HEAD is not allowed; use a branch, tag, or full commit SHA"
     );
-    if reference.len() == 40 && reference.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if marketplace_catalog::is_full_commit_sha(reference) {
         return Ok(reference.to_ascii_lowercase());
     }
-    let github = github_repo_parts(repository)?;
+    let github = parse_github_repo_url(repository)?;
     let endpoint = format!(
         "https://api.github.com/repos/{}/{}/commits/{}",
         github.0,
@@ -3314,37 +3221,16 @@ async fn resolve_git_reference(repository: &str, reference: &str) -> Result<Stri
         .get("sha")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow::anyhow!("GitHub commit response did not contain a SHA"))?;
-    validate_commit(sha)?;
+    marketplace_catalog::validate_commit_sha(sha, "Git revision")?;
     Ok(sha.to_ascii_lowercase())
 }
 
 fn github_archive_url(repository: &str, commit: &str) -> Result<String> {
-    let (owner, repo) = github_repo_parts(repository)?;
-    validate_commit(commit)?;
+    let (owner, repo) = parse_github_repo_url(repository)?;
+    marketplace_catalog::validate_commit_sha(commit, "Git revision")?;
     Ok(format!(
         "https://github.com/{owner}/{repo}/archive/{commit}.zip"
     ))
-}
-
-fn github_repo_parts(repository: &str) -> Result<(String, String)> {
-    let parsed = url::Url::parse(repository).context("invalid Git repository URL")?;
-    ensure!(parsed.scheme() == "https", "Git repository must use HTTPS");
-    ensure!(
-        parsed.host_str() == Some("github.com"),
-        "only GitHub repositories are supported in this MVP"
-    );
-    let segments = parsed
-        .path_segments()
-        .map(|segments| segments.collect::<Vec<_>>())
-        .unwrap_or_default();
-    ensure!(
-        segments.len() == 2,
-        "GitHub repository URL must be https://github.com/<owner>/<repo>"
-    );
-    let repo = segments[1].trim_end_matches(".git");
-    validate_identifier("GitHub owner", segments[0])?;
-    validate_identifier("GitHub repository", repo)?;
-    Ok((segments[0].to_string(), repo.to_string()))
 }
 
 #[cfg(test)]
@@ -4321,7 +4207,7 @@ plugin = "engineering"
         assert!(validate_relative_path("/outside").is_err());
         assert!(validate_relative_path(r"\outside").is_err());
         assert!(validate_relative_path(r"C:\outside").is_err());
-        assert!(normalize_relative_path("./skills/demo").is_ok());
+        assert!(normalize_relative_source("./skills/demo").is_ok());
     }
 
     #[test]
@@ -4381,24 +4267,27 @@ plugin = "engineering"
     #[test]
     fn plugin_source_and_url_helpers_cover_supported_and_rejected_shapes() {
         assert_eq!(
-            parse_plugin_source(&serde_json::json!("./plugin")).unwrap(),
-            Some("./plugin".to_string())
+            marketplace_catalog::extract_plugin_source(&serde_json::json!("./plugin")),
+            Some("./plugin")
         );
         assert_eq!(
-            parse_plugin_source(&serde_json::json!({"path": "./plugin"})).unwrap(),
-            Some("./plugin".to_string())
+            marketplace_catalog::extract_plugin_source(&serde_json::json!({"path": "./plugin"})),
+            Some("./plugin")
         );
         assert_eq!(
-            parse_plugin_source(&serde_json::json!({"source": "./plugin"})).unwrap(),
-            Some("./plugin".to_string())
+            marketplace_catalog::extract_plugin_source(&serde_json::json!({"source": "./plugin"})),
+            Some("./plugin")
         );
-        assert_eq!(parse_plugin_source(&serde_json::json!(true)).unwrap(), None);
+        assert_eq!(
+            marketplace_catalog::extract_plugin_source(&serde_json::json!(true)),
+            None
+        );
 
         assert!(is_local_source("../marketplace"));
         assert!(is_local_source("C:\\marketplace"));
         assert!(!is_local_source("https://github.com/example/repo"));
         assert_eq!(
-            github_repo_parts("https://github.com/example/repo.git").unwrap(),
+            parse_github_repo_url("https://github.com/example/repo.git").unwrap(),
             ("example".to_string(), "repo".to_string())
         );
         assert_eq!(
@@ -4409,9 +4298,9 @@ plugin = "engineering"
             .unwrap(),
             "https://github.com/example/repo/archive/0123456789abcdef0123456789abcdef01234567.zip"
         );
-        assert!(github_repo_parts("https://gitlab.com/example/repo").is_err());
-        assert!(github_repo_parts("http://github.com/example/repo").is_err());
-        assert!(github_repo_parts("https://github.com/example/repo/extra").is_err());
+        assert!(parse_github_repo_url("https://gitlab.com/example/repo").is_err());
+        assert!(parse_github_repo_url("http://github.com/example/repo").is_err());
+        assert!(parse_github_repo_url("https://github.com/example/repo/extra").is_err());
         assert!(github_archive_url("https://github.com/example/repo", "short").is_err());
 
         let temp = TempDir::new().unwrap();
@@ -5090,6 +4979,77 @@ plugin = "engineering"
                 .unsupported_components
                 .iter()
                 .any(|component| component == "plugin.json:mcpServers")
+        );
+    }
+
+    #[test]
+    fn discovery_rejects_dual_manifests_duplicate_keys_oversized_and_remote_sources() {
+        // 1. Dual manifests (.agents/plugins/marketplace.json and .claude-plugin/marketplace.json)
+        let dual_root = TempDir::new().unwrap();
+        for dir in [".agents/plugins", ".claude-plugin"] {
+            let manifest_dir = dual_root.path().join(dir);
+            fs::create_dir_all(&manifest_dir).unwrap();
+            fs::write(
+                manifest_dir.join("marketplace.json"),
+                r#"{"plugins":[{"name":"demo","source":"./plugin"}]}"#,
+            )
+            .unwrap();
+        }
+        fs::create_dir_all(dual_root.path().join("plugin")).unwrap();
+        let dual_err = discover_plugin(dual_root.path(), "internal", "demo").unwrap_err();
+        assert!(
+            dual_err
+                .to_string()
+                .contains("multiple marketplace catalogs"),
+            "unexpected dual-manifest error: {dual_err}"
+        );
+
+        // 2. Duplicate JSON keys
+        let dup_root = TempDir::new().unwrap();
+        fs::create_dir_all(dup_root.path().join(".claude-plugin")).unwrap();
+        fs::create_dir_all(dup_root.path().join("plugin")).unwrap();
+        fs::write(
+            dup_root.path().join(".claude-plugin/marketplace.json"),
+            r#"{"plugins":[{"name":"demo","source":"./plugin"}],"plugins":[]}"#,
+        )
+        .unwrap();
+        assert!(discover_plugin(dup_root.path(), "internal", "demo").is_err());
+
+        // 3. Oversized manifest (> 256 KiB MAX_CATALOG_SIZE)
+        let oversized_root = TempDir::new().unwrap();
+        fs::create_dir_all(oversized_root.path().join(".claude-plugin")).unwrap();
+        fs::write(
+            oversized_root
+                .path()
+                .join(".claude-plugin/marketplace.json"),
+            vec![b' '; marketplace_catalog::MAX_CATALOG_SIZE + 1],
+        )
+        .unwrap();
+        assert!(discover_plugin(oversized_root.path(), "internal", "demo").is_err());
+
+        // 4. Multi-key remote source object and ambiguous source+path entry
+        let shape_root = TempDir::new().unwrap();
+        fs::create_dir_all(shape_root.path().join(".agents/plugins")).unwrap();
+        fs::create_dir_all(shape_root.path().join("local-plugin")).unwrap();
+        fs::write(
+            shape_root.path().join(".agents/plugins/marketplace.json"),
+            r#"{"plugins":[
+                {"name":"remote","source":{"source":"url","url":"https://example.com/plugin"}},
+                {"name":"ambiguous","source":"./local-plugin","path":"./local-plugin"},
+                {"name":"local","source":"./local-plugin"}
+            ]}"#,
+        )
+        .unwrap();
+        assert!(discover_plugin(shape_root.path(), "internal", "remote").is_err());
+        assert!(discover_plugin(shape_root.path(), "internal", "ambiguous").is_err());
+
+        // 5. Single-plugin lookup for a valid local entry succeeds even when an unrelated
+        //    entry in the same manifest uses a remote descriptor.
+        let discovered = discover_plugin(shape_root.path(), "internal", "local").unwrap();
+        assert_eq!(discovered.plugin_path, "local-plugin");
+        assert_eq!(
+            discovered.marketplace_manifest,
+            ".agents/plugins/marketplace.json"
         );
     }
 
