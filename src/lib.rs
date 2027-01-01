@@ -21,7 +21,6 @@ pub mod linker;
 pub mod lock;
 pub mod logging;
 pub mod mcp;
-#[allow(dead_code)] // Consumed by the following MCP apply/revert integration tasks.
 pub(crate) mod mcp_ownership;
 pub mod mcp_registry;
 pub mod package;
