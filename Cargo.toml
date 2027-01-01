@@ -30,7 +30,7 @@ serde_json = { version = "1.0", features = ["preserve_order"] }
 jsonc-parser = { version = "0.34.0", features = ["cst", "serde"] }
 toml = "1.0"
 toml_edit = "0.25.0"
-serde-saphyr = { version = "2", default-features = false, features = ["deserialize"] }
+serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
 regex = "1"
 chrono = { version = "0.4", features = ["serde"] }
 zip = "9"
