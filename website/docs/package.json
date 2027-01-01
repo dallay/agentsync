@@ -7,7 +7,8 @@
 		"start": "astro dev",
 		"build": "astro build",
 		"preview": "astro preview",
-		"astro": "astro"
+		"astro": "astro",
+		"test:e2e": "playwright test"
 	},
 	"dependencies": {
 		"@astrojs/starlight": "^0.43.0",
@@ -18,5 +19,8 @@
 		"sharp": "^0.35.0",
 		"starlight-theme-black": "^0.7.0",
 		"unplugin-icons": "^24.0.0"
+	},
+	"devDependencies": {
+		"@playwright/test": "^1.66.0"
 	}
 }
