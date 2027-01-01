@@ -1410,6 +1410,15 @@ fn zip_entry_rel_path<'a>(
     }
 }
 
+fn check_archive_entry_count(count: usize) -> Result<(), SkillInstallError> {
+    if count > MAX_ARCHIVE_ENTRIES {
+        return Err(SkillInstallError::Other(format!(
+            "archive contains too many entries: {count} exceeds {MAX_ARCHIVE_ENTRIES}"
+        )));
+    }
+    Ok(())
+}
+
 fn unpack_tar_gz(
     reader: impl std::io::Read,
     dest: &std::path::Path,
@@ -1437,7 +1446,10 @@ fn unpack_tar_gz(
 
     // Second pass: extract entries
     let mut archive = Archive::new(std::io::Cursor::new(&decompressed));
+    let mut entry_count = 0usize;
     for entry in archive.entries().map_err(SkillInstallError::Io)? {
+        entry_count += 1;
+        check_archive_entry_count(entry_count)?;
         let mut entry = entry.map_err(SkillInstallError::Io)?;
 
         let entry_type = entry.header().entry_type();
@@ -1477,8 +1489,11 @@ fn tar_common_root_from_archive(
 ) -> Result<Option<String>, SkillInstallError> {
     let mut root: Option<String> = None;
     let mut has_nested = false;
+    let mut entry_count = 0usize;
 
     for entry in archive.entries().map_err(SkillInstallError::Io)? {
+        entry_count += 1;
+        check_archive_entry_count(entry_count)?;
         let entry = entry.map_err(SkillInstallError::Io)?;
         let path = entry.path().map_err(SkillInstallError::Io)?;
 
@@ -2149,6 +2164,83 @@ mod tests {
         assert!(dest.path().join("SKILL.md").exists());
         assert!(dest.path().join("code.rs").exists());
         assert!(!dest.path().join("docs").exists());
+    }
+
+    fn make_empty_entries_tar_gz(paths: impl IntoIterator<Item = String>) -> Vec<u8> {
+        let mut buf = Vec::new();
+        {
+            let encoder = flate2::write::GzEncoder::new(&mut buf, flate2::Compression::fast());
+            let mut builder = tar::Builder::new(encoder);
+            for path in paths {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(0);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, path, std::io::empty())
+                    .unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        buf
+    }
+
+    #[test]
+    fn test_tar_gz_entry_count_limit_rejection_common_root() {
+        let buf = make_empty_entries_tar_gz(
+            (0..=MAX_ARCHIVE_ENTRIES).map(|index| format!("pkg/file-{index}")),
+        );
+
+        let dest = tempfile::tempdir().unwrap();
+        let error = unpack_tar_gz(Cursor::new(&buf), dest.path(), None).unwrap_err();
+        assert!(
+            error.to_string().contains("too many entries"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn test_tar_gz_entry_count_limit_rejection_mixed_roots() {
+        let buf = make_empty_entries_tar_gz((0..=MAX_ARCHIVE_ENTRIES).map(|index| {
+            if index == 0 {
+                format!("alpha/file-{index}")
+            } else {
+                format!("beta/file-{index}")
+            }
+        }));
+
+        let dest = tempfile::tempdir().unwrap();
+        let error = unpack_tar_gz(Cursor::new(&buf), dest.path(), None).unwrap_err();
+        assert!(
+            error.to_string().contains("too many entries"),
+            "unexpected error: {error}"
+        );
+
+        // Also ensure entry counting happens before subpath filtering.
+        let filtered_dest = tempfile::tempdir().unwrap();
+        let filtered_error =
+            unpack_tar_gz(Cursor::new(&buf), filtered_dest.path(), Some("nonexistent"))
+                .unwrap_err();
+        assert!(
+            filtered_error.to_string().contains("too many entries"),
+            "unexpected error: {filtered_error}"
+        );
+    }
+
+    #[test]
+    fn test_tar_gz_entry_count_limit_boundary() {
+        let buf = make_empty_entries_tar_gz(
+            (0..MAX_ARCHIVE_ENTRIES).map(|index| format!("pkg/file-{index}")),
+        );
+
+        let dest = tempfile::tempdir().unwrap();
+        unpack_tar_gz(Cursor::new(&buf), dest.path(), None).unwrap();
+        assert!(dest.path().join("file-0").exists());
+        assert!(
+            dest.path()
+                .join(format!("file-{}", MAX_ARCHIVE_ENTRIES - 1))
+                .exists()
+        );
     }
 
     // --- find_best_skill_dir tests ---
