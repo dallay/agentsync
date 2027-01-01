@@ -2,9 +2,10 @@
 dist/
 # generated types
 .astro/
-# Playwright test output
-test-results/
+
+# playwright artifacts
 playwright-report/
+test-results/
 
 # dependencies
 node_modules/

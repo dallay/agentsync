@@ -5,14 +5,6 @@ on:
   # Using a different branch name? Replace `main` with your branch’s name
   push:
     branches: [ main ]
-  pull_request:
-    branches: [ main ]
-    paths:
-      - 'website/docs/**'
-      - 'package.json'
-      - 'pnpm-lock.yaml'
-      - 'pnpm-workspace.yaml'
-      - '.github/workflows/deploy-docs.yml'
   # Allows you to run this workflow manually from the Actions tab on GitHub.
   workflow_dispatch:
 
@@ -46,29 +38,17 @@ jobs:
       - name: Rebuild native modules
         run: pnpm rebuild
 
-      - name: Lint Playwright E2E specs
-        run: pnpm run docs:lint:e2e
-
       - name: Build site
         run: |
           cd website/docs
           pnpm run build
 
-      - name: Install Playwright Chromium
-        working-directory: website/docs
-        run: pnpm exec playwright install --with-deps chromium
-
-      - name: Run docs Playwright E2E tests
-        run: pnpm run docs:test:e2e
-
       - name: Upload artifact
-        if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5
         with:
           path: ./website/docs/dist
 
   deploy:
-    if: github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-latest
     permissions:

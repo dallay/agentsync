@@ -1,0 +1,78 @@
+name: Docs E2E
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "website/docs/**"
+      - ".github/workflows/docs-e2e.yml"
+  push:
+    branches: [main]
+    paths:
+      - "website/docs/**"
+      - ".github/workflows/docs-e2e.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  ASTRO_TELEMETRY_DISABLED: "1"
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  docs-e2e:
+    name: Docs E2E (Chromium)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Rebuild native modules
+        run: pnpm rebuild
+
+      - name: Lint Playwright E2E specs
+        run: pnpm run docs:lint:e2e
+
+      - name: Build documentation
+        run: pnpm run docs:build
+
+      - name: Install Chromium for Playwright
+        working-directory: website/docs
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Run Playwright E2E tests
+        run: pnpm run docs:test:e2e
+
+      - name: Upload Playwright report
+        if: always() && !cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docs-playwright-report
+          include-hidden-files: true
+          path: |
+            website/docs/playwright-report/
+            website/docs/test-results/
+          if-no-files-found: ignore
+          retention-days: 7

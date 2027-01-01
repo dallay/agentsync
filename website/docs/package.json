@@ -8,7 +8,7 @@
 		"build": "astro build",
 		"preview": "astro preview",
 		"astro": "astro",
-		"lint:e2e": "eslint --config eslint.playwright.config.mjs e2e playwright.config.mjs",
+		"lint:e2e": "eslint --config eslint.playwright.config.mjs tests playwright.config.mjs",
 		"test:e2e": "playwright test"
 	},
 	"dependencies": {
@@ -22,7 +22,7 @@
 		"unplugin-icons": "^24.0.0"
 	},
 	"devDependencies": {
-		"@playwright/test": "1.66.0",
+		"@playwright/test": "^1.66.0",
 		"eslint": "10.17.0",
 		"eslint-plugin-playwright": "2.12.3"
 	}

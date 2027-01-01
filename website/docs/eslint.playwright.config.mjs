@@ -218,7 +218,7 @@ const dallayPlaywrightPlugin = {
 
 export default [
 	{
-		files: ["e2e/**/*.{js,mjs,ts}", "playwright.config.mjs"],
+		files: ["tests/**/*.{js,mjs,ts}", "playwright.config.mjs"],
 		languageOptions: {
 			ecmaVersion: "latest",
 			sourceType: "module",
@@ -241,10 +241,29 @@ export default [
 		},
 	},
 	{
-		files: ["e2e/**/*.spec.{js,mjs,ts}"],
+		files: ["tests/**/*.spec.{js,mjs,ts}"],
 		rules: {
 			"dallay-playwright/single-test-per-file": "error",
 			"dallay-playwright/require-test-steps": "error",
+		},
+	},
+	{
+		// Legacy baseline for specs landed in #917 before step-structure linting was enabled;
+		// new specs under tests/ must satisfy dallay-playwright/require-test-steps.
+		files: [
+			"tests/command-tabs.spec.mjs",
+			"tests/getting-started-navigation-en.spec.mjs",
+			"tests/getting-started-navigation-es.spec.mjs",
+			"tests/home-en.spec.mjs",
+			"tests/home-es.spec.mjs",
+			"tests/install-command.spec.mjs",
+			"tests/locale-switcher.spec.mjs",
+			"tests/not-found.spec.mjs",
+			"tests/search.spec.mjs",
+			"tests/theme-toggle.spec.mjs",
+		],
+		rules: {
+			"dallay-playwright/require-test-steps": "off",
 		},
 	},
 ];

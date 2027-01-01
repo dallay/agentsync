@@ -1,16 +1,15 @@
 import { defineConfig } from "@playwright/test";
 
-const port = Number(process.env.DOCS_E2E_PORT ?? "4321");
-const baseURL = `http://127.0.0.1:${port}/agentsync/`;
+const previewPort = 4321;
+const baseURL = `http://127.0.0.1:${previewPort}`;
 
 export default defineConfig({
-	testDir: "./e2e",
-	fullyParallel: true,
-	forbidOnly: Boolean(process.env.CI),
-	retries: 0,
-	reporter: [["list"]],
+	testDir: "./tests",
+	forbidOnly: !!process.env.CI,
+	reporter: [["list"], ["html", { open: "never" }]],
 	use: {
 		baseURL,
+		reducedMotion: "reduce",
 		trace: "retain-on-failure",
 		screenshot: "only-on-failure",
 		launchOptions: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
@@ -24,15 +23,14 @@ export default defineConfig({
 		{
 			name: "chromium",
 			use: {
-				browserName: "chromium",
-				viewport: { width: 1280, height: 800 },
+				viewport: { width: 1440, height: 900 },
 			},
 		},
 	],
 	webServer: {
-		command: `pnpm exec astro preview --host 127.0.0.1 --port ${port}`,
-		url: baseURL,
-		reuseExistingServer: !process.env.CI,
-		timeout: 60_000,
+		command: `astro preview --host 127.0.0.1 --port ${previewPort}`,
+		env: { ASTRO_PREVIEW_BACKGROUND: "0" },
+		url: `${baseURL}/agentsync/`,
+		reuseExistingServer: false,
 	},
 });
