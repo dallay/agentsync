@@ -854,6 +854,38 @@ Supply 64 lowercase hex digits from an independently trusted source to check
 the exact lock bytes, including line endings. `digest_checked` refers only to
 this comparison. A match does not establish package integrity or ownership.
 
+### `apm export`
+
+```bash
+agentsync apm export --project-root ./demo
+agentsync apm export --project-root ./demo --json
+agentsync apm export --project-root ./demo --write "$REVIEW_SHA256"
+```
+
+Preview a new `apm.yml` offline. Review the YAML and omissions, then set
+`REVIEW_SHA256` to the printed fingerprint before running the last command.
+Only `--write` creates a file. It refuses an existing file or symlink.
+
+The input is the base `.agents/agentsync.toml`, falling back to `agentsync.toml`
+in the same project (regular UTF-8 files up to 256 KiB). The exporter never
+searches parent directories or loads profile overlays. It applies `enabled`
+and `default_agents` and exports only exact canonical IDs recognized by
+`apm inspect`. Review the fixed placeholders `agentsync-export` and `0.1.0`
+before using the file. Target IDs alone do not reproduce the agent setup.
+
+JSON schema 1 returns `manifest`, inspection `mappings`, `omissions`,
+`review_sha256` and `written`. Each omission covers a whole field or subtree.
+Agent indices follow sorted configuration keys. Unknown names are hidden.
+Profiles, sync rules and settings stay local. MCP and plugin declarations
+require separate approval and are omitted along with private paths and secrets.
+The fingerprint covers the rendered manifest and redacted report. Changes
+only to hidden values do not change it.
+
+A preview with no portable targets returns null for the manifest and fingerprint.
+Writing requires at least one target and the current fingerprint. Invalid input,
+a stale review or a failed write exits with code 1. After an interrupted write,
+inspect any partial file before retrying.
+
 ### `apm marketplace search`
 
 ```bash

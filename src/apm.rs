@@ -1,5 +1,6 @@
 //! Offline, deliberately partial OpenAPM manifest projection.
 //! Manifest values are redacted. Lock reports additionally expose validated Git revisions.
+pub mod export;
 pub mod lock;
 pub mod marketplace;
 use crate::agent_ids::canonical_any_agent_id;
@@ -86,6 +87,16 @@ fn check_source(source: &str) -> Result<()> {
     check_path(relative)
 }
 
+fn target_mapping(id: &str) -> (State, Option<&'static str>) {
+    let target = canonical_any_agent_id(id).filter(|canonical| *canonical == id);
+    let state = match (id, target) {
+        ("all", _) => State::Lossy,
+        (_, Some(_)) => State::Equivalent,
+        _ => State::Unsupported,
+    };
+    (state, target)
+}
+
 impl Report {
     fn add(&mut self, field: impl Into<String>, state: State) {
         self.mappings.push(Mapping {
@@ -97,12 +108,7 @@ impl Report {
 
     fn target(&mut self, index: usize, value: &Value) -> Result<()> {
         let id = text(value)?;
-        let target = canonical_any_agent_id(id).filter(|canonical| *canonical == id);
-        let state = match (id, target) {
-            ("all", _) => State::Lossy,
-            (_, Some(_)) => State::Equivalent,
-            _ => State::Unsupported,
-        };
+        let (state, target) = target_mapping(id);
         self.mappings.push(Mapping {
             field: format!("targets[{index}]"),
             state,
