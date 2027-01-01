@@ -20,6 +20,7 @@ pub mod inspect;
 pub mod linker;
 pub mod lock;
 pub mod logging;
+pub(crate) mod marketplace_catalog;
 pub mod mcp;
 pub(crate) mod mcp_ownership;
 pub mod mcp_registry;

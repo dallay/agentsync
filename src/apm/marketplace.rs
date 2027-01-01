@@ -1,99 +1,11 @@
-use crate::diagnostics::open_root_directory;
+use crate::marketplace_catalog;
 use anyhow::{Result, anyhow, ensure};
-use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
-use cap_std::fs::OpenOptions;
-use serde::Deserialize;
-use serde::de::{MapAccess, SeqAccess, Visitor};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
-use url::Url;
 
-const MAX_CATALOG_SIZE: usize = 256 * 1024;
 pub const MARKETPLACE_REPORT_SCHEMA_VERSION: u32 = 1;
-
-struct StrictJsonValue(Value);
-
-impl<'de> Deserialize<'de> for StrictJsonValue {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct StrictJsonVisitor;
-
-        impl<'de> Visitor<'de> for StrictJsonVisitor {
-            type Value = StrictJsonValue;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a JSON value without duplicate object keys")
-            }
-
-            fn visit_bool<E>(self, value: bool) -> std::result::Result<Self::Value, E> {
-                Ok(StrictJsonValue(Value::Bool(value)))
-            }
-
-            fn visit_i64<E>(self, value: i64) -> std::result::Result<Self::Value, E> {
-                Ok(StrictJsonValue(Value::Number(value.into())))
-            }
-
-            fn visit_u64<E>(self, value: u64) -> std::result::Result<Self::Value, E> {
-                Ok(StrictJsonValue(Value::Number(value.into())))
-            }
-
-            fn visit_f64<E>(self, value: f64) -> std::result::Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                serde_json::Number::from_f64(value)
-                    .map(Value::Number)
-                    .map(StrictJsonValue)
-                    .ok_or_else(|| E::custom("invalid JSON number"))
-            }
-
-            fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E> {
-                Ok(StrictJsonValue(Value::String(value.to_string())))
-            }
-
-            fn visit_string<E>(self, value: String) -> std::result::Result<Self::Value, E> {
-                Ok(StrictJsonValue(Value::String(value)))
-            }
-
-            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
-                Ok(StrictJsonValue(Value::Null))
-            }
-
-            fn visit_seq<A>(self, mut sequence: A) -> std::result::Result<Self::Value, A::Error>
-            where
-                A: SeqAccess<'de>,
-            {
-                let mut values = Vec::new();
-                while let Some(value) = sequence.next_element::<StrictJsonValue>()? {
-                    values.push(value.0);
-                }
-                Ok(StrictJsonValue(Value::Array(values)))
-            }
-
-            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut object = serde_json::Map::new();
-                while let Some(key) = map.next_key::<String>()? {
-                    if object.contains_key(&key) {
-                        return Err(serde::de::Error::custom("duplicate JSON object key"));
-                    }
-                    let value = map.next_value::<StrictJsonValue>()?;
-                    object.insert(key, value.0);
-                }
-                Ok(StrictJsonValue(Value::Object(object)))
-            }
-        }
-
-        deserializer.deserialize_any(StrictJsonVisitor)
-    }
-}
 
 /// A validated marketplace catalog projection used by read-only APM discovery.
 #[derive(Debug, PartialEq, Eq)]
@@ -208,7 +120,7 @@ impl MarketplaceTransport for GitHubMarketplaceTransport {
             .ok_or_else(|| anyhow!("invalid marketplace source"))?;
         let client = marketplace_client()?;
         let token = std::env::var("GITHUB_TOKEN").ok();
-        let revision = if validate_commit(requested_ref).is_ok() {
+        let revision = if marketplace_catalog::is_full_commit_sha(requested_ref) {
             requested_ref.to_ascii_lowercase()
         } else {
             // The SHA media type avoids downloading commit messages and file diffs.
@@ -238,7 +150,7 @@ impl MarketplaceTransport for GitHubMarketplaceTransport {
             let sha = std::str::from_utf8(&bytes)
                 .map_err(|_| anyhow!("invalid marketplace revision"))?
                 .trim();
-            validate_commit(sha)?;
+            marketplace_catalog::validate_commit_sha(sha, "resolved Git revision")?;
             sha.to_ascii_lowercase()
         };
         let archive = format!("https://codeload.github.com/{repository}/zip/{revision}");
@@ -278,7 +190,7 @@ async fn search_with_transport<T: MarketplaceTransport>(
     );
 
     let resolved = transport.resolve_source(&source, &requested_ref).await?;
-    validate_commit(&resolved.resolved_revision)?;
+    marketplace_catalog::validate_commit_sha(&resolved.resolved_revision, "resolved Git revision")?;
     let catalog = read_catalog(&resolved.root)?;
     let query_folded = query.to_ascii_lowercase();
     let mut matching_plugins = catalog
@@ -416,112 +328,23 @@ fn validate_search_text(value: &str, field: &str, max_length: usize) -> Result<S
 }
 
 fn validate_source(source: &str) -> Result<String> {
-    let url =
-        Url::parse(source).map_err(|_| anyhow!("source must be an HTTPS GitHub repository URL"))?;
-    ensure!(
-        url.scheme() == "https" && url.host_str() == Some("github.com"),
-        "source must be an HTTPS GitHub repository URL"
-    );
-    ensure!(
-        url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none()
-            && url.port().is_none(),
-        "source must not contain credentials, query, fragment, or a custom port"
-    );
-    let segments = url
-        .path_segments()
-        .map(|segments| segments.collect::<Vec<_>>())
-        .unwrap_or_default();
-    ensure!(
-        segments.len() == 2,
-        "source must use https://github.com/<owner>/<repository>"
-    );
-    let owner = validate_source_identifier(segments[0], "GitHub owner")?;
-    let repository = validate_source_identifier(
-        segments[1].strip_suffix(".git").unwrap_or(segments[1]),
-        "GitHub repository",
-    )?;
+    let (owner, repository) = marketplace_catalog::parse_github_repo_url(source)?;
     Ok(format!("https://github.com/{owner}/{repository}"))
-}
-
-fn validate_source_identifier(value: &str, field: &str) -> Result<String> {
-    ensure!(
-        !value.is_empty()
-            && value != "."
-            && value != ".."
-            && value.chars().all(|character| {
-                character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
-            }),
-        "invalid {field} in marketplace source"
-    );
-    Ok(value.to_string())
-}
-
-fn validate_commit(commit: &str) -> Result<()> {
-    ensure!(
-        commit.len() == 40 && commit.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        "resolved Git revision must be a full 40-character commit SHA"
-    );
-    Ok(())
 }
 
 /// Read a catalog from one supported marketplace manifest location.
 pub fn read_catalog(root: &Path) -> Result<Catalog> {
-    let dir = open_root_directory(root).map_err(|_| anyhow!("Cannot open marketplace source"))?;
-    let candidates = [
-        ".agents/plugins/marketplace.json",
-        ".claude-plugin/marketplace.json",
-    ];
-    let mut selected = None;
-    for candidate in candidates {
-        let mut options = OpenOptions::new();
-        options.read(true).follow(FollowSymlinks::No).nonblock(true);
-        match dir.open_with(candidate, &options) {
-            Ok(file) => {
-                let metadata = file
-                    .metadata()
-                    .map_err(|_| anyhow!("Cannot read marketplace catalog"))?;
-                ensure!(
-                    metadata.is_file() && metadata.len() <= MAX_CATALOG_SIZE as u64,
-                    "marketplace catalog must be a regular file of at most 256 KiB"
-                );
-                ensure!(
-                    selected.is_none(),
-                    "marketplace source contains multiple marketplace catalogs"
-                );
-                selected = Some(file);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Err(anyhow!("Cannot read marketplace catalog")),
-        }
-    }
-    let file = selected.ok_or_else(|| anyhow!("marketplace catalog not found"))?;
-    let mut content = String::new();
-    file.take(MAX_CATALOG_SIZE as u64 + 1)
-        .read_to_string(&mut content)
-        .map_err(|_| anyhow!("Cannot read marketplace catalog as UTF-8"))?;
-    ensure!(
-        content.len() <= MAX_CATALOG_SIZE,
-        "marketplace catalog exceeds 256 KiB"
-    );
-    parse_catalog(&content)
+    let manifest = marketplace_catalog::read_manifest(root)?;
+    parse_catalog_object(&manifest.object)
 }
 
 /// Parse and validate a marketplace catalog without reading package files.
 pub fn parse_catalog(content: &str) -> Result<Catalog> {
-    ensure!(
-        content.len() <= MAX_CATALOG_SIZE,
-        "marketplace catalog is too large"
-    );
-    let value = serde_json::from_str::<StrictJsonValue>(content)
-        .map_err(|_| anyhow::anyhow!("invalid marketplace catalog JSON"))?
-        .0;
-    let object = value
-        .as_object()
-        .ok_or_else(|| anyhow::anyhow!("marketplace catalog must be a JSON object"))?;
+    let object = marketplace_catalog::parse_manifest_object(content)?;
+    parse_catalog_object(&object)
+}
 
+fn parse_catalog_object(object: &Map<String, Value>) -> Result<Catalog> {
     let name = object
         .get("name")
         .map(|value| validated_identifier(value, "marketplace name"))
@@ -564,14 +387,11 @@ pub fn parse_catalog(content: &str) -> Result<Catalog> {
             "marketplace contains duplicate plugin names"
         );
 
-        let source_value = match (plugin.get("source"), plugin.get("path")) {
-            (Some(source), None) => plugin_source_value(source),
-            (None, path) => path,
-            _ => None,
-        }
-        .ok_or_else(|| anyhow::anyhow!("marketplace plugin entry {index} has no local source"))?;
-        let source = required_text(Some(source_value), "plugin source")?;
-        let source = normalize_relative_source(&source)?;
+        let raw_source =
+            marketplace_catalog::extract_entry_local_source(plugin).ok_or_else(|| {
+                anyhow::anyhow!("marketplace plugin entry {index} has no local source")
+            })?;
+        let source = marketplace_catalog::normalize_relative_source(raw_source)?;
         let version = match plugin.get("version") {
             Some(value) => {
                 let version = required_text(Some(value), "plugin version")?;
@@ -584,18 +404,11 @@ pub fn parse_catalog(content: &str) -> Result<Catalog> {
         };
 
         let skills = plugin.get("skills").map(parse_skill_paths).transpose()?;
-        let unsupported = [
-            "agents",
-            "commands",
-            "hooks",
-            "lspServers",
-            "mcpServers",
-            "apps",
-        ]
-        .into_iter()
-        .filter(|key| plugin.contains_key(*key))
-        .map(|key| format!("marketplace.json:{key}"))
-        .collect();
+        let unsupported = marketplace_catalog::UNSUPPORTED_MARKETPLACE_COMPONENT_KEYS
+            .iter()
+            .filter(|key| plugin.contains_key(**key))
+            .map(|key| format!("marketplace.json:{key}"))
+            .collect();
         parsed_plugins.push(CatalogPlugin {
             skills,
             unsupported,
@@ -630,18 +443,6 @@ fn parse_skill_paths(value: &Value) -> Result<BTreeSet<String>> {
     Ok(names)
 }
 
-fn plugin_source_value(value: &Value) -> Option<&Value> {
-    if value.is_string() {
-        return Some(value);
-    }
-    // Remote descriptors (e.g. {"source":"url","url":...}) are not paths.
-    let object = value.as_object()?;
-    if object.len() != 1 {
-        return None;
-    }
-    object.get("source").or_else(|| object.get("path"))
-}
-
 fn required_text(value: Option<&Value>, field: &str) -> Result<String> {
     let text = value
         .and_then(Value::as_str)
@@ -657,45 +458,19 @@ fn required_text(value: Option<&Value>, field: &str) -> Result<String> {
 fn validated_identifier(value: &Value, field: &str) -> Result<String> {
     let text = required_text(Some(value), field)?;
     ensure!(
-        text.chars()
-            .all(|character| character.is_ascii_alphanumeric()
-                || matches!(character, '-' | '_' | '.'))
-            && text != "."
-            && text != "..",
+        marketplace_catalog::is_valid_identifier(&text),
         "{field} contains unsupported characters"
     );
     Ok(text)
 }
 
-fn normalize_relative_source(source: &str) -> Result<String> {
-    if matches!(source, "." | "./") {
-        return Ok(".".to_owned());
-    }
-    let normalized = source.strip_prefix("./").unwrap_or(source);
-    ensure!(!normalized.is_empty(), "plugin source must not be empty");
-    ensure!(
-        normalized == normalized.trim()
-            && !normalized.starts_with(['/', '~'])
-            && !normalized.contains(['\\', ':'])
-            && !normalized.chars().any(char::is_control)
-            && !normalized
-                .split('/')
-                .any(|component| matches!(component, "" | "." | "..")),
-        "marketplace plugin source must be a safe relative path"
-    );
-    ensure!(
-        !normalized.contains("://"),
-        "marketplace plugin source must be a local relative path"
-    );
-    Ok(normalized.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_CATALOG_SIZE, MarketplaceTransport, ResolvedMarketplaceSource, parse_catalog,
-        read_catalog, search_with_transport,
+        MarketplaceTransport, ResolvedMarketplaceSource, parse_catalog, read_catalog,
+        search_with_transport,
     };
+    use crate::marketplace_catalog::MAX_CATALOG_SIZE;
     use anyhow::{Result, anyhow};
     use std::{fs, path::PathBuf};
     use tempfile::TempDir;
