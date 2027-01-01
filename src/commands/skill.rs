@@ -748,7 +748,7 @@ pub fn run_update(args: SkillUpdateArgs, project_root: PathBuf) -> Result<()> {
 }
 
 fn run_update_inner(args: SkillUpdateArgs, project_root: PathBuf) -> Result<()> {
-    let target_root = project_root.join(".agents").join("skills");
+    let target_root = agentsync::skills::paths::validate_skill_target_root(&project_root)?;
     std::fs::create_dir_all(&target_root)?;
 
     let skill_id = &args.skill_id;
@@ -1598,7 +1598,7 @@ pub fn run_install(args: SkillInstallArgs, project_root: PathBuf) -> Result<()> 
 }
 
 fn run_install_inner(args: SkillInstallArgs, project_root: PathBuf) -> Result<()> {
-    let target_root = project_root.join(".agents").join("skills");
+    let target_root = agentsync::skills::paths::validate_skill_target_root(&project_root)?;
     std::fs::create_dir_all(&target_root)?;
 
     // For this example we'll accept local ZIP/path as "skill_id" (for test and demo), real impl will use resolver
@@ -1752,7 +1752,7 @@ pub fn run_uninstall(args: SkillUninstallArgs, project_root: PathBuf) -> Result<
 }
 
 fn run_uninstall_inner(args: SkillUninstallArgs, project_root: PathBuf) -> Result<()> {
-    let target_root = project_root.join(".agents").join("skills");
+    let target_root = agentsync::skills::paths::validate_skill_target_root(&project_root)?;
 
     let skill_id = &args.skill_id;
 

@@ -25,12 +25,24 @@ pub async fn update_skill_async(
     target_root: &Path,
     update_source: &Path,
 ) -> Result<(), SkillUpdateError> {
-    // _temp_guard must remain alive to prevent premature cleanup of temp directory
-    let (local_dir, _temp_guard) = resolve_update_source(update_source).await?;
+    let mut components = Path::new(skill_id).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None) => {}
+        _ => {
+            return Err(SkillUpdateError::Validation(format!(
+                "invalid skill id: {skill_id}"
+            )));
+        }
+    }
 
     let skill_dir = target_root.join(skill_id);
     let backup_dir = target_root.join(format!("{}.bak", skill_id));
     let registry_path = target_root.join("registry.json");
+
+    validate_update_target_paths(target_root, &skill_dir, &backup_dir, &registry_path)?;
+
+    // _temp_guard must remain alive to prevent premature cleanup of temp directory
+    let (local_dir, _temp_guard) = resolve_update_source(update_source).await?;
 
     let current_version = resolve_current_version(skill_id, &skill_dir, &registry_path);
     validate_version_upgrade(&local_dir, &current_version)?;
@@ -44,6 +56,21 @@ pub async fn update_skill_async(
         &backup_dir,
         &registry_path,
     )
+}
+
+fn validate_update_target_paths(
+    target_root: &Path,
+    skill_dir: &Path,
+    backup_dir: &Path,
+    registry_path: &Path,
+) -> Result<(), SkillUpdateError> {
+    crate::skills::paths::validate_skill_target_path(target_root, skill_dir)
+        .map_err(|e| SkillUpdateError::Validation(e.to_string()))?;
+    crate::skills::paths::validate_skill_target_path(target_root, backup_dir)
+        .map_err(|e| SkillUpdateError::Validation(e.to_string()))?;
+    crate::skills::paths::validate_skill_target_path(target_root, registry_path)
+        .map_err(|e| SkillUpdateError::Validation(e.to_string()))?;
+    Ok(())
 }
 
 async fn resolve_update_source(
@@ -130,6 +157,17 @@ fn validate_version_upgrade(
 
 fn create_backup(skill_dir: &Path, backup_dir: &Path) -> Result<(), SkillUpdateError> {
     use std::fs;
+    if let Some(target_root) = skill_dir.parent() {
+        crate::skills::paths::validate_skill_target_path(target_root, skill_dir)
+            .map_err(|e| SkillUpdateError::Validation(e.to_string()))?;
+        crate::skills::paths::validate_skill_target_path(target_root, backup_dir)
+            .map_err(|e| SkillUpdateError::Validation(e.to_string()))?;
+    } else {
+        crate::skills::paths::reject_symlink(skill_dir)
+            .map_err(|e| SkillUpdateError::Validation(e.to_string()))?;
+        crate::skills::paths::reject_symlink(backup_dir)
+            .map_err(|e| SkillUpdateError::Validation(e.to_string()))?;
+    }
     if skill_dir.exists() {
         if backup_dir.exists() {
             fs::remove_dir_all(backup_dir).map_err(|_| SkillUpdateError::Atomic)?;
@@ -141,10 +179,10 @@ fn create_backup(skill_dir: &Path, backup_dir: &Path) -> Result<(), SkillUpdateE
 
 /// Rolls back skill_dir by removing it and restoring from backup_dir if present.
 fn rollback_skill_dir(skill_dir: &Path, backup_dir: &Path) {
-    if skill_dir.exists() {
+    if crate::skills::paths::reject_symlink(skill_dir).is_ok() && skill_dir.exists() {
         let _ = std::fs::remove_dir_all(skill_dir);
     }
-    if backup_dir.exists() {
+    if crate::skills::paths::reject_symlink(backup_dir).is_ok() && backup_dir.exists() {
         let _ = std::fs::rename(backup_dir, skill_dir);
     }
 }
@@ -157,6 +195,17 @@ fn install_updated_skill(
     registry_path: &Path,
 ) -> Result<(), SkillUpdateError> {
     use std::fs;
+
+    if let Some(target_root) = skill_dir.parent() {
+        validate_update_target_paths(target_root, skill_dir, backup_dir, registry_path)?;
+    } else {
+        crate::skills::paths::reject_symlink(skill_dir)
+            .map_err(|e| SkillUpdateError::Validation(e.to_string()))?;
+        crate::skills::paths::reject_symlink(backup_dir)
+            .map_err(|e| SkillUpdateError::Validation(e.to_string()))?;
+        crate::skills::paths::validate_registry_file_path(registry_path)
+            .map_err(|e| SkillUpdateError::Validation(e.to_string()))?;
+    }
 
     if skill_dir.exists() {
         fs::remove_dir_all(skill_dir).map_err(|_| SkillUpdateError::Atomic)?;
@@ -394,5 +443,87 @@ mod tests {
 
         assert!(dst.join("real.txt").exists());
         assert!(!dst.join("evil-link").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn update_rejects_symlinks_across_skill_hierarchy() {
+        use std::os::unix::fs::symlink;
+
+        let workspace = TempDir::new().unwrap();
+        let outside = workspace.path().join("outside");
+        let src_v2 = workspace.path().join("src-v2");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&src_v2).unwrap();
+        std::fs::write(
+            src_v2.join("SKILL.md"),
+            "---\nname: probe-skill\nversion: 2.0.0\n---\nv2\n",
+        )
+        .unwrap();
+
+        // 1. Symlink at .agents/skills
+        let project1 = workspace.path().join("project1");
+        std::fs::create_dir_all(project1.join(".agents")).unwrap();
+        let outside_skill1 = outside.join("probe-skill");
+        std::fs::create_dir_all(&outside_skill1).unwrap();
+        std::fs::write(
+            outside_skill1.join("SKILL.md"),
+            "---\nname: probe-skill\nversion: 1.0.0\n---\nv1\n",
+        )
+        .unwrap();
+        let target1 = project1.join(".agents/skills");
+        symlink(&outside, &target1).unwrap();
+
+        let err = update_skill_async("probe-skill", &target1, &src_v2)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SkillUpdateError::Validation(_)));
+        assert!(
+            std::fs::read_to_string(outside_skill1.join("SKILL.md"))
+                .unwrap()
+                .contains("1.0.0")
+        );
+
+        // 2. Symlink at <skill_id>.bak
+        let project2 = workspace.path().join("project2");
+        let target2 = project2.join(".agents/skills");
+        std::fs::create_dir_all(target2.join("probe-skill")).unwrap();
+        std::fs::write(
+            target2.join("probe-skill/SKILL.md"),
+            "---\nname: probe-skill\nversion: 1.0.0\n---\nv1\n",
+        )
+        .unwrap();
+        let outside_bak = outside.join("outside-bak");
+        std::fs::create_dir_all(&outside_bak).unwrap();
+        std::fs::write(outside_bak.join("keep.txt"), "safe").unwrap();
+        symlink(&outside_bak, target2.join("probe-skill.bak")).unwrap();
+
+        let err = update_skill_async("probe-skill", &target2, &src_v2)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SkillUpdateError::Validation(_)));
+        assert!(outside_bak.join("keep.txt").exists());
+
+        // 3. Symlink at registry.json
+        let project3 = workspace.path().join("project3");
+        let target3 = project3.join(".agents/skills");
+        std::fs::create_dir_all(target3.join("probe-skill")).unwrap();
+        std::fs::write(
+            target3.join("probe-skill/SKILL.md"),
+            "---\nname: probe-skill\nversion: 1.0.0\n---\nv1\n",
+        )
+        .unwrap();
+        let outside_reg = outside.join("outside-registry.json");
+        std::fs::write(&outside_reg, "{\"sentinel\":true}").unwrap();
+        symlink(&outside_reg, target3.join("registry.json")).unwrap();
+
+        let err = update_skill_async("probe-skill", &target3, &src_v2)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SkillUpdateError::Validation(_)));
+        assert_eq!(
+            std::fs::read_to_string(&outside_reg).unwrap(),
+            "{\"sentinel\":true}"
+        );
     }
 }

@@ -88,22 +88,28 @@ pub fn sync_curated_registry(manifest_path: &Path, lock_path: &Path) -> Result<(
         .ok_or_else(|| anyhow::anyhow!("lockfile path has no parent: {}", lock_path.display()))?;
     fs::create_dir_all(parent)
         .with_context(|| format!("failed to create lockfile directory: {}", parent.display()))?;
-    let temporary = tempfile::NamedTempFile::new_in(parent).with_context(|| {
-        format!(
-            "failed to create temporary lockfile in {}",
-            parent.display()
-        )
-    })?;
+    persist_atomic_file(parent, &safe_lock_path, &body, "lockfile", lock_path)
+}
+
+fn persist_atomic_file(
+    parent: &Path,
+    dest_path: &Path,
+    body: &str,
+    label: &str,
+    display_path: &Path,
+) -> Result<()> {
+    let temporary = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("failed to create temporary {label} in {}", parent.display()))?;
     fs::write(temporary.path(), body).with_context(|| {
         format!(
-            "failed to write temporary lockfile: {}",
+            "failed to write temporary {label}: {}",
             temporary.path().display()
         )
     })?;
     temporary
-        .persist(&safe_lock_path)
+        .persist(dest_path)
         .map_err(|error| error.error)
-        .with_context(|| format!("failed to replace lockfile: {}", lock_path.display()))?;
+        .with_context(|| format!("failed to replace {label}: {}", display_path.display()))?;
     Ok(())
 }
 
@@ -270,7 +276,7 @@ fn is_hex(value: &str, length: usize) -> bool {
     value.len() == length && value.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub struct SkillEntry {
     pub name: Option<String>,
     pub version: Option<String>,
@@ -308,26 +314,33 @@ pub struct InstalledSkillState {
     pub version: Option<String>,
 }
 
+pub(crate) fn write_registry_atomic(path: &Path, body: &str) -> Result<()> {
+    crate::skills::paths::validate_registry_file_path(path)?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create registry dir: {}", parent.display()))?;
+    crate::skills::paths::validate_registry_file_path(path)?;
+
+    persist_atomic_file(parent, path, body, "registry file", path)
+}
+
 pub fn write_registry(path: &Path) -> Result<()> {
+    crate::skills::paths::validate_registry_file_path(path)?;
     let reg = Registry {
         schema_version: 1,
         last_updated: Some(Utc::now().to_rfc3339()),
         skills: Some(BTreeMap::new()),
     };
     let body = serde_json::to_string_pretty(&reg)?;
-    fs::create_dir_all(path.parent().unwrap()).with_context(|| {
-        format!(
-            "failed to create registry dir: {}",
-            path.parent().unwrap().display()
-        )
-    })?;
-    fs::write(path, body)
-        .with_context(|| format!("failed to write registry: {}", path.display()))?;
-    Ok(())
+    write_registry_atomic(path, &body)
 }
 
 /// Read the registry from disk and deserialize it.
 pub fn read_registry(path: &Path) -> Result<Registry> {
+    crate::skills::paths::validate_registry_file_path(path)?;
     let content = fs::read_to_string(path)
         .with_context(|| format!("failed to read registry: {}", path.display()))?;
     let reg: Registry = serde_json::from_str(&content)
@@ -362,6 +375,8 @@ pub fn update_registry_entries(
         );
     }
 
+    crate::skills::paths::validate_registry_file_path(path)?;
+
     let mut reg = if path.exists() {
         read_registry(path)?
     } else {
@@ -379,16 +394,11 @@ pub fn update_registry_entries(
     reg.last_updated = Some(Utc::now().to_rfc3339());
 
     let body = serde_json::to_string_pretty(&reg)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create registry dir: {}", parent.display()))?;
-    }
-    fs::write(path, body)
-        .with_context(|| format!("failed to write registry: {}", path.display()))?;
-    Ok(())
+    write_registry_atomic(path, &body)
 }
 
 pub fn read_installed_skill_states(path: &Path) -> Result<BTreeMap<String, InstalledSkillState>> {
+    crate::skills::paths::validate_registry_file_path(path)?;
     if !path.exists() {
         return Ok(BTreeMap::new());
     }
@@ -410,4 +420,53 @@ pub fn read_installed_skill_states(path: &Path) -> Result<BTreeMap<String, Insta
         .collect();
 
     Ok(states)
+}
+
+#[cfg(test)]
+mod symlink_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn sample_entry() -> SkillEntry {
+        SkillEntry {
+            name: Some("probe-skill".to_string()),
+            version: Some("1.0.0".to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn registry_operations_reject_symlink_and_dangling_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let workspace = TempDir::new().unwrap();
+        let project = workspace.path().join("project");
+        let target_root = project.join(".agents/skills");
+        fs::create_dir_all(&target_root).unwrap();
+
+        // 1. Symlink pointing to an existing outside file
+        let outside_reg = workspace.path().join("outside-registry.json");
+        fs::write(&outside_reg, "{\"sentinel\":true}").unwrap();
+        let reg_link = target_root.join("registry.json");
+        symlink(&outside_reg, &reg_link).unwrap();
+
+        assert!(read_registry(&reg_link).is_err());
+        assert!(write_registry(&reg_link).is_err());
+        assert!(update_registry_entry(&reg_link, "probe-skill", sample_entry()).is_err());
+        assert_eq!(
+            fs::read_to_string(&outside_reg).unwrap(),
+            "{\"sentinel\":true}"
+        );
+
+        // 2. Dangling symlink at registry.json
+        fs::remove_file(&reg_link).unwrap();
+        let missing_outside = workspace.path().join("missing-outside-registry.json");
+        symlink(&missing_outside, &reg_link).unwrap();
+
+        assert!(read_registry(&reg_link).is_err());
+        assert!(write_registry(&reg_link).is_err());
+        assert!(update_registry_entry(&reg_link, "probe-skill", sample_entry()).is_err());
+        assert!(!missing_outside.exists());
+    }
 }
