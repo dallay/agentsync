@@ -54,18 +54,23 @@ CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update
 The JS workspace acts as a wrapper to provide an easy installation path via `pnpm/npm`. It manages platform-specific binary downloads and provides a programmatic API.
 
 ### Tools & Version
-- **Node.js**: >=18 (required, matching `npm/agentsync`'s `engines`)
-- **Node.js (development)**: v24.14.0+ (optional recommendation, see `.nvmrc`)
+- **Node.js**: >=18 (required at runtime, matching `npm/agentsync`'s `engines`)
+- **Node.js (development)**: Match `.nvmrc` (`26.15.1`)
 - **Package Manager**: `pnpm` 10+
 - **Location**: `npm/agentsync/`
 
 ### Common Commands
 
+`npm/agentsync/package.json` uses TypeScript and Node's built-in test runner (`typecheck` runs `tsc --noEmit`, `build` compiles with `tsc` and sets executable permissions on `lib/cli.js`, and `test` runs `typecheck`, `build`, and `node --test test/*.test.js`). Run these from the repository root with a scoped `pnpm` filter or via `make` targets:
+
 ```bash
-pnpm install        # Install dependencies
-pnpm run typecheck  # Verify TypeScript types
-pnpm run build      # Compile TypeScript to JS
-pnpm run test       # Run tests (uses vitest)
+pnpm install                                  # Install dependencies
+pnpm --filter @dallay/agentsync run typecheck # Verify TypeScript types (tsc --noEmit)
+pnpm --filter @dallay/agentsync run build     # Compile TypeScript to JS and chmod lib/cli.js
+pnpm --filter @dallay/agentsync run test      # Run typecheck, build, and Node.js tests (node --test test/*.test.js)
+# Or via Make targets:
+make js-test
+make js-build
 ```
 
 ---

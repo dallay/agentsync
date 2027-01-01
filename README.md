@@ -379,7 +379,7 @@ sudo mv agentsync-*/agentsync /usr/local/bin/
 
 ### From Source (Requires Rust 1.89+)
 
-Install directly from the GitHub repository (requires Node.js 22.22.0+ and Rust 1.89+):
+Install directly from the GitHub repository (requires only Rust 1.89+; Node.js is not required):
 
 ```bash
 cargo install --git https://github.com/dallay/agentsync
@@ -809,7 +809,7 @@ This project is a monorepo containing a Rust core and a JavaScript/TypeScript wr
 ### Prerequisites
 
 - [**Rust**](https://www.rust-lang.org/tools/install) (1.89+ recommended)
-- [**Node.js**](https://nodejs.org/) (v22.22.0+ recommended for development)
+- [**Node.js**](https://nodejs.org/) (match `.nvmrc` — `26.15.1` — for development; runtime minimum for the npm wrapper is `>=18`)
 - [**pnpm**](https://pnpm.io/installation)
 
 ### Setup
@@ -871,11 +871,9 @@ This project uses a `Makefile` to orchestrate common tasks.
 
 ### Release Process
 
-Releases are managed via `semantic-release` and GitHub Actions. To trigger a dry run locally:
+Releases are automated with [`release-please`](https://github.com/googleapis/release-please-action) in [`.github/workflows/release.yml`](.github/workflows/release.yml) using [`release-please-config.json`](release-please-config.json). Pushing Conventional Commits to `main` opens or updates a release PR; merging that PR tags the release and publishes cross-platform binaries, npm packages, the crates.io crate, and Docker images.
 
-```bash
-pnpm run release:dry-run
-```
+To preview a release build without creating a tag or publishing artifacts, trigger the **Release** workflow manually in GitHub Actions via `workflow_dispatch` with the `dry_run` input set to `true`.
 
 ## Troubleshooting
 
