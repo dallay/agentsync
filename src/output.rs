@@ -11,7 +11,6 @@ pub enum LabelKind {
     Warning,
     Success,
     Failure,
-    #[allow(dead_code)]
     Muted,
 }
 
@@ -52,7 +51,6 @@ impl HumanFormatter {
     }
 
     /// Format subdued text for details that should not dominate the output.
-    #[allow(dead_code)]
     pub fn format_muted(&self, text: &str) -> String {
         if self.use_color {
             text.dimmed().to_string()
@@ -62,7 +60,6 @@ impl HumanFormatter {
     }
 
     /// Format a key/value line as "label: value", with a muted label when color is enabled.
-    #[allow(dead_code)]
     pub fn format_key_value(&self, label: &str, value: &str) -> String {
         let formatted_label = if self.use_color {
             label.dimmed().to_string()
@@ -73,14 +70,12 @@ impl HumanFormatter {
     }
 
     /// Format a summary line as "label: value", styling the value by semantic kind.
-    #[allow(dead_code)]
     pub fn format_summary_line(&self, label: &str, value: &str, kind: LabelKind) -> String {
         let formatted_value = self.style_by_kind(value.to_string(), kind, false);
         self.format_key_value(label, &formatted_value)
     }
 
     /// Format a hint line using the existing arrow convention.
-    #[allow(dead_code)]
     pub fn format_hint(&self, text: &str) -> String {
         let arrow = if self.use_color {
             "↳".blue().to_string()
@@ -495,29 +490,10 @@ pub(crate) fn render_revert_phase_with_color(dry_run: bool, use_color: bool) -> 
     )
 }
 
-#[allow(dead_code)] // Used by the MCP-aware follow-up layer in the stacked PR.
 pub(crate) fn render_revert_summary_with_color(
     dry_run: bool,
     result: &agentsync::SyncResult,
     use_color: bool,
-) -> Vec<String> {
-    render_revert_summary_with_scope(dry_run, result, use_color, "Revert")
-}
-
-#[allow(dead_code)] // Forward-looking scope variant for follow-up revert layers.
-pub(crate) fn render_symlink_revert_summary_with_color(
-    dry_run: bool,
-    result: &agentsync::SyncResult,
-    use_color: bool,
-) -> Vec<String> {
-    render_revert_summary_with_scope(dry_run, result, use_color, "Symlink revert")
-}
-
-fn render_revert_summary_with_scope(
-    dry_run: bool,
-    result: &agentsync::SyncResult,
-    use_color: bool,
-    scope: &str,
 ) -> Vec<String> {
     let formatter = HumanFormatter::new(use_color);
     let has_errors = result.errors > 0;
@@ -526,9 +502,9 @@ fn render_revert_summary_with_scope(
         (
             "✗",
             if dry_run {
-                format!("{scope} dry run completed with errors")
+                "Revert dry run completed with errors"
             } else {
-                format!("{scope} completed with errors")
+                "Revert completed with errors"
             },
             LabelKind::Failure,
         )
@@ -536,9 +512,9 @@ fn render_revert_summary_with_scope(
         (
             "!",
             if dry_run {
-                format!("{scope} dry run found skipped items")
+                "Revert dry run found skipped items"
             } else {
-                format!("{scope} incomplete: skipped items remain")
+                "Revert incomplete: skipped items remain"
             },
             LabelKind::Warning,
         )
@@ -546,15 +522,15 @@ fn render_revert_summary_with_scope(
         (
             "✔",
             if dry_run {
-                format!("{scope} dry run complete")
+                "Revert dry run complete"
             } else {
-                format!("{scope} complete")
+                "Revert complete"
             },
             LabelKind::Success,
         )
     };
     let mut lines = vec![
-        formatter.format_label(symbol, &title, kind),
+        formatter.format_label(symbol, title, kind),
         render_count(
             if dry_run { "Would remove" } else { "Removed" },
             result.removed,

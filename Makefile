@@ -7,7 +7,7 @@ RUSTFMT := rustfmt
 PRETTIER := $(shell command -v npx >/dev/null 2>&1 && echo "npx prettier" || echo "prettier")
 
 # Root/workspace helpers
-JS_WORKSPACE := $(PNPM) --filter agentsync
+JS_WORKSPACE := $(PNPM) --filter @dallay/agentsync
 
 .PHONY: help all install js-install js-test js-build \
         rust-build rust-test rust-run e2e-test fmt docs-dev docs-build docs-preview \

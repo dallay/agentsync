@@ -144,8 +144,8 @@ This package is part of the [AgentSync mono-repo](https://github.com/dallay/agen
 ### Prerequisites
 
 - [pnpm](https://pnpm.io/): Dependency manager.
-- [Node.js](https://nodejs.org/) >= 22.22.0 (for development).
-- [Bun](https://bun.com/) 1.4.4: Type checking only. pnpm still manages dependencies, and TypeScript still emits the Node.js wrapper.
+- [Node.js](https://nodejs.org/): Match `.nvmrc` (`26.15.1`) for development (runtime minimum is `>=18`).
+- [TypeScript](https://www.typescriptlang.org/): `npm/agentsync/package.json` uses `tsc --noEmit` for `typecheck`, `tsc` plus setting executable permissions on `lib/cli.js` for `build`, and `typecheck`, `build`, and `node --test test/*.test.js` for `test`.
 - [Rust](https://www.rust-lang.org/): For building the core CLI.
 
 ### Steps
@@ -163,20 +163,22 @@ This package is part of the [AgentSync mono-repo](https://github.com/dallay/agen
    pnpm install
    ```
 
-3. Build:
+3. Build (compiles TypeScript with `tsc` and marks `lib/cli.js` executable):
 
    ```bash
    make js-build
    # or
-   pnpm run build
+   pnpm --filter @dallay/agentsync run build
    ```
 
-4. Run tests and type checks:
+4. Run tests and type checks (`typecheck`, `build`, and `node --test test/*.test.js`):
 
    ```bash
    make js-test
    # or
-   pnpm run typecheck
+   pnpm --filter @dallay/agentsync run test
+   # or type check only:
+   pnpm --filter @dallay/agentsync run typecheck
    ```
 
 5. Format:

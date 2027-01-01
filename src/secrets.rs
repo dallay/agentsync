@@ -11,12 +11,14 @@ pub(crate) use mcp::{contains_secret_reference, is_op_reference};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 use crate::config::McpServerConfig;
 
-lazy_static::lazy_static! {
-    static ref SENSITIVE_KEYS_RE: Regex = Regex::new(r"(?i)(token|secret|password|passwd|credential|api[_-]?key|apikey|authorization|auth|cookie|signature)").unwrap();
-}
+static SENSITIVE_KEYS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(token|secret|password|passwd|credential|api[_-]?key|apikey|authorization|auth|cookie|signature)")
+        .expect("sensitive keys regex must compile")
+});
 
 /// Classification of a string value for secret handling.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

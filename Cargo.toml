@@ -59,13 +59,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "time", 
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
 futures-util = "0.3"
-lazy_static = "1.4"
 
 # Semantic versioning for skill update resolution
 semver = "1.0"
-
-# Terminal detection for update check
-is-terminal = "0.4"
 
 # Temp directories for skill archive extraction
 tempfile = "3.15"

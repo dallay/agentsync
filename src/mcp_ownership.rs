@@ -151,6 +151,7 @@ pub(crate) struct LockedOwnership {
     data_root: PathBuf,
     state_path: PathBuf,
     symlink_intent_log_path: PathBuf,
+    symlink_intent_log_file: Option<File>,
     has_pending_symlink_intents: bool,
     project_id: String,
     manifest: OwnershipManifest,
@@ -222,6 +223,7 @@ impl McpOwnershipStore {
             data_root: self.data_root.clone(),
             state_path: self.state_path.clone(),
             symlink_intent_log_path: self.symlink_intent_log_path.clone(),
+            symlink_intent_log_file: None,
             has_pending_symlink_intents,
             project_id: self.project_id.clone(),
             manifest,
@@ -320,7 +322,8 @@ impl McpOwnershipStore {
         Ok(Some(manifest))
     }
 
-    pub(crate) fn project_id(&self) -> &str {
+    #[cfg(test)]
+    fn project_id(&self) -> &str {
         &self.project_id
     }
 
@@ -334,6 +337,7 @@ impl LockedOwnership {
         &self.manifest
     }
 
+    #[cfg(test)]
     pub(crate) fn manifest_mut(&mut self) -> &mut OwnershipManifest {
         &mut self.manifest
     }
@@ -370,6 +374,7 @@ impl LockedOwnership {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn upsert_managed_symlink_target(
         &mut self,
         project_root: &Path,
@@ -405,6 +410,28 @@ impl LockedOwnership {
         })
     }
 
+    pub(crate) fn append_managed_symlink_intents_batch<'a, I>(
+        &mut self,
+        project_root: &Path,
+        config_path: &Path,
+        entries: I,
+    ) -> Result<()>
+    where
+        I: IntoIterator<Item = (&'a str, &'a ManagedSymlinkRecord)>,
+    {
+        let config_id = config_path_id(project_root, config_path);
+        let intents: Vec<ManagedSymlinkIntent> = entries
+            .into_iter()
+            .map(|(destination, record)| ManagedSymlinkIntent {
+                project_id: self.project_id.clone(),
+                config_id: config_id.clone(),
+                destination: destination.to_string(),
+                record: Some(record.clone()),
+            })
+            .collect();
+        self.append_symlink_intents(intents)
+    }
+
     pub(crate) fn remove_managed_symlink_intent(
         &mut self,
         project_root: &Path,
@@ -419,54 +446,76 @@ impl LockedOwnership {
         })
     }
 
-    fn append_symlink_intent(&mut self, intent: ManagedSymlinkIntent) -> Result<()> {
-        anyhow::ensure!(
-            intent.project_id == self.project_id && !intent.config_id.is_empty(),
-            "managed symlink intent does not belong to this project or config"
-        );
-        anyhow::ensure!(
-            !intent.destination.is_empty()
-                && intent
-                    .record
-                    .as_ref()
-                    .is_none_or(|record| !record.agent_ids.is_empty()),
-            "managed symlink intent is missing a destination or owner"
-        );
-        let mut line =
-            serde_json::to_vec(&intent).context("failed to serialize managed symlink intent")?;
-        line.push(b'\n');
-        let already_exists = existing_non_symlink(&self.symlink_intent_log_path)?.is_some();
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.symlink_intent_log_path)
-            .context("failed to open managed symlink intent log")?;
-        if !already_exists {
-            set_private_file_permissions(&self.symlink_intent_log_path)?;
-            if let Some(parent) = self.symlink_intent_log_path.parent() {
-                sync_directory(parent)?;
+    fn open_symlink_intent_log(&mut self) -> Result<&mut File> {
+        if self.symlink_intent_log_file.is_none() {
+            let already_exists = existing_non_symlink(&self.symlink_intent_log_path)?.is_some();
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.symlink_intent_log_path)
+                .context("failed to open managed symlink intent log")?;
+            if !already_exists {
+                set_private_file_permissions(&self.symlink_intent_log_path)?;
+                if let Some(parent) = self.symlink_intent_log_path.parent() {
+                    sync_directory(parent)?;
+                }
             }
+            self.symlink_intent_log_file = Some(file);
         }
-        file.write_all(&line)
+        self.symlink_intent_log_file
+            .as_mut()
+            .ok_or_else(|| anyhow!("managed symlink intent log handle was not initialized"))
+    }
+
+    fn append_symlink_intent(&mut self, intent: ManagedSymlinkIntent) -> Result<()> {
+        self.append_symlink_intents(vec![intent])
+    }
+
+    fn append_symlink_intents(&mut self, intents: Vec<ManagedSymlinkIntent>) -> Result<()> {
+        if intents.is_empty() {
+            return Ok(());
+        }
+        let mut buffer = Vec::new();
+        for intent in &intents {
+            anyhow::ensure!(
+                intent.project_id == self.project_id && !intent.config_id.is_empty(),
+                "managed symlink intent does not belong to this project or config"
+            );
+            anyhow::ensure!(
+                !intent.destination.is_empty()
+                    && intent
+                        .record
+                        .as_ref()
+                        .is_none_or(|record| !record.agent_ids.is_empty()),
+                "managed symlink intent is missing a destination or owner"
+            );
+            serde_json::to_writer(&mut buffer, intent)
+                .context("failed to serialize managed symlink intent")?;
+            buffer.push(b'\n');
+        }
+        let file = self.open_symlink_intent_log()?;
+        file.write_all(&buffer)
             .context("failed to append managed symlink intent")?;
         file.sync_all()
             .context("failed to sync managed symlink intent")?;
-        if let Some(record) = intent.record {
-            self.manifest
-                .managed_symlink_targets
-                .entry(intent.config_id)
-                .or_default()
-                .insert(intent.destination, record);
-        } else if let Some(records) = self
-            .manifest
-            .managed_symlink_targets
-            .get_mut(&intent.config_id)
-        {
-            records.remove(&intent.destination);
-            if records.is_empty() {
+        for intent in intents {
+            if let Some(record) = intent.record {
                 self.manifest
                     .managed_symlink_targets
-                    .remove(&intent.config_id);
+                    .entry(intent.config_id)
+                    .or_default()
+                    .insert(intent.destination, record);
+            } else if let Some(records) = self
+                .manifest
+                .managed_symlink_targets
+                .get_mut(&intent.config_id)
+            {
+                records.remove(&intent.destination);
+                if records.is_empty() {
+                    self.manifest
+                        .managed_symlink_targets
+                        .remove(&intent.config_id);
+                }
             }
         }
         self.has_pending_symlink_intents = true;
@@ -477,6 +526,7 @@ impl LockedOwnership {
         self.has_pending_symlink_intents
     }
 
+    #[cfg(test)]
     pub(crate) fn record_before_write(
         &mut self,
         project_root: &Path,
@@ -748,6 +798,7 @@ impl LockedOwnership {
     }
 
     fn clear_symlink_intent_log(&mut self) -> Result<()> {
+        self.symlink_intent_log_file = None;
         if let Some(metadata) = existing_non_symlink(&self.symlink_intent_log_path)? {
             if !metadata.is_file() {
                 bail!("MCP symlink intent log is not a regular file");

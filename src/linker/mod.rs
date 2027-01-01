@@ -130,7 +130,6 @@ pub struct SymlinkContentsChildExpectation {
 /// Performs the synchronization of agent configurations
 pub struct Linker {
     config: Config,
-    #[allow(dead_code)]
     config_path: PathBuf,
     project_root: PathBuf,
     source_dir: PathBuf,
@@ -393,7 +392,6 @@ impl Linker {
                 record.backup_identity = Some(backup_identity);
             }
         }
-        self.upsert_locked_managed_symlink_target(&destination)?;
         Ok(())
     }
 
@@ -410,8 +408,62 @@ impl Linker {
         if self.managed_symlink_ownership.borrow().is_none() {
             self.begin_managed_symlink_operation(false, true)?;
         }
+        if let Some(destination) =
+            self.prepare_managed_symlink_record(agent_id, dest, expected_target, options)?
+        {
+            self.append_managed_symlink_intent(&destination)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn prepare_managed_symlinks_batch(
+        &self,
+        agent_id: &str,
+        entries: &[(&Path, PathBuf)],
+        options: &SyncOptions,
+    ) -> Result<()> {
+        if !self.managed_symlink_tracking_enabled || entries.is_empty() {
+            return Ok(());
+        }
+        if self.managed_symlink_ownership.borrow().is_none() {
+            self.begin_managed_symlink_operation(false, true)?;
+        }
+        let mut changed_destinations = Vec::new();
+        let mut seen = HashSet::new();
+        for (dest, expected_target) in entries {
+            if let Some(destination) =
+                self.prepare_managed_symlink_record(agent_id, dest, expected_target, options)?
+                && seen.insert(destination.clone())
+            {
+                changed_destinations.push(destination);
+            }
+        }
+        if !changed_destinations.is_empty() {
+            self.append_managed_symlink_intents_batch(&changed_destinations)?;
+        }
+        Ok(())
+    }
+
+    fn prepare_managed_symlink_record(
+        &self,
+        agent_id: &str,
+        dest: &Path,
+        expected_target: &Path,
+        options: &SyncOptions,
+    ) -> Result<Option<String>> {
         let destination = self.managed_destination_key(dest)?;
         let expected_target = expected_target.to_string_lossy().into_owned();
+        {
+            let records = self.managed_symlink_records.borrow();
+            if let Some(record) = records.get(&destination)
+                && record.agent_ids.contains(agent_id)
+                && ((record.expected_target == expected_target && record.pending_target.is_none())
+                    || (record.agent_ids.len() == 1
+                        && record.pending_target.as_deref() == Some(expected_target.as_str())))
+            {
+                return Ok(None);
+            }
+        }
         let existing_record = self
             .managed_symlink_records
             .borrow()
@@ -426,6 +478,7 @@ impl Linker {
                         .is_some_and(|pending| pending != expected_target))
         });
         let mut existing_record = existing_record;
+        let mut reconciled = false;
         if let Some(record) = existing_record.as_ref()
             && let Some(pending_target) = record.pending_target.as_deref()
             && pending_target != expected_target
@@ -435,6 +488,7 @@ impl Linker {
             } else {
                 self.clear_pending_managed_symlink(dest)?;
             }
+            reconciled = true;
             existing_record = self
                 .managed_symlink_records
                 .borrow()
@@ -459,8 +513,9 @@ impl Linker {
             "destination {destination} is shared by agents with different symlink targets"
         );
         let mut records = self.managed_symlink_records.borrow_mut();
-        match records.get_mut(&destination) {
+        let changed = match records.get_mut(&destination) {
             Some(record) => {
+                let mut record_changed = reconciled;
                 let target_is_known = record.expected_target == expected_target
                     || record.pending_target.as_deref() == Some(expected_target.as_str());
                 if !target_is_known {
@@ -471,8 +526,12 @@ impl Linker {
                         "destination {destination} is shared by agents with different symlink targets"
                     );
                     record.pending_target = Some(expected_target);
+                    record_changed = true;
                 }
-                record.agent_ids.insert(agent_id.to_string());
+                if record.agent_ids.insert(agent_id.to_string()) {
+                    record_changed = true;
+                }
+                record_changed
             }
             None => {
                 records.insert(
@@ -486,11 +545,11 @@ impl Linker {
                         legacy_backup_restore: false,
                     },
                 );
+                true
             }
-        }
+        };
         drop(records);
-        self.append_managed_symlink_intent(&destination)?;
-        Ok(())
+        Ok(changed.then_some(destination))
     }
 
     fn reconcile_pending_managed_symlink(
@@ -539,8 +598,7 @@ impl Linker {
             .get_mut(&destination)
             .context("pending managed symlink disappeared during reconciliation")?;
         record.pending_target = None;
-        drop(records);
-        self.upsert_locked_managed_symlink_target(&destination)
+        Ok(())
     }
 
     fn selected_shared_symlink_projection_matches(
@@ -640,7 +698,7 @@ impl Linker {
             record.backup_identity = Some(backup_identity.to_string());
             record.pending_backup_identity = None;
         }
-        self.upsert_locked_managed_symlink_target(&destination)
+        Ok(())
     }
 
     pub(super) fn project_entry_identity(&self, path: &Path) -> Result<String> {
@@ -692,22 +750,27 @@ impl Linker {
         )
     }
 
-    fn upsert_locked_managed_symlink_target(&self, destination: &str) -> Result<()> {
+    fn append_managed_symlink_intents_batch(&self, destinations: &[String]) -> Result<()> {
+        if destinations.is_empty() {
+            return Ok(());
+        }
+        let records = self.managed_symlink_records.borrow();
+        let mut entries = Vec::with_capacity(destinations.len());
+        for destination in destinations {
+            let record = records
+                .get(destination)
+                .context("managed symlink intent disappeared before journaling")?;
+            entries.push((destination.as_str(), record));
+        }
         let mut ownership = self.managed_symlink_ownership.borrow_mut();
         let Some(ownership) = ownership.as_mut() else {
             return Ok(());
         };
-        let records = self.managed_symlink_records.borrow();
-        let record = records
-            .get(destination)
-            .context("managed symlink record disappeared before updating ownership snapshot")?;
-        ownership.upsert_managed_symlink_target(
+        ownership.append_managed_symlink_intents_batch(
             &self.project_root,
             &self.config_path,
-            destination,
-            record,
-        );
-        Ok(())
+            entries,
+        )
     }
 
     pub(super) fn forget_managed_symlink(&self, dest: &Path) -> Result<()> {
