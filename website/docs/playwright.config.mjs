@@ -12,6 +12,12 @@ export default defineConfig({
 		reducedMotion: "reduce",
 		trace: "retain-on-failure",
 		screenshot: "only-on-failure",
+		launchOptions: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
+			? {
+					executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH,
+					args: ["--no-sandbox"],
+				}
+			: undefined,
 	},
 	projects: [
 		{

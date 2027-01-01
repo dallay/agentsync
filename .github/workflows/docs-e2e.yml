@@ -52,6 +52,9 @@ jobs:
       - name: Rebuild native modules
         run: pnpm rebuild
 
+      - name: Lint Playwright E2E specs
+        run: pnpm run docs:lint:e2e
+
       - name: Build documentation
         run: pnpm run docs:build
 
