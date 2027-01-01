@@ -25,6 +25,81 @@
 
 * `BoundedTraversal::traverse` returns success when its callback stops early; symlinks and unsupported entries remain traversal errors.
 
+## [1.58.0](https://github.com/dallay/agentsync/compare/v1.57.0...v1.58.0) (2027-01-01)
+
+
+### Features
+
+* add non-destructive init merge, import bootstrapping, and apply warnings ([#881](https://github.com/dallay/agentsync/issues/881)) ([ad19a1e](https://github.com/dallay/agentsync/commit/ad19a1e5042eaceff07069c1246308a08f7aa93f))
+* **apm:** inspect locked revisions and compare manifest provenance offline ([#873](https://github.com/dallay/agentsync/issues/873)) ([49cd432](https://github.com/dallay/agentsync/commit/49cd4329fbe21d4066231b11a1d15a3ec9f18e25))
+* **apm:** inspect Microsoft APM manifests offline ([#871](https://github.com/dallay/agentsync/issues/871)) ([c01824a](https://github.com/dallay/agentsync/commit/c01824aebfcdc842bfdd6e9e351fc0f59d0944b0))
+* **apm:** preview and export reviewed target manifests offline ([#915](https://github.com/dallay/agentsync/issues/915)) ([e989519](https://github.com/dallay/agentsync/commit/e9895197b7b876a4c106507df7b0435986ac3209))
+* **apm:** preview packages from explicit GitHub marketplaces ([#900](https://github.com/dallay/agentsync/issues/900)) ([834ed07](https://github.com/dallay/agentsync/commit/834ed07fed2010443f3189138ca9eae4f92b9330))
+* **ci:** add optional offline checks and redacted SARIF to validation action ([#892](https://github.com/dallay/agentsync/issues/892)) ([bec034d](https://github.com/dallay/agentsync/commit/bec034d069c9bbc82ec12796701c6c0131c7b138))
+* **ci:** validate clean checkouts with a pinned AgentSync composite action ([#869](https://github.com/dallay/agentsync/issues/869)) ([ed30277](https://github.com/dallay/agentsync/commit/ed302778c7aa7d7e63056a2e462122f959f59c07))
+* **mcp:** diagnose opt-in HTTP and stdio initialization ([#891](https://github.com/dallay/agentsync/issues/891)) ([80d5252](https://github.com/dallay/agentsync/commit/80d5252edd9cd6e9b280de4c56fd27e8d2d57945))
+* **mcp:** validate secret references and delegate stdio secrets to 1Password ([#893](https://github.com/dallay/agentsync/issues/893)) ([2a8db28](https://github.com/dallay/agentsync/commit/2a8db289b39af467e4b581beb345ecd1923e06c8))
+* **plugins:** select individual skills from native collections ([#888](https://github.com/dallay/agentsync/issues/888)) ([5d73a9c](https://github.com/dallay/agentsync/commit/5d73a9c3f6fc0650f5bc44f35ccd09b48db12ece))
+* **policy:** support inherited organizational policy packs ([#899](https://github.com/dallay/agentsync/issues/899)) ([bfdaeb8](https://github.com/dallay/agentsync/commit/bfdaeb81c20a93b27dd42fcd33d6a52de22a0a13))
+
+
+### Bug Fixes
+
+* **ci:** align Makefile workspace filter, docs, and JS CI checks ([#898](https://github.com/dallay/agentsync/issues/898)) ([a0aad4a](https://github.com/dallay/agentsync/commit/a0aad4a212bf772eb218c832188121eeb6c0d9c5))
+* **docs:** define adaptive light-dark() theme tokens for light mode ([#878](https://github.com/dallay/agentsync/issues/878)) ([998737e](https://github.com/dallay/agentsync/commit/998737eb61922ba730d8f7c3b5de31e15f5d20e6))
+* **docs:** make scrollable code blocks and tables keyboard-focusable ([#909](https://github.com/dallay/agentsync/issues/909)) ([5031086](https://github.com/dallay/agentsync/commit/5031086ab486c7c90dd39c329e07d52619f93ca9))
+* **docs:** restore persistent underline on footer copyright link ([#908](https://github.com/dallay/agentsync/issues/908)) ([bc3926f](https://github.com/dallay/agentsync/commit/bc3926faff636fcc1d1512ebfb2f2e4ef3819629))
+* **gitignore:** validate gitdir and commondir targets in local mode ([#911](https://github.com/dallay/agentsync/issues/911)) ([f71ee5c](https://github.com/dallay/agentsync/commit/f71ee5cc026937fea4b81413a979e864c9a900f5))
+* **import:** reject symlinks and enforce project root containment ([#879](https://github.com/dallay/agentsync/issues/879)) ([6e1a905](https://github.com/dallay/agentsync/commit/6e1a90546fde1c34f7e9626a8cf9cd0ec691108e))
+* **init:** confine init file operations with capability directory handles ([#883](https://github.com/dallay/agentsync/issues/883)) ([38369a7](https://github.com/dallay/agentsync/commit/38369a7c3f968fa701e6f55965db18511f504494))
+* **mcp:** guard strict probes and inspect effective server bindings ([#896](https://github.com/dallay/agentsync/issues/896)) ([9fc5985](https://github.com/dallay/agentsync/commit/9fc5985b2134465a3ae30e30ef036dc5cfa25708))
+* **npm:** export programmatic main and split CLI entry point ([#897](https://github.com/dallay/agentsync/issues/897)) ([3fc6871](https://github.com/dallay/agentsync/commit/3fc68711f0baea08d9eb28af1b193ea4a0c25f17))
+* **plugins:** enforce project boundary and no-symlink checks on local sources ([#880](https://github.com/dallay/agentsync/issues/880)) ([5c8fbfd](https://github.com/dallay/agentsync/commit/5c8fbfd6627a23a09b6c858396ca92f1d01b3d57))
+* **skills:** enforce MAX_ARCHIVE_ENTRIES during tar.gz extraction ([#910](https://github.com/dallay/agentsync/issues/910)) ([d7a75d4](https://github.com/dallay/agentsync/commit/d7a75d4d2a1bd218b83969346a57c88626bd2563))
+* **skills:** reject symlinks and enforce project root containment ([#912](https://github.com/dallay/agentsync/issues/912)) ([1ae1021](https://github.com/dallay/agentsync/commit/1ae10215c3d167afa59612e010128d41aa4b727d))
+
+
+### Performance
+
+* **linker:** update managed symlink ownership records incrementally ([#886](https://github.com/dallay/agentsync/issues/886)) ([06b8ed5](https://github.com/dallay/agentsync/commit/06b8ed527e187b61fc968daf5360ecd91face94a))
+* **mcp:** run probes concurrently with shared HTTP client ([#913](https://github.com/dallay/agentsync/issues/913)) ([b73b18e](https://github.com/dallay/agentsync/commit/b73b18e6f94644d72073b30b3213f4f91d9eb03c))
+* **skills:** fetch GitHub skill trees and batch installs concurrently ([#882](https://github.com/dallay/agentsync/issues/882)) ([20fb07f](https://github.com/dallay/agentsync/commit/20fb07ff10b1281aecb0b8f927b37783ea3cd18a))
+* skip unchanged symlink intents and batch intent log flushes ([#887](https://github.com/dallay/agentsync/issues/887)) ([a5485ba](https://github.com/dallay/agentsync/commit/a5485ba913b8ba87d627559f1fb147f1a8322e97))
+
+
+### Documentation
+
+* define offline Microsoft APM interoperability boundaries ([#870](https://github.com/dallay/agentsync/issues/870)) ([e57684b](https://github.com/dallay/agentsync/commit/e57684b4148ffa2a48f792ecafec79855189be58))
+
+
+### Code Refactoring
+
+* **marketplace:** extract shared internal marketplace catalog module ([#916](https://github.com/dallay/agentsync/issues/916)) ([b5491c2](https://github.com/dallay/agentsync/commit/b5491c2be4ac70baac7994a8f30ec9efda354511))
+* remove dead helpers, unused parameter, and stale dead_code lints ([#905](https://github.com/dallay/agentsync/issues/905)) ([c93b9cf](https://github.com/dallay/agentsync/commit/c93b9cf213f90d8343388fe0f091d75eff7dde45))
+* replace lazy_static and is-terminal with std APIs ([#904](https://github.com/dallay/agentsync/issues/904)) ([de49a9f](https://github.com/dallay/agentsync/commit/de49a9f25f1a6f0a38b9ddf098eb964e77a6a984))
+
+
+### Continuous Integration
+
+* consolidate native macOS ARM64 and Windows CI runners ([#876](https://github.com/dallay/agentsync/issues/876)) ([7a9ddf1](https://github.com/dallay/agentsync/commit/7a9ddf1dbf3c9f2604bac62b9de6c10020e5b9e5))
+* **release:** consolidate macOS builds and add tag recovery ([#894](https://github.com/dallay/agentsync/issues/894)) ([e37e670](https://github.com/dallay/agentsync/commit/e37e6701f8fdcfcb44ba8aa842fc8d33a8e93144))
+
+
+### Tests
+
+* **ci:** expose symlink diagnostics on failure ([#901](https://github.com/dallay/agentsync/issues/901)) ([1b41fdc](https://github.com/dallay/agentsync/commit/1b41fdc66a52b9dc3954de80338e905d5d152914))
+* **docs:** add Playwright browser E2E suite and PR CI workflow ([#917](https://github.com/dallay/agentsync/issues/917)) ([19b86dc](https://github.com/dallay/agentsync/commit/19b86dc137a2082715c57110d126a12d4d740739))
+* **mcp:** isolate per-agent ownership fixtures ([#885](https://github.com/dallay/agentsync/issues/885)) ([42eb54f](https://github.com/dallay/agentsync/commit/42eb54f040f5de26ecd9d80f53ba6660aead8c09))
+
+
+### Chores
+
+* delete obsolete release version scripts ([#903](https://github.com/dallay/agentsync/issues/903)) ([20b9a9d](https://github.com/dallay/agentsync/commit/20b9a9d717afe698de19c97bb462a566323b4087))
+* **deps:** update cargo dependencies ([#914](https://github.com/dallay/agentsync/issues/914)) ([2728653](https://github.com/dallay/agentsync/commit/272865383c3029313074901ece2f12ffb2c513aa))
+* **deps:** update dependency ubuntu to v26 ([#895](https://github.com/dallay/agentsync/issues/895)) ([0bc012b](https://github.com/dallay/agentsync/commit/0bc012ba406f032871f0b41ed3f626208d24c4b4))
+* **deps:** update rust docker tag to v1.101 ([#890](https://github.com/dallay/agentsync/issues/890)) ([8200f1e](https://github.com/dallay/agentsync/commit/8200f1e68e4c55af886d39cbe0989e316177d8ae))
+* **hooks:** add JS, TS, docs, and MCP drift checks to lefthook ([#902](https://github.com/dallay/agentsync/issues/902)) ([b750b1c](https://github.com/dallay/agentsync/commit/b750b1cc10fb24198c8272aebdf00a1778cdf50c))
+
 ## [1.57.0](https://github.com/dallay/agentsync/compare/v1.56.0...v1.57.0) (2026-12-29)
 
 
