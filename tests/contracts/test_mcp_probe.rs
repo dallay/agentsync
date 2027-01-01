@@ -200,3 +200,38 @@ fn http_deadline_and_url_credentials() {
     assert_eq!(rows[0]["state"], "timeout");
     assert_eq!(rows[1]["state"], "invalid_url");
 }
+
+#[test]
+fn http_probes_run_concurrently() {
+    let sockets: Vec<_> = (0..4)
+        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let mut config = String::new();
+    for (i, socket) in sockets.iter().enumerate() {
+        config.push_str(&format!(
+            "[mcp_servers.s{}]\nurl='http://{}/'\n",
+            i + 1,
+            socket.local_addr().unwrap()
+        ));
+    }
+    let start = std::time::Instant::now();
+    let rows = run(&config, &["--all", "--allow-http", "--timeout", "1"], 1);
+    let wall = start.elapsed();
+    assert!(
+        wall < Duration::from_millis(2500),
+        "expected concurrent probes to finish under 2500ms, took {wall:?}"
+    );
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row["index"], i + 1);
+        assert_eq!(row["transport"], "http");
+        assert_eq!(row["state"], "timeout");
+        assert!(
+            row["elapsed_ms"].as_u64().unwrap() >= 900,
+            "row {} elapsed_ms was {}",
+            i + 1,
+            row["elapsed_ms"]
+        );
+    }
+}

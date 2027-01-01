@@ -2,6 +2,7 @@
 use agentsync::config::{Config, McpServerConfig};
 use anyhow::{Result, bail};
 use clap::Args;
+use futures_util::future::join_all;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -95,45 +96,73 @@ fn check(opts: &Options) -> Outcome<Vec<Row>> {
     if !config.mcp.enabled || selected.is_empty() || selected.len() > 16 {
         return Err("Expected 1 to 16 project servers with MCP enabled");
     }
+    let needs_http = selected.iter().any(|(_, s)| {
+        transport(s) == "http"
+            && !s.disabled
+            && opts.allow_http
+            && !config.mcp.secret_mode.requires_native_binding(s)
+    });
+    let client = if needs_http {
+        http_client()
+    } else {
+        Err("client_error")
+    };
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_| "Cannot start diagnostics")?;
-    let mut rows = Vec::new();
-    for (i, (_, s)) in selected.into_iter().enumerate() {
-        let transport = match (s.transport_type.as_deref(), &s.command, &s.url) {
-            (None | Some("stdio"), Some(_), None) => "stdio",
-            (None | Some("http"), None, Some(_)) => "http",
-            _ => "unsupported",
-        };
-        let start = Instant::now();
-        let outcome = rt.block_on(async {
-            timeout(Duration::from_secs(opts.timeout), async {
-                match transport {
-                    _ if s.disabled => Err("disabled"),
-                    "http" if !opts.allow_http => Err("http_consent_required"),
-                    "stdio" if !opts.allow_spawn => Err("spawn_consent_required"),
-                    _ if config.mcp.secret_mode.requires_native_binding(s) => {
-                        Err("native_secret_binding_required")
+    let secret_mode = &config.mcp.secret_mode;
+    let rows = rt.block_on(join_all(selected.into_iter().enumerate().map(
+        |(i, (_, s))| {
+            let client = &client;
+            async move {
+                let transport = transport(s);
+                let start = Instant::now();
+                let outcome = timeout(Duration::from_secs(opts.timeout), async {
+                    match transport {
+                        _ if s.disabled => Err("disabled"),
+                        "http" if !opts.allow_http => Err("http_consent_required"),
+                        "stdio" if !opts.allow_spawn => Err("spawn_consent_required"),
+                        _ if secret_mode.requires_native_binding(s) => {
+                            Err("native_secret_binding_required")
+                        }
+                        "http" => http(s, client).await,
+                        "stdio" => stdio(s).await,
+                        _ => Err("unsupported_transport"),
                     }
-                    "http" => http(s).await,
-                    "stdio" => stdio(s).await,
-                    _ => Err("unsupported_transport"),
+                })
+                .await
+                .unwrap_or(Err("timeout"));
+                Row {
+                    index: i + 1,
+                    transport,
+                    state: outcome.err().unwrap_or("healthy"),
+                    elapsed_ms: start.elapsed().as_millis(),
                 }
-            })
-            .await
-            .unwrap_or(Err("timeout"))
-        });
-        rows.push(Row {
-            index: i + 1,
-            transport,
-            state: outcome.err().unwrap_or("healthy"),
-            elapsed_ms: start.elapsed().as_millis(),
-        });
-    }
+            }
+        },
+    )));
     // A stalled system DNS lookup must not extend the last request deadline.
     rt.shutdown_background();
     Ok(rows)
+}
+
+fn transport(s: &McpServerConfig) -> &'static str {
+    match (s.transport_type.as_deref(), &s.command, &s.url) {
+        (None | Some("stdio"), Some(_), None) => "stdio",
+        (None | Some("http"), None, Some(_)) => "http",
+        _ => "unsupported",
+    }
+}
+
+fn http_client() -> Outcome<reqwest::Client> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .no_gzip()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()
+        .map_err(|_| "client_error")
 }
 
 fn initialize() -> Value {
@@ -171,7 +200,7 @@ fn status(response: &reqwest::Response, expected: u16) -> Outcome<()> {
     }
 }
 
-async fn http(s: &McpServerConfig) -> Outcome<()> {
+async fn http(s: &McpServerConfig, client: &Outcome<reqwest::Client>) -> Outcome<()> {
     let url = url::Url::parse(s.url.as_deref().ok_or("invalid_url")?).map_err(|_| "invalid_url")?;
     if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
@@ -181,13 +210,7 @@ async fn http(s: &McpServerConfig) -> Outcome<()> {
     {
         return Err("invalid_url");
     }
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .no_gzip()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .build()
-        .map_err(|_| "client_error")?;
+    let client = client.as_ref().map_err(|e| *e)?;
     let post = |body: Value| {
         client
             .post(url.clone())
