@@ -1,8 +1,11 @@
 ---
 // InstallCommand — hero install command with copy affordance.
 // Real <button>, 44px target, aria-live success state, clipboard fallback.
+import ScrollableCode from "./ScrollableCode.astro";
+
 const command = "npx @dallay/agentsync init";
 const isSpanish = Astro.locals.starlightRoute.locale === "es";
+const codeAriaLabel = isSpanish ? "Comando de instalación" : "Install command";
 const copyLabel = isSpanish ? "Copiar" : "Copy";
 const copiedLabel = isSpanish ? "Copiado" : "Copied";
 const failedLabel = isSpanish ? "Error" : "Failed";
@@ -16,7 +19,12 @@ const copyAriaLabel = isSpanish
 
 <div class="install-command">
 	<span class="install-prompt" aria-hidden="true">$</span>
-	<code id="install-code" class="install-code">{command}</code>
+	<ScrollableCode
+		as="code"
+		id="install-code"
+		class="install-code"
+		label={codeAriaLabel}
+	>{command}</ScrollableCode>
 	<button
 		type="button"
 		class="install-copy"
@@ -101,13 +109,14 @@ document.querySelectorAll(".install-copy").forEach(function (btn) {
 		user-select: none;
 	}
 
-	.install-code {
+	.install-command :global(.install-code) {
 		flex: 1;
 		min-width: 0;
 		overflow-x: auto;
 		white-space: nowrap;
 		background: transparent;
 		border: none;
+		border-radius: var(--as-radius-sm, 6px);
 		padding: 0;
 	}
 
@@ -150,7 +159,7 @@ document.querySelectorAll(".install-copy").forEach(function (btn) {
 	}
 
 	@media (max-width: 480px) {
-		.install-code {
+		.install-command :global(.install-code) {
 			font-size: 0.8rem;
 		}
 
