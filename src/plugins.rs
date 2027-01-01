@@ -7,7 +7,13 @@
 use crate::config::McpServerConfig;
 use crate::diagnostics::{
     DEFAULT_MAX_CONTENT_SIZE, DEFAULT_MAX_FILE_SIZE, DEFAULT_MAX_FILES,
-    DEFAULT_MAX_TRAVERSAL_DEPTH, ScanErrorCode, open_entry_nofollow, open_root_directory,
+    DEFAULT_MAX_TRAVERSAL_DEPTH, ScanErrorCode,
+};
+use crate::fs_confinement::{
+    ConfinementError, RelativePathPolicy, canonicalize_within_root,
+    ensure_ancestors_not_symlinked_within, ensure_existing_dir_nofollow,
+    ensure_regular_file_nofollow, open_relative_file_nofollow, open_root_directory,
+    walk_relative_without_symlinks_within,
 };
 use anyhow::{Context, Result, bail, ensure};
 use cap_fs_ext::DirExt;
@@ -1421,47 +1427,38 @@ fn git_cache_boundary(destination: &Path) -> Result<PathBuf> {
 /// directory that owns the cache. Does not walk to `/` because macOS `/var` is a symlink.
 fn ensure_git_cache_ancestors_not_symlinked(destination: &Path) -> Result<()> {
     let boundary = git_cache_boundary(destination)?;
-    let mut current = destination.to_path_buf();
-    loop {
-        if let Ok(metadata) = fs::symlink_metadata(&current) {
-            ensure!(
-                !metadata.file_type().is_symlink(),
+    ensure_ancestors_not_symlinked_within(destination, &boundary).map_err(|err| match err {
+        ConfinementError::SymlinkEncountered(path) => {
+            anyhow::anyhow!(
                 "refusing to use symlinked Git plugin source path: {}",
-                current.display()
-            );
+                path.display()
+            )
         }
-        if current == boundary {
-            break;
+        ConfinementError::EscapedRoot(_) => {
+            anyhow::anyhow!("Git plugin source cache escaped its config boundary")
         }
-        let Some(parent) = current.parent() else {
-            bail!("Git plugin source cache escaped its config boundary");
-        };
-        if parent == current.as_path() {
-            break;
-        }
-        current = parent.to_path_buf();
-    }
-    Ok(())
+        other => anyhow::Error::new(other),
+    })
 }
 
 fn revalidate_git_cache_parent(parent: &Path) -> Result<()> {
-    let metadata = fs::symlink_metadata(parent).with_context(|| {
-        format!(
-            "Git plugin source cache parent is unavailable: {}",
-            parent.display()
-        )
-    })?;
-    ensure!(
-        !metadata.file_type().is_symlink(),
-        "refusing to use symlinked Git plugin source path: {}",
-        parent.display()
-    );
-    ensure!(
-        metadata.is_dir(),
-        "Git plugin source cache parent is not a directory: {}",
-        parent.display()
-    );
-    Ok(())
+    ensure_existing_dir_nofollow(parent).map_err(|err| match err {
+        ConfinementError::MetadataFailed { path, source } => {
+            anyhow::Error::new(source).context(format!(
+                "Git plugin source cache parent is unavailable: {}",
+                path.display()
+            ))
+        }
+        ConfinementError::SymlinkEncountered(path) => anyhow::anyhow!(
+            "refusing to use symlinked Git plugin source path: {}",
+            path.display()
+        ),
+        ConfinementError::NotADirectory(path) => anyhow::anyhow!(
+            "Git plugin source cache parent is not a directory: {}",
+            path.display()
+        ),
+        other => anyhow::Error::new(other),
+    })
 }
 
 fn ensure_snapshot_discovery_matches_lock(
@@ -2835,17 +2832,13 @@ fn is_local_source(source: &str) -> bool {
 }
 
 fn ensure_regular_file_without_symlink(path: &Path) -> Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            ensure!(
-                !metadata.file_type().is_symlink() && metadata.is_file(),
-                "refusing to read a non-regular or symlinked plugin file"
-            );
-            Ok(true)
+    ensure_regular_file_nofollow(path).map_err(|err| match err {
+        ConfinementError::SymlinkEncountered(_) | ConfinementError::NotARegularFile(_) => {
+            anyhow::anyhow!("refusing to read a non-regular or symlinked plugin file")
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
-    }
+        ConfinementError::MetadataFailed { source, .. } => source.into(),
+        other => anyhow::Error::new(other),
+    })
 }
 
 fn resolve_trusted_local_source_dir(
@@ -2864,31 +2857,31 @@ fn resolve_trusted_local_source_dir(
     ensure_local_source_has_no_symlinks(project_root, config_dir, location)?;
 
     let candidate = config_dir.join(location);
-    let metadata = fs::symlink_metadata(&candidate)
-        .map_err(|error| {
-            let missing = error.kind() == std::io::ErrorKind::NotFound;
-            let error = anyhow::Error::new(error);
-            if missing {
+    ensure_existing_dir_nofollow(&candidate).map_err(|err| match err {
+        ConfinementError::MetadataFailed { source, .. } => {
+            let missing = source.kind() == std::io::ErrorKind::NotFound;
+            let error = anyhow::Error::new(source);
+            let error = if missing {
                 error.context(PluginInspectError::MissingSnapshot)
             } else {
                 error
-            }
-        })
-        .with_context(|| {
-            format!(
+            };
+            error.context(format!(
                 "failed to read local plugin source metadata: {}",
                 candidate.display()
+            ))
+        }
+        ConfinementError::SymlinkEncountered(_) => {
+            anyhow::anyhow!("local plugin source contains a symlink")
+        }
+        ConfinementError::NotADirectory(_) => {
+            anyhow::anyhow!(
+                "local plugin source is not a directory: {}",
+                candidate.display()
             )
-        })?;
-    ensure!(
-        !metadata.file_type().is_symlink(),
-        "local plugin source contains a symlink"
-    );
-    ensure!(
-        metadata.is_dir(),
-        "local plugin source is not a directory: {}",
-        candidate.display()
-    );
+        }
+        other => anyhow::Error::new(other),
+    })?;
 
     let canonical_project_root = project_root.canonicalize().with_context(|| {
         format!(
@@ -2896,24 +2889,30 @@ fn resolve_trusted_local_source_dir(
             project_root.display()
         )
     })?;
-    let canonical_root = candidate
-        .canonicalize()
-        .with_context(|| format!("local plugin source is unavailable: {location}"))?;
-    ensure!(
-        canonical_root.starts_with(&canonical_project_root),
-        "local plugin source escaped project boundary"
-    );
-    let canonical_metadata = fs::symlink_metadata(&canonical_root).with_context(|| {
-        format!(
-            "failed to read local plugin source metadata: {}",
-            canonical_root.display()
-        )
+    let canonical_root =
+        canonicalize_within_root(&canonical_project_root, &candidate).map_err(|err| match err {
+            ConfinementError::CanonicalizeFailed { source, .. } => anyhow::Error::new(source)
+                .context(format!("local plugin source is unavailable: {location}")),
+            ConfinementError::EscapedRoot(_) => {
+                anyhow::anyhow!("local plugin source escaped project boundary")
+            }
+            other => anyhow::Error::new(other),
+        })?;
+    ensure_existing_dir_nofollow(&canonical_root).map_err(|err| match err {
+        ConfinementError::MetadataFailed { source, .. } => {
+            anyhow::Error::new(source).context(format!(
+                "failed to read local plugin source metadata: {}",
+                canonical_root.display()
+            ))
+        }
+        ConfinementError::SymlinkEncountered(_) | ConfinementError::NotADirectory(_) => {
+            anyhow::anyhow!(
+                "local plugin source is not a trusted directory: {}",
+                canonical_root.display()
+            )
+        }
+        other => anyhow::Error::new(other),
     })?;
-    ensure!(
-        canonical_metadata.is_dir() && !canonical_metadata.file_type().is_symlink(),
-        "local plugin source is not a trusted directory: {}",
-        canonical_root.display()
-    );
     Ok(canonical_root)
 }
 
@@ -2923,43 +2922,35 @@ fn ensure_local_source_has_no_symlinks(
     location: &str,
 ) -> Result<()> {
     let project_root = project_root.canonicalize()?;
-    let config_metadata = fs::symlink_metadata(config_dir)?;
-    ensure!(
-        config_metadata.is_dir() && !config_metadata.file_type().is_symlink(),
-        "plugin configuration directory is not trusted"
-    );
-    let mut current = config_dir.canonicalize()?;
-    ensure!(
-        current.starts_with(&project_root),
-        "plugin configuration directory escaped project boundary"
-    );
-    for component in Path::new(location).components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                ensure!(
-                    current != project_root,
-                    "local plugin source escaped project boundary"
-                );
-                current.pop();
-            }
-            Component::Normal(name) => {
-                current.push(name);
-                match fs::symlink_metadata(&current) {
-                    Ok(metadata) => ensure!(
-                        !metadata.file_type().is_symlink(),
-                        "local plugin source contains a symlink"
-                    ),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            Component::RootDir | Component::Prefix(_) => {
-                bail!("local plugin source must be a relative path")
-            }
+    ensure_existing_dir_nofollow(config_dir).map_err(|err| match err {
+        ConfinementError::MetadataFailed { source, .. } => anyhow::Error::new(source),
+        ConfinementError::SymlinkEncountered(_) | ConfinementError::NotADirectory(_) => {
+            anyhow::anyhow!("plugin configuration directory is not trusted")
         }
-    }
-    Ok(())
+        other => anyhow::Error::new(other),
+    })?;
+    let current = canonicalize_within_root(&project_root, config_dir).map_err(|err| match err {
+        ConfinementError::CanonicalizeFailed { source, .. } => anyhow::Error::new(source),
+        ConfinementError::EscapedRoot(_) => {
+            anyhow::anyhow!("plugin configuration directory escaped project boundary")
+        }
+        other => anyhow::Error::new(other),
+    })?;
+    walk_relative_without_symlinks_within(&project_root, &current, Path::new(location))
+        .map(|_| ())
+        .map_err(|err| match err {
+            ConfinementError::EscapedRoot(_) => {
+                anyhow::anyhow!("local plugin source escaped project boundary")
+            }
+            ConfinementError::SymlinkEncountered(_) => {
+                anyhow::anyhow!("local plugin source contains a symlink")
+            }
+            ConfinementError::UnsafeComponent(_) => {
+                anyhow::anyhow!("local plugin source must be a relative path")
+            }
+            ConfinementError::MetadataFailed { source, .. } => anyhow::Error::new(source),
+            other => anyhow::Error::new(other),
+        })
 }
 
 fn is_absolute_path(path: &str) -> bool {
@@ -2989,32 +2980,34 @@ fn read_plugin_file_bounded(
     read_plugin_file_from_directory(&root_directory, relative_path, max_bytes, expected_size)
 }
 
+fn open_plugin_relative_file(
+    root_directory: &CapabilityDir,
+    relative_path: &Path,
+) -> Result<cap_std::fs::File> {
+    open_relative_file_nofollow(
+        root_directory,
+        relative_path,
+        RelativePathPolicy::AllowCurDir,
+    )
+    .map_err(|err| match err {
+        ConfinementError::UnsafeComponent(_) => {
+            anyhow::anyhow!("plugin file path is not a safe relative path")
+        }
+        ConfinementError::EmptyPath(_) => anyhow::anyhow!("plugin file path has no file name"),
+        ConfinementError::OpenComponentFailed { source, .. } | ConfinementError::Io(source) => {
+            source.into()
+        }
+        other => anyhow::Error::new(other),
+    })
+}
+
 fn read_plugin_file_from_directory(
     root_directory: &CapabilityDir,
     relative_path: &Path,
     max_bytes: u64,
     expected_size: Option<u64>,
 ) -> Result<Vec<u8>> {
-    ensure!(
-        !relative_path.is_absolute()
-            && relative_path
-                .components()
-                .all(|component| matches!(component, Component::Normal(_) | Component::CurDir)),
-        "plugin file path is not a safe relative path"
-    );
-    let file_name = relative_path
-        .file_name()
-        .ok_or_else(|| anyhow::anyhow!("plugin file path has no file name"))?;
-    let parent_path = relative_path.parent().unwrap_or_else(|| Path::new(""));
-    let mut directory = root_directory.try_clone()?;
-    for component in parent_path.components() {
-        match component {
-            Component::Normal(name) => directory = directory.open_dir_nofollow(name)?,
-            Component::CurDir => {}
-            _ => bail!("plugin file path contains an unsafe component"),
-        }
-    }
-    let file = open_entry_nofollow(&directory, file_name)?;
+    let file = open_plugin_relative_file(root_directory, relative_path)?;
     let metadata = file.metadata()?;
     ensure!(
         metadata.is_file(),
@@ -3046,26 +3039,7 @@ fn open_plugin_file_for_hash(
     relative_path: &Path,
     expected_size: u64,
 ) -> Result<cap_std::fs::File> {
-    ensure!(
-        !relative_path.is_absolute()
-            && relative_path
-                .components()
-                .all(|component| matches!(component, Component::Normal(_) | Component::CurDir)),
-        "plugin file path is not a safe relative path"
-    );
-    let file_name = relative_path
-        .file_name()
-        .ok_or_else(|| anyhow::anyhow!("plugin file path has no file name"))?;
-    let parent_path = relative_path.parent().unwrap_or_else(|| Path::new(""));
-    let mut directory = root_directory.try_clone()?;
-    for component in parent_path.components() {
-        match component {
-            Component::Normal(name) => directory = directory.open_dir_nofollow(name)?,
-            Component::CurDir => {}
-            _ => bail!("plugin file path contains an unsafe component"),
-        }
-    }
-    let file = open_entry_nofollow(&directory, file_name)?;
+    let file = open_plugin_relative_file(root_directory, relative_path)?;
     let metadata = file.metadata()?;
     ensure!(
         metadata.is_file(),

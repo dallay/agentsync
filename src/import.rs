@@ -12,11 +12,15 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 use toml_edit::{Array, DocumentMut, Item, Table, value as toml_value};
 
 use crate::config::{Config, McpServerConfig};
+use crate::fs_confinement::{
+    ConfinementError, NonFileBehavior, ensure_confined_dir_chain,
+    relative_path_within_root as shared_relative_path_within_root, resolve_confined_file,
+};
 use crate::mcp::McpAgent;
 use crate::secrets::{
     detect_plaintext_secrets, has_opaque_sensitive_argument, has_opaque_sensitive_url_value,
@@ -449,6 +453,42 @@ impl McpImportPlan {
     }
 }
 
+fn map_import_confinement_err(
+    err: ConfinementError,
+    resolve_prefix: &str,
+    escape_prefix: &str,
+) -> anyhow::Error {
+    match err {
+        ConfinementError::MetadataFailed { path, source } => {
+            anyhow::Error::new(source).context(format!("Failed to inspect {}", path.display()))
+        }
+        ConfinementError::SymlinkEncountered(path) => {
+            anyhow::anyhow!("Refusing to follow symlink at {}", path.display())
+        }
+        ConfinementError::NotADirectory(path) => {
+            anyhow::anyhow!(
+                "Expected directory at {}, found non-directory",
+                path.display()
+            )
+        }
+        ConfinementError::NotARegularFile(path) => {
+            anyhow::anyhow!(
+                "Expected regular file at {}, found non-file",
+                path.display()
+            )
+        }
+        ConfinementError::CreateDirFailed { path, source } => anyhow::Error::new(source)
+            .context(format!("Failed to create directory {}", path.display())),
+        ConfinementError::CanonicalizeFailed { path, source } => {
+            anyhow::Error::new(source).context(format!("{resolve_prefix} {}", path.display()))
+        }
+        ConfinementError::EscapedRoot(path) => {
+            anyhow::anyhow!("{escape_prefix}: {}", path.display())
+        }
+        other => anyhow::Error::new(other),
+    }
+}
+
 /// Canonicalize `project_root` so all containment checks compare against a resolved root path.
 fn canonicalize_project_root(project_root: &Path) -> Result<PathBuf> {
     project_root
@@ -456,142 +496,53 @@ fn canonicalize_project_root(project_root: &Path) -> Result<PathBuf> {
         .with_context(|| format!("Failed to resolve project root {}", project_root.display()))
 }
 
-/// Extract a strictly relative path under `project_root` (or its canonical form),
-/// rejecting `..`, root/prefix components, or paths outside `project_root`.
-fn relative_path_within_root<'a>(
-    project_root: &Path,
-    canonical_root: &Path,
-    path: &'a Path,
-) -> Result<&'a Path> {
-    let rel = if !path.is_absolute() {
-        path
-    } else if let Ok(stripped) = path.strip_prefix(project_root) {
-        stripped
-    } else if let Ok(stripped) = path.strip_prefix(canonical_root) {
-        stripped
-    } else {
-        anyhow::bail!(
-            "Refusing to access path outside project root: {}",
-            path.display()
-        );
-    };
-
-    anyhow::ensure!(
-        !rel.as_os_str().is_empty() && rel.components().all(|c| matches!(c, Component::Normal(_))),
-        "Refusing unsafe path outside project root: {}",
-        path.display()
-    );
-    Ok(rel)
-}
-
 /// Validate a project-scoped file path for reading without following symlinks.
-///
-/// Walks every relative component from `canonical_root` using `fs::symlink_metadata` and
-/// rejects any symlink (including dangling symlinks). Returns `Ok(None)` if a component does
-/// not exist or the target is not a regular file, and `Ok(Some(canonical_path))` when the
-/// target is a regular file contained within `canonical_root`.
 fn validate_project_file_for_read(project_root: &Path, path: &Path) -> Result<Option<PathBuf>> {
     let canonical_root = canonicalize_project_root(project_root)?;
-    let rel = relative_path_within_root(project_root, &canonical_root, path)?;
-    let components: Vec<_> = rel.components().collect();
-
-    let mut current = canonical_root.clone();
-    for (idx, component) in components.iter().enumerate() {
-        current.push(component.as_os_str());
-        let metadata = match fs::symlink_metadata(&current) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("Failed to inspect {}", current.display()));
+    let rel =
+        shared_relative_path_within_root(project_root, &canonical_root, path).map_err(|err| {
+            match err {
+                ConfinementError::OutsideRoot(p) => {
+                    anyhow::anyhow!(
+                        "Refusing to access path outside project root: {}",
+                        p.display()
+                    )
+                }
+                ConfinementError::UnsafeComponent(p) => {
+                    anyhow::anyhow!("Refusing unsafe path outside project root: {}", p.display())
+                }
+                other => anyhow::Error::new(other),
             }
-        };
-        if metadata.file_type().is_symlink() {
-            anyhow::bail!("Refusing to follow symlink at {}", current.display());
-        }
-        let is_last = idx + 1 == components.len();
-        if (!is_last && !metadata.is_dir()) || (is_last && !metadata.is_file()) {
-            return Ok(None);
-        }
-    }
-
-    let canonical_target = current
-        .canonicalize()
-        .with_context(|| format!("Failed to resolve {}", current.display()))?;
-    anyhow::ensure!(
-        canonical_target.starts_with(&canonical_root),
-        "Refusing to read path escaping project root: {}",
-        current.display()
-    );
-    Ok(Some(canonical_target))
-}
-
-/// Inspect a candidate project config path (e.g. `.agents/agentsync.toml` or `agentsync.toml`)
-/// component-by-component, rejecting any symlink or unexpected file type.
-fn inspect_project_config_candidate(
-    canonical_root: &Path,
-    rel_components: &[&str],
-) -> Result<Option<PathBuf>> {
-    let mut current = canonical_root.to_path_buf();
-    for (idx, component) in rel_components.iter().enumerate() {
-        current.push(component);
-        let metadata = match fs::symlink_metadata(&current) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("Failed to inspect {}", current.display()));
-            }
-        };
-        if metadata.file_type().is_symlink() {
-            anyhow::bail!("Refusing to follow symlink at {}", current.display());
-        }
-        let is_last = idx + 1 == rel_components.len();
-        if !is_last && !metadata.is_dir() {
-            anyhow::bail!(
-                "Expected directory at {}, found non-directory",
-                current.display()
-            );
-        }
-        if is_last && !metadata.is_file() {
-            anyhow::bail!(
-                "Expected regular file at {}, found non-file",
-                current.display()
-            );
-        }
-    }
-
-    let canonical_target = current
-        .canonicalize()
-        .with_context(|| format!("Failed to resolve {}", current.display()))?;
-    anyhow::ensure!(
-        canonical_target.starts_with(canonical_root),
-        "Config path escapes project root: {}",
-        current.display()
-    );
-    Ok(Some(canonical_target))
+        })?;
+    resolve_confined_file(
+        &canonical_root,
+        rel.components().map(|c| c.as_os_str()),
+        NonFileBehavior::ReturnNone,
+    )
+    .map_err(|err| {
+        map_import_confinement_err(
+            err,
+            "Failed to resolve",
+            "Refusing to read path escaping project root",
+        )
+    })
 }
 
 /// Resolve the active `agentsync.toml` strictly within `project_root`.
-///
-/// Checks `.agents/agentsync.toml` then `agentsync.toml` without walking ancestor directories
-/// outside `project_root`, rejecting any symlink (including dangling symlinks). Returns
-/// `(path, exists)` where `path` defaults to `<canonical_root>/.agents/agentsync.toml` when
-/// neither file exists yet.
 fn resolve_project_config_path(project_root: &Path) -> Result<(PathBuf, bool)> {
     let canonical_root = canonicalize_project_root(project_root)?;
-
-    if let Some(primary) =
-        inspect_project_config_candidate(&canonical_root, &[".agents", "agentsync.toml"])?
-    {
-        return Ok((primary, true));
+    for candidate in [&[".agents", "agentsync.toml"][..], &["agentsync.toml"][..]] {
+        if let Some(found) = resolve_confined_file(
+            &canonical_root,
+            candidate.iter().map(std::ffi::OsStr::new),
+            NonFileBehavior::Error,
+        )
+        .map_err(|err| {
+            map_import_confinement_err(err, "Failed to resolve", "Config path escapes project root")
+        })? {
+            return Ok((found, true));
+        }
     }
-
-    if let Some(root_cfg) = inspect_project_config_candidate(&canonical_root, &["agentsync.toml"])?
-    {
-        return Ok((root_cfg, true));
-    }
-
     Ok((canonical_root.join(".agents").join("agentsync.toml"), false))
 }
 
@@ -602,44 +553,16 @@ fn ensure_project_parent_dir(canonical_root: &Path, target: &Path) -> Result<Pat
         .strip_prefix(canonical_root)
         .with_context(|| format!("Config path escapes project root: {}", target.display()))?;
     let rel_parent = rel_target.parent().unwrap_or_else(|| Path::new(""));
-
-    let mut parent = canonical_root.to_path_buf();
-    for component in rel_parent.components() {
-        let Component::Normal(part) = component else {
-            anyhow::bail!("Unsafe config directory path: {}", target.display());
-        };
-        parent.push(part);
-        match fs::symlink_metadata(&parent) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                anyhow::bail!("Refusing to follow symlink at {}", parent.display());
-            }
-            Ok(metadata) if metadata.is_dir() => {}
-            Ok(_) => {
-                anyhow::bail!(
-                    "Expected directory at {}, found non-directory",
-                    parent.display()
-                );
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir(&parent)
-                    .with_context(|| format!("Failed to create directory {}", parent.display()))?;
-            }
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("Failed to inspect {}", parent.display()));
-            }
+    ensure_confined_dir_chain(canonical_root, rel_parent).map_err(|err| match err {
+        ConfinementError::UnsafeComponent(_) => {
+            anyhow::anyhow!("Unsafe config directory path: {}", target.display())
         }
-    }
-
-    let canonical_parent = parent
-        .canonicalize()
-        .with_context(|| format!("Failed to resolve directory {}", parent.display()))?;
-    anyhow::ensure!(
-        canonical_parent.starts_with(canonical_root),
-        "Config parent directory escapes project root: {}",
-        parent.display()
-    );
-    Ok(canonical_parent)
+        other => map_import_confinement_err(
+            other,
+            "Failed to resolve directory",
+            "Config parent directory escapes project root",
+        ),
+    })
 }
 
 /// Discover all project-level `McpAgent`s that have an existing config file in `project_root`.

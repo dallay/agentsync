@@ -12,7 +12,7 @@ pub fn install_frozen(_root: &Path) -> Result<usize> {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn install_frozen(root: &Path) -> Result<usize> {
     use crate::apm::read_input;
-    use crate::diagnostics::open_root_directory;
+    use crate::fs_confinement::open_root_directory;
     use crate::lock::{EnvLock, LockCategory, generate_lock, generate_with_skills};
     use crate::plugins::PluginManager;
     use anyhow::{anyhow, ensure};

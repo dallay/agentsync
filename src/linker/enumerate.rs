@@ -13,9 +13,13 @@ use cap_std::ambient_authority;
 use cap_std::fs::Dir as CapabilityDir;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use crate::config::TargetConfig;
+use crate::fs_confinement::{
+    AbsoluteOpenPolicy, ConfinementError, RelativePathPolicy, open_absolute_directory_nofollow,
+    open_relative_dir_nofollow, relative_normal_components,
+};
 
 use super::{Linker, SyncOptions, quarantine};
 
@@ -212,19 +216,24 @@ impl Linker {
         let relative = dir
             .strip_prefix(&self.project_root)
             .with_context(|| format!("Directory is outside project root: {}", dir.display()))?;
-        let mut current = self.open_project_root_capability()?;
-        for component in relative.components() {
-            let Component::Normal(name) = component else {
-                anyhow::bail!(
+        let current = self.open_project_root_capability()?;
+        let parts = relative_normal_components(relative, RelativePathPolicy::StrictNormalOnly)
+            .map_err(|_| {
+                anyhow::anyhow!(
                     "Invalid project-relative directory component: {}",
                     dir.display()
-                );
-            };
-            current = current.open_dir_nofollow(name).with_context(|| {
-                format!("Unsafe directory component: {}", name.to_string_lossy())
+                )
             })?;
-        }
-        Ok(current)
+        open_relative_dir_nofollow(&current, parts).map_err(|err| match err {
+            ConfinementError::OpenComponentFailed { component, source } => {
+                anyhow::Error::new(source).context(format!(
+                    "Unsafe directory component: {}",
+                    component.to_string_lossy()
+                ))
+            }
+            ConfinementError::Io(source) => anyhow::Error::new(source),
+            other => anyhow::Error::new(other),
+        })
     }
 
     fn open_project_root_capability(&self) -> Result<CapabilityDir> {
@@ -251,7 +260,52 @@ impl Linker {
         if let Some(hook) = self.project_root_before_open_hook.borrow_mut().take() {
             hook(&canonical_root);
         }
-        let opened = Self::open_absolute_directory_nofollow(&canonical_root)?;
+        let opened = open_absolute_directory_nofollow(
+            &canonical_root,
+            AbsoluteOpenPolicy::StrictCanonical,
+        )
+        .map_err(|err| match err {
+            ConfinementError::NotAbsolute(path) => {
+                anyhow::anyhow!("Project root is not absolute: {}", path.display())
+            }
+            ConfinementError::MissingVolumePrefix(path) => {
+                anyhow::anyhow!(
+                    "Project root has no Windows volume prefix: {}",
+                    path.display()
+                )
+            }
+            ConfinementError::NotRooted(path) => {
+                anyhow::anyhow!("Project root is not rooted: {}", path.display())
+            }
+            ConfinementError::OpenAnchorFailed { anchor, source } => {
+                let message = if cfg!(windows) {
+                    format!(
+                        "failed to open volume root capability: {}",
+                        anchor.display()
+                    )
+                } else {
+                    "failed to open filesystem root capability".to_string()
+                };
+                anyhow::Error::new(source).context(message)
+            }
+            ConfinementError::UnsafeComponent(path) => {
+                anyhow::anyhow!(
+                    "Invalid component in canonical project root: {}",
+                    path.display()
+                )
+            }
+            ConfinementError::OpenComponentFailed { component, source } => {
+                anyhow::Error::new(source).context(format!(
+                    "Unsafe project-root component: {}",
+                    component.to_string_lossy()
+                ))
+            }
+            ConfinementError::UnsupportedPlatform(path) => anyhow::anyhow!(
+                "No-follow project-root capability opening is unsupported on this platform: {}",
+                path.display()
+            ),
+            other => anyhow::Error::new(other),
+        })?;
         anyhow::ensure!(
             expected_identity.matches(&opened.metadata(".")?),
             "Project root changed while opening its no-follow capability: {}",
@@ -270,73 +324,6 @@ impl Linker {
             .ok_or_else(|| anyhow::anyhow!("project-root capability was not initialized"))?
             .try_clone()
             .context("failed to clone open project-root capability")
-    }
-
-    #[cfg(unix)]
-    fn open_absolute_directory_nofollow(path: &Path) -> Result<CapabilityDir> {
-        let mut components = path.components();
-        if !matches!(components.next(), Some(Component::RootDir)) {
-            anyhow::bail!("Project root is not absolute: {}", path.display());
-        }
-        let mut current = CapabilityDir::open_ambient_dir(Path::new("/"), ambient_authority())
-            .context("failed to open filesystem root capability")?;
-        for component in components {
-            let Component::Normal(name) = component else {
-                anyhow::bail!(
-                    "Invalid component in canonical project root: {}",
-                    path.display()
-                );
-            };
-            current = current.open_dir_nofollow(name).with_context(|| {
-                format!("Unsafe project-root component: {}", name.to_string_lossy())
-            })?;
-        }
-        Ok(current)
-    }
-
-    #[cfg(windows)]
-    fn open_absolute_directory_nofollow(path: &Path) -> Result<CapabilityDir> {
-        let mut components = path.components();
-        let prefix = match components.next() {
-            Some(Component::Prefix(prefix)) => prefix,
-            _ => anyhow::bail!(
-                "Project root has no Windows volume prefix: {}",
-                path.display()
-            ),
-        };
-        let root = match components.next() {
-            Some(Component::RootDir) => Path::new(std::path::MAIN_SEPARATOR_STR),
-            _ => anyhow::bail!("Project root is not rooted: {}", path.display()),
-        };
-        let mut anchor = PathBuf::from(prefix.as_os_str());
-        anchor.push(root);
-        let mut current = CapabilityDir::open_ambient_dir(&anchor, ambient_authority())
-            .with_context(|| {
-                format!(
-                    "failed to open volume root capability: {}",
-                    anchor.display()
-                )
-            })?;
-        for component in components {
-            let Component::Normal(name) = component else {
-                anyhow::bail!(
-                    "Invalid component in canonical project root: {}",
-                    path.display()
-                );
-            };
-            current = current.open_dir_nofollow(name).with_context(|| {
-                format!("Unsafe project-root component: {}", name.to_string_lossy())
-            })?;
-        }
-        Ok(current)
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    fn open_absolute_directory_nofollow(path: &Path) -> Result<CapabilityDir> {
-        anyhow::bail!(
-            "No-follow project-root capability opening is unsupported on this platform: {}",
-            path.display()
-        )
     }
 
     /// Discover nested-glob destinations: validate the search root, expand the
