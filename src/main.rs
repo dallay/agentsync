@@ -161,6 +161,16 @@ enum ApmCommand {
         #[arg(long, default_value = ".")]
         project_root: PathBuf,
     },
+    /// Preview an offline apm.yml export and its omissions.
+    Export {
+        /// Create apm.yml only if the preview fingerprint still matches.
+        #[arg(long, value_name = "REVIEW_SHA256")]
+        write: Option<String>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value = ".")]
+        project_root: PathBuf,
+    },
     /// Search an explicitly selected external marketplace.
     Marketplace {
         #[command(subcommand)]
@@ -219,7 +229,7 @@ enum Commands {
         #[command(subcommand)]
         cmd: PackageCommand,
     },
-    /// Inspect APM inputs offline or search an external marketplace explicitly.
+    /// Inspect or export APM manifests offline, or explicitly search a marketplace.
     Apm {
         #[command(subcommand)]
         cmd: ApmCommand,
@@ -498,6 +508,14 @@ fn run(cli: Cli) -> Result<()> {
             ),
         }),
         Commands::Apm { cmd } => run_in_root_span("apm", || match cmd {
+            ApmCommand::Export {
+                write,
+                json,
+                project_root,
+            } => print_package(
+                &agentsync::apm::export::run(&project_root, write.as_deref())?,
+                json,
+            ),
             ApmCommand::Inspect {
                 json,
                 project_root,

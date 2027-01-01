@@ -1,0 +1,19 @@
+source_dir = "/CANARY/private"
+default_agents = ["codex", "claude", "gemini", "CANARY"]
+[agents.codex]
+description = "CANARY"
+[agents.codex.targets.rules]
+source = "CANARY.md"
+destination = "CANARY.md"
+type = "symlink"
+[agents.claude]
+[agents.gemini]
+enabled = false
+[agents.cursor]
+[agents.CANARY]
+[mcp_servers.CANARY]
+command = "CANARY"
+env = { TOKEN = "CANARY" }
+[plugins]
+[CANARY]
+value = "CANARY"

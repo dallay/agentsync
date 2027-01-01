@@ -14,6 +14,11 @@ maintainer explicitly transfers responsibility. Never let both tools update the
 same destination. Teams that need transitive installation today can keep using
 APM and inspect separate AgentSync-managed paths.
 
+Limit offline `agentsync apm export` to canonical targets from the base configuration.
+Use the same target mapping in both directions. Report omitted subtrees without
+exposing private values. Require a reviewed preview fingerprint before creating
+a new manifest. Never transfer approvals or replace an existing APM manifest.
+
 Keep `agentsync apm inspect` and `agentsync apm inspect --lock` strictly offline.
 Allow network access only in the separate, explicit
 `agentsync apm marketplace search <query> --source <github-url> --ref <revision>`
@@ -55,7 +60,7 @@ as implementation detail. A stable third-party compiler extension API remains un
 | --- | --- | --- |
 | Coexist only | Low | Separate paths work today. Manual migration remains. |
 | Offline readers | Medium, pinned schema fixtures | Keep the manifest and lock readers offline. The separate explicit marketplace preview has no write authority. |
-| Import and export | High, bidirectional version matrix | Defer until reviewers can see every omitted field and approve a diff. |
+| Import and export | High, bidirectional version matrix | Allow reviewed target-only export. Defer dependency conversion and import. |
 | Delegate to APM | High, subprocess and installer lifecycle | Defer. The [Python project](https://github.com/microsoft/apm/blob/c4c9fcdd194174e9fa0079ce7183516e1d837d62/pyproject.toml) requires Python 3.11 or later. Keep the Rust CLI independent. |
 | Upstream collaboration | Variable | Report confirmed schema gaps with minimal fixtures. No release dependency. |
 

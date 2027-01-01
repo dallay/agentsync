@@ -758,6 +758,38 @@ en minúsculas desde una fuente de confianza independiente. `digest_checked`
 solo indica la comparación de los bytes del archivo, incluidos los saltos de
 línea. No verifica el contenido ni la propiedad de los paquetes.
 
+### `apm export`
+
+```bash
+agentsync apm export --project-root ./demo
+agentsync apm export --project-root ./demo --json
+agentsync apm export --project-root ./demo --write "$REVIEW_SHA256"
+```
+
+Previsualiza un nuevo `apm.yml` sin conexión. Revisa el YAML y las omisiones
+y asigna la huella mostrada a `REVIEW_SHA256` antes de ejecutar el último comando.
+Solo `--write` crea el archivo. Si ya existe un archivo o enlace, rechaza la escritura.
+
+Se lee la configuración base de `.agents/agentsync.toml` o, si falta, de
+`agentsync.toml` en la raíz del proyecto (archivo regular UTF-8 de hasta 256 KiB).
+El comando no busca en directorios superiores ni carga perfiles. Aplica `enabled`
+y `default_agents` y solo exporta los identificadores canónicos exactos que
+reconoce `apm inspect`. Revisa los valores fijos `agentsync-export` y `0.1.0`
+antes de usar el archivo. Los identificadores por sí solos no reproducen la configuración.
+
+El esquema JSON 1 devuelve `manifest`, los resultados de inspección `mappings`,
+`omissions`, `review_sha256` y `written`. Cada omisión cubre un campo o una sección
+completa. Los índices de agentes siguen el orden de las claves ordenadas. Los nombres
+desconocidos se ocultan. Los perfiles, las reglas de sincronización y los ajustes
+quedan en el proyecto. Las declaraciones de MCP y plugins requieren aprobación por
+separado y se omiten junto con las rutas privadas y los secretos. La huella cubre
+el manifiesto y el informe visible. Cambiar solo valores ocultos conserva la huella.
+
+Sin destinos compatibles, la vista previa devuelve `null` para el manifiesto y la
+huella. La escritura requiere al menos un destino y la huella vigente. Una entrada
+inválida, una huella desactualizada o un fallo de escritura producen el código 1.
+Si se interrumpe la escritura, revisa cualquier archivo parcial antes de reintentar.
+
 ### `apm marketplace search`
 
 ```bash

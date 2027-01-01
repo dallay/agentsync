@@ -2,6 +2,8 @@
 mod adapter_generation_contract;
 #[path = "contracts/test_adapter_report.rs"]
 mod adapter_report_contract;
+#[path = "contracts/test_apm_export_output.rs"]
+mod apm_export_output_contract;
 #[path = "contracts/test_apm_lock_output.rs"]
 mod apm_lock_output_contract;
 #[path = "contracts/test_apm_marketplace_output.rs"]
