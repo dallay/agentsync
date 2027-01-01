@@ -323,7 +323,7 @@ impl McpOwnershipStore {
     }
 
     #[cfg(test)]
-    fn project_id(&self) -> &str {
+    pub(crate) fn project_id(&self) -> &str {
         &self.project_id
     }
 
