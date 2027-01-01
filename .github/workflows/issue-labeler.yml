@@ -9,6 +9,6 @@ permissions:
 
 jobs:
   label:
-    uses: dallay/common-actions/.github/workflows/issue-labeler.yml@fa3f470e88a8971a1fccc54795efa6cc95767c65 # v2.9.7
+    uses: dallay/common-actions/.github/workflows/issue-labeler.yml@ee360e741827e40036c477f7890ac988bff8b59b # v2.9.8
     secrets:
       github-token: ${{ secrets.GITHUB_TOKEN }}
