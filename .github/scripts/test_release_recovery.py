@@ -422,7 +422,8 @@ class TestReadOnlyRecoveryAndNoLiveHistoricalWrites(unittest.TestCase):
 
 
 class TestReleaseWorkflowInvariants(unittest.TestCase):
-    def test_workflow_guardrails_permissions_macos_smoke_and_no_live_recovery(self) -> None:
+    @staticmethod
+    def _load_workflow() -> tuple[str, dict]:
         text = WORKFLOW_PATH.read_text(encoding="utf-8")
         try:
             import yaml  # type: ignore
@@ -434,6 +435,10 @@ class TestReleaseWorkflowInvariants(unittest.TestCase):
                 text=True,
             )
             parsed = json.loads(raw_json)
+        return text, parsed
+
+    def test_workflow_guardrails_permissions_macos_smoke_and_no_live_recovery(self) -> None:
+        text, parsed = self._load_workflow()
 
         self.assertEqual(parsed["permissions"], {"contents": "read"})
         self.assertIn("inputs.release_tag", parsed["concurrency"]["group"])
@@ -512,6 +517,42 @@ class TestReleaseWorkflowInvariants(unittest.TestCase):
         summary_run = jobs["release-summary"]["steps"][0]["run"]
         self.assertIn("exit 1", summary_run)
         self.assertIn('if [ "$result" != "skipped" ]; then', summary_run)
+
+    def test_github_app_token_permissions_are_least_privilege(self) -> None:
+        _, parsed = self._load_workflow()
+        jobs = parsed["jobs"]
+        expected_app_token_permissions = {
+            "release-please": {
+                "permission-contents": "write",
+                "permission-pull-requests": "write",
+            },
+            "upload-assets": {
+                "permission-contents": "write",
+            },
+        }
+
+        seen_app_token_permissions: dict[str, dict[str, str]] = {}
+        for job_name, job in jobs.items():
+            for step in job.get("steps", []):
+                if step.get("uses", "").startswith("actions/create-github-app-token@"):
+                    self.assertNotIn(
+                        job_name,
+                        seen_app_token_permissions,
+                        f"job {job_name} unexpectedly mints multiple GitHub App tokens",
+                    )
+                    step_with = step.get("with") or {}
+                    permission_inputs = {
+                        key: value
+                        for key, value in step_with.items()
+                        if key.startswith("permission-")
+                    }
+                    self.assertTrue(
+                        permission_inputs,
+                        f"job {job_name} must explicitly scope GitHub App token permissions",
+                    )
+                    seen_app_token_permissions[job_name] = permission_inputs
+
+        self.assertEqual(seen_app_token_permissions, expected_app_token_permissions)
 
 
 if __name__ == "__main__":
