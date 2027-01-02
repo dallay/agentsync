@@ -43,18 +43,18 @@ REQUIRED_CI_CHECKS: tuple[str, ...] = (
     "E2E Tests (ubuntu)",
 )
 
-TARGET_SPECS: tuple[dict[str, str], ...] = (
-    {"target": "x86_64-unknown-linux-gnu", "os": "ubuntu-latest", "archive": "tar.gz"},
-    {"target": "x86_64-unknown-linux-musl", "os": "ubuntu-latest", "archive": "tar.gz"},
-    {"target": "aarch64-unknown-linux-gnu", "os": "ubuntu-latest", "archive": "tar.gz"},
-    {"target": "aarch64-unknown-linux-musl", "os": "ubuntu-latest", "archive": "tar.gz"},
-    {"target": "aarch64-apple-darwin", "os": "macos-latest", "archive": "tar.gz"},
-    {"target": "x86_64-apple-darwin", "os": "macos-latest", "archive": "tar.gz"},
-    {"target": "x86_64-pc-windows-msvc", "os": "windows-latest", "archive": "zip"},
-    {"target": "aarch64-pc-windows-msvc", "os": "windows-latest", "archive": "zip"},
+TARGET_SPECS: tuple[dict[str, str | bool], ...] = (
+    {"target": "x86_64-unknown-linux-gnu", "os": "ubuntu-latest", "archive": "tar.gz", "use_cross": False},
+    {"target": "x86_64-unknown-linux-musl", "os": "ubuntu-latest", "archive": "tar.gz", "use_cross": True},
+    {"target": "aarch64-unknown-linux-gnu", "os": "ubuntu-latest", "archive": "tar.gz", "use_cross": True},
+    {"target": "aarch64-unknown-linux-musl", "os": "ubuntu-latest", "archive": "tar.gz", "use_cross": True},
+    {"target": "aarch64-apple-darwin", "os": "macos-latest", "archive": "tar.gz", "use_cross": False},
+    {"target": "x86_64-apple-darwin", "os": "macos-latest", "archive": "tar.gz", "use_cross": False},
+    {"target": "x86_64-pc-windows-msvc", "os": "windows-latest", "archive": "zip", "use_cross": False},
+    {"target": "aarch64-pc-windows-msvc", "os": "windows-latest", "archive": "zip", "use_cross": False},
 )
-TARGET_BY_NAME: dict[str, dict[str, str]] = {spec["target"]: spec for spec in TARGET_SPECS}
-ALL_TARGETS: tuple[str, ...] = tuple(spec["target"] for spec in TARGET_SPECS)
+TARGET_BY_NAME: dict[str, dict[str, str | bool]] = {str(spec["target"]): spec for spec in TARGET_SPECS}
+ALL_TARGETS: tuple[str, ...] = tuple(str(spec["target"]) for spec in TARGET_SPECS)
 MACOS_TARGETS: tuple[str, ...] = ("aarch64-apple-darwin", "x86_64-apple-darwin")
 
 
@@ -393,15 +393,15 @@ def validate_source_run_artifacts(
     return reusable
 
 
-def build_matrix_for_targets(targets: list[str]) -> list[dict[str, str]]:
+def build_matrix_for_targets(targets: list[str]) -> list[dict[str, str | bool]]:
     target_set = set(targets)
     unknown = target_set - set(ALL_TARGETS)
     require(not unknown, f"unknown build target(s): {', '.join(sorted(unknown))}")
 
-    matrix: list[dict[str, str]] = []
+    matrix: list[dict[str, str | bool]] = []
     macos_selected: list[str] = []
     for spec in TARGET_SPECS:
-        target = spec["target"]
+        target = str(spec["target"])
         if target not in target_set:
             continue
         if spec["os"] == "macos-latest":
@@ -412,8 +412,9 @@ def build_matrix_for_targets(targets: list[str]) -> list[dict[str, str]]:
                     "name": target,
                     "target": target,
                     "targets": target,
-                    "os": spec["os"],
-                    "archive": spec["archive"],
+                    "os": str(spec["os"]),
+                    "archive": str(spec["archive"]),
+                    "use_cross": bool(spec["use_cross"]),
                 }
             )
 
@@ -426,6 +427,7 @@ def build_matrix_for_targets(targets: list[str]) -> list[dict[str, str]]:
                 "targets": ",".join(macos_selected),
                 "os": "macos-latest",
                 "archive": "tar.gz",
+                "use_cross": False,
             }
         )
     return matrix

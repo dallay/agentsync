@@ -225,6 +225,19 @@ class TestReadOnlyRecoveryAndNoLiveHistoricalWrites(unittest.TestCase):
         self.assertEqual(macos_jobs[0]["targets"], "aarch64-apple-darwin,x86_64-apple-darwin")
         self.assertEqual(macos_jobs[0]["name"], "macos-arm64+x64")
 
+        expected_cross_targets = {
+            "x86_64-unknown-linux-musl",
+            "aarch64-unknown-linux-gnu",
+            "aarch64-unknown-linux-musl",
+        }
+        for job in matrix:
+            self.assertIsInstance(job["use_cross"], bool)
+            self.assertEqual(
+                job["use_cross"],
+                job["target"] in expected_cross_targets,
+                f"unexpected use_cross for {job['name']}",
+            )
+
     def test_v156_read_only_recovery_requires_dry_run_and_all_seven_digest_pins(self) -> None:
         """Simulate v1.56.0 run 51858355363: 7 real artifacts present, only aarch64-apple-darwin missing."""
         real_v156_artifacts = [
@@ -507,6 +520,37 @@ class TestReleaseWorkflowInvariants(unittest.TestCase):
             self.assertIn("git merge-base --is-ancestor", run_script)
             self.assertIn('git checkout --detach "$EXPECTED_SHA"', run_script)
             self.assertIn('test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"', run_script)
+
+        # Pinned, cached, and matrix-gated cross installation on Linux cross targets only
+        build_job = jobs["build-binaries"]
+        cross_rev = build_job.get("env", {}).get("CROSS_REV", "")
+        self.assertRegex(cross_rev, r"^[0-9a-f]{40}$")
+        build_steps = {step.get("name"): step for step in build_job.get("steps", [])}
+
+        cache_cross = build_steps["Cache cross"]
+        self.assertEqual(cache_cross.get("id"), "cache-cross")
+        self.assertEqual(cache_cross.get("if"), "runner.os == 'Linux' && matrix.use_cross == true")
+        self.assertRegex(cache_cross.get("uses", ""), r"^actions/cache@[0-9a-f]{40}$")
+        self.assertEqual(cache_cross.get("with", {}).get("path"), "~/.cargo/bin/cross")
+        self.assertEqual(cache_cross.get("with", {}).get("key"), "${{ runner.os }}-cross-${{ env.CROSS_REV }}")
+
+        install_cross = build_steps["Install cross"]
+        self.assertEqual(
+            install_cross.get("if"),
+            "runner.os == 'Linux' && matrix.use_cross == true && steps.cache-cross.outputs.cache-hit != 'true'",
+        )
+        install_cross_run = install_cross.get("run", "")
+        self.assertIn('--rev "$CROSS_REV"', install_cross_run)
+        self.assertIn("--locked", install_cross_run)
+
+        self.assertEqual(
+            build_steps["Build binary (Linux native GNU)"].get("if"),
+            "runner.os == 'Linux' && matrix.use_cross != true",
+        )
+        self.assertEqual(
+            build_steps["Build binary (Linux with cross)"].get("if"),
+            "runner.os == 'Linux' && matrix.use_cross == true",
+        )
 
         # Fail-closed release-summary (including dry-run check that all publish jobs are skipped)
         summary_run = jobs["release-summary"]["steps"][0]["run"]
