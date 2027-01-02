@@ -1,5 +1,6 @@
 ARG BASE_IMAGE=ubuntu:24.04
 ARG BUILD_TYPE=glibc
+ARG PREBUILT_BINARY=tests/e2e/prebuilt/agentsync
 
 # --- 1. GLIBC BUILDER (Debian-based) ---
 FROM rust:1.89-slim AS builder-glibc
@@ -19,11 +20,11 @@ WORKDIR /usr/src/agentsync
 COPY . .
 RUN cargo build --release --features reqwest/native-tls-vendored
 
-# --- 3. FINAL RUNNER ---
-FROM ${BASE_IMAGE}
+# --- 3. SELECTED BUILDER (evaluates only builder-glibc OR builder-musl) ---
+FROM builder-${BUILD_TYPE} AS selected-builder
 
-# Redeclare the arg in this stage to use it
-ARG BUILD_TYPE
+# --- 4. SHARED RUNTIME BASE ---
+FROM ${BASE_IMAGE} AS runtime-base
 
 # Avoid prompts during package installation (for Debian/Ubuntu)
 ENV DEBIAN_FRONTEND=noninteractive
@@ -41,16 +42,6 @@ RUN if command -v apt-get >/dev/null; then \
         pacman -Syu --noconfirm bash curl ca-certificates tree jq shadow util-linux diffutils && pacman -Scc --noconfirm; \
     fi
 
-# Copy the binary from the selected builder stage
-# We use a trick to copy from different stages based on BUILD_TYPE
-COPY --from=builder-glibc /usr/src/agentsync/target/release/agentsync /tmp/agentsync.glibc
-COPY --from=builder-musl /usr/src/agentsync/target/release/agentsync /tmp/agentsync.musl
-RUN if [ "$BUILD_TYPE" = "musl" ]; then \
-        mv /tmp/agentsync.musl /usr/local/bin/agentsync; \
-    else \
-        mv /tmp/agentsync.glibc /usr/local/bin/agentsync; \
-    fi && rm -f /tmp/agentsync.* && chmod +x /usr/local/bin/agentsync
-
 # Create a non-root user (handling distribution differences)
 RUN if command -v useradd >/dev/null; then \
         useradd -m -s /bin/bash tester; \
@@ -58,8 +49,20 @@ RUN if command -v useradd >/dev/null; then \
         adduser -D -s /bin/bash tester; \
     fi
 
+ENV PATH="/usr/local/bin:${PATH}"
+ENTRYPOINT ["/bin/bash"]
+
+# --- 5. PREBUILT RUNTIME (used in CI with prebuilt artifacts; no Rust compilation) ---
+FROM runtime-base AS runtime-prebuilt
+ARG PREBUILT_BINARY
+COPY ${PREBUILT_BINARY} /usr/local/bin/agentsync
+RUN chmod +x /usr/local/bin/agentsync
 USER tester
 WORKDIR /home/tester/app
-ENV PATH="/usr/local/bin:${PATH}"
 
-ENTRYPOINT ["/bin/bash"]
+# --- 6. SOURCE-BUILD RUNTIME (default target for local builds) ---
+FROM runtime-base AS runtime
+COPY --from=selected-builder /usr/src/agentsync/target/release/agentsync /usr/local/bin/agentsync
+RUN chmod +x /usr/local/bin/agentsync
+USER tester
+WORKDIR /home/tester/app
