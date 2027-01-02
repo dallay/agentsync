@@ -21,6 +21,7 @@ Thumbs.db
 # Test artifacts
 *.profraw
 *.profdata
+tests/e2e/prebuilt/
 
 # Release artifacts (these go in GitHub releases, not the repo)
 *.tar.gz

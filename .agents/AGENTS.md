@@ -98,7 +98,9 @@ pnpm --filter @dallay/agentsync run typecheck
 make js-test
 make verify-all                       # Full check: fmt, JS build/test, docs, clippy, Rust tests
 RUN_E2E=1 make verify-all
-make e2e-test                         # Docker-based, slower
+make e2e-test                         # Docker-based, compiles from source (single BUILD_TYPE stage)
+# Reuse a prebuilt Linux binary in Docker E2E (place outside .dockerignore-excluded paths such as target/)
+E2E_TARGET=runtime-prebuilt PREBUILT_BINARY=tests/e2e/prebuilt/agentsync make e2e-test
 ```
 
 ## Run Single Tests
